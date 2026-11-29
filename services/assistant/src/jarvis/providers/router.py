@@ -9,6 +9,14 @@ from dataclasses import dataclass
 from enum import StrEnum
 from typing import Protocol
 
+ERR_NO_LOCAL_PROVIDER = "No healthy local provider satisfies the requested capabilities"
+ERR_SENSITIVE_CLOUD = "Sensitive or restricted data cannot be routed to cloud"
+ERR_NO_CLOUD_CAPABILITY = "No enabled cloud provider supports the requested capabilities"
+ERR_CLOUD_APPROVAL = "Cloud processing requires explicit approval for this request"
+ERR_CLOUD_NOT_APPROVED = "Cloud processing has not been approved"
+ERR_CLOUD_DISABLED = "Cloud providers are disabled in JARVIS settings"
+ERR_NO_HEALTHY_CLOUD = "No healthy cloud provider is available"
+
 
 class RoutingMode(StrEnum):
     LOCAL_ONLY = "local_only"
@@ -91,30 +99,30 @@ class ModelRouter:
                     return RouteDecision(item.provider_id, True, "healthy local provider preferred")
 
         if self.mode is RoutingMode.LOCAL_ONLY:
-            raise RoutingError("No healthy local provider satisfies the requested capabilities")
+            raise RoutingError(ERR_NO_LOCAL_PROVIDER)
 
         if request.classification in {
             DataClassification.SENSITIVE,
             DataClassification.RESTRICTED,
         }:
-            raise CloudNotPermitted("Sensitive or restricted data cannot be routed to cloud")
+            raise CloudNotPermitted(ERR_SENSITIVE_CLOUD)
 
         cloud_candidates = [item for item in eligible if not item.is_local]
         if not cloud_candidates:
-            raise RoutingError("No enabled cloud provider supports the requested capabilities")
+            raise RoutingError(ERR_NO_CLOUD_CAPABILITY)
 
         if self.mode is RoutingMode.ASK_BEFORE_CLOUD and not request.cloud_consent:
-            raise CloudApprovalRequired("Cloud processing requires explicit approval for this request")
+            raise CloudApprovalRequired(ERR_CLOUD_APPROVAL)
 
         if self.mode is not RoutingMode.CLOUD_ALLOWED and not request.cloud_consent:
-            raise CloudApprovalRequired("Cloud processing has not been approved")
+            raise CloudApprovalRequired(ERR_CLOUD_NOT_APPROVED)
 
         if not self.cloud_enabled:
-            raise CloudNotPermitted("Cloud providers are disabled in JARVIS settings")
+            raise CloudNotPermitted(ERR_CLOUD_DISABLED)
 
         for item in cloud_candidates:
             provider = self._providers.get(item.provider_id)
             if provider is not None and await provider.health_check():
                 return RouteDecision(item.provider_id, False, "explicitly permitted cloud fallback")
 
-        raise RoutingError("No healthy cloud provider is available")
+        raise RoutingError(ERR_NO_HEALTHY_CLOUD)
