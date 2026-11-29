@@ -355,8 +355,8 @@ fn credential_entry(provider_id: &str) -> Result<keyring::Entry, String> {
 
 #[command]
 async fn store_cloud_credential(provider_id: String, secret: String) -> Result<(), String> {
-    validate_provider_id(&provider_id)?;
     let secret = zeroize::Zeroizing::new(secret);
+    validate_provider_id(&provider_id)?;
     validate_secret(secret.as_str())?;
 
     tauri::async_runtime::spawn_blocking(move || {
