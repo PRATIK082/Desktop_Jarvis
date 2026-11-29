@@ -421,7 +421,7 @@ mod credential_tests {
         assert!(validate_secret("sk-example-key").is_ok());
         assert!(validate_secret("").is_err());
         assert!(validate_secret("   ").is_err());
-        assert!(validate_secret("key\\nwith-newline").is_err());
+        assert!(validate_secret("key\nwith-newline").is_err());
         assert!(validate_secret(&"x".repeat(8193)).is_err());
     }
 }
