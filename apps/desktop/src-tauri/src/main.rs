@@ -353,20 +353,15 @@ fn credential_entry(provider_id: &str) -> Result<keyring::Entry, String> {
 #[command]
 async fn store_cloud_credential(provider_id: String, secret: String) -> Result<(), String> {
     validate_provider_id(&provider_id)?;
-    validate_secret(&secret)?;
+    let secret = zeroize::Zeroizing::new(secret);
+    validate_secret(secret.as_str())?;
 
     tauri::async_runtime::spawn_blocking(move || {
-        use zeroize::Zeroize;
-
-        let mut secret = secret;
-        let result = credential_entry(&provider_id)
-            .and_then(|entry| {
-                entry
-                    .set_password(&secret)
-                    .map_err(|_| "failed to write operating-system credential".to_string())
-            });
-        secret.zeroize();
-        result
+        credential_entry(&provider_id).and_then(|entry| {
+            entry
+                .set_password(secret.as_str())
+                .map_err(|_| "failed to write operating-system credential".to_string())
+        })
     })
     .await
     .map_err(|_| "credential storage task failed".to_string())?
@@ -377,9 +372,8 @@ async fn cloud_credential_status(provider_id: String) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let entry = credential_entry(&provider_id)?;
         match entry.get_password() {
-            Ok(mut secret) => {
-                use zeroize::Zeroize;
-                secret.zeroize();
+            Ok(secret) => {
+                let _secret = zeroize::Zeroizing::new(secret);
                 Ok(true)
             }
             Err(keyring::Error::NoEntry) => Ok(false),
