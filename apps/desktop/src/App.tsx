@@ -886,6 +886,154 @@ function ModelsScreen() {
     </div>
   );
 }
+const CLOUD_CREDENTIAL_PROVIDERS = [
+  { id: "openai", label: "OpenAI" },
+  { id: "anthropic", label: "Anthropic" },
+  { id: "gemini", label: "Google Gemini" },
+  { id: "openai_compatible", label: "OpenAI-compatible endpoint" },
+] as const;
+
+type CloudCredentialId = (typeof CLOUD_CREDENTIAL_PROVIDERS)[number]["id"];
+
+function CredentialSettings() {
+  const [values, setValues] = useState<Record<CloudCredentialId, string>>({
+    openai: "",
+    anthropic: "",
+    gemini: "",
+    openai_compatible: "",
+  });
+  const [stored, setStored] = useState<Record<CloudCredentialId, boolean | null>>({
+    openai: null,
+    anthropic: null,
+    gemini: null,
+    openai_compatible: null,
+  });
+  const [busy, setBusy] = useState<CloudCredentialId | null>(null);
+  const [notice, setNotice] = useState("");
+
+  const refreshStatus = useCallback(async () => {
+    const entries = await Promise.all(
+      CLOUD_CREDENTIAL_PROVIDERS.map(async (provider) => {
+        try {
+          const exists = await invoke<boolean>("cloud_credential_status", {
+            providerId: provider.id,
+          });
+          return [provider.id, exists] as const;
+        } catch {
+          return [provider.id, null] as const;
+        }
+      }),
+    );
+    setStored((current) => ({ ...current, ...Object.fromEntries(entries) }));
+  }, []);
+
+  useEffect(() => {
+    void refreshStatus();
+  }, [refreshStatus]);
+
+  const saveCredential = async (providerId: CloudCredentialId) => {
+    const secret = values[providerId];
+    if (!secret.trim()) {
+      setNotice("Enter a credential before saving.");
+      return;
+    }
+    setBusy(providerId);
+    setNotice("");
+    try {
+      await invoke("store_cloud_credential", { providerId, secret });
+      setValues((current) => ({ ...current, [providerId]: "" }));
+      setStored((current) => ({ ...current, [providerId]: true }));
+      setNotice("Credential saved in the operating-system vault.");
+    } catch {
+      setNotice("Could not save the credential. Check that your OS credential store is available.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const removeCredential = async (providerId: CloudCredentialId) => {
+    setBusy(providerId);
+    setNotice("");
+    try {
+      await invoke("delete_cloud_credential", { providerId });
+      setStored((current) => ({ ...current, [providerId]: false }));
+      setNotice("Credential removed from the operating-system vault.");
+    } catch {
+      setNotice("Could not remove the credential from the operating-system vault.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader
+        title="Cloud provider credentials"
+        subtitle="Stored in your operating-system credential vault"
+      />
+      <div className="p-4 space-y-4 text-sm">
+        <p className="text-xs text-surface-panel">
+          Keys are never written to JARVIS settings or browser storage. JARVIS
+          can check whether a key exists, but the interface cannot read it back.
+          Saving a key does not enable cloud routing.
+        </p>
+        {CLOUD_CREDENTIAL_PROVIDERS.map((provider) => (
+          <div key={provider.id} className="space-y-2 border-b border-surface-panel pb-3 last:border-0">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-light">{provider.label}</span>
+              <span className="text-xs text-surface-panel" role="status">
+                {stored[provider.id] === null
+                  ? "Vault status unavailable"
+                  : stored[provider.id]
+                    ? "Credential stored"
+                    : "No credential stored"}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="password"
+                autoComplete="new-password"
+                spellCheck={false}
+                value={values[provider.id]}
+                onChange={(event) =>
+                  setValues((current) => ({
+                    ...current,
+                    [provider.id]: event.target.value,
+                  }))
+                }
+                placeholder="Paste API key"
+                aria-label={provider.label + " API key"}
+                className="min-w-0 flex-1 rounded-lg border border-surface-panel bg-surface-deep px-3 py-2 text-light"
+              />
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={busy !== null || !values[provider.id].trim()}
+                onClick={() => void saveCredential(provider.id)}
+              >
+                {busy === provider.id ? "Saving…" : "Save"}
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
+                disabled={busy !== null || stored[provider.id] !== true}
+                onClick={() => void removeCredential(provider.id)}
+              >
+                Remove
+              </Button>
+            </div>
+          </div>
+        ))}
+        {notice ? (
+          <p className="text-xs text-surface-panel" role="status" aria-live="polite">
+            {notice}
+          </p>
+        ) : null}
+      </div>
+    </Card>
+  );
+}
+
 function SettingsScreen() {
   const {
     speechEnabled,
@@ -1184,6 +1332,7 @@ function SettingsScreen() {
           </label>
         </div>
       </Card>
+      <CredentialSettings />
       <Card>
         <CardHeader
           title="Privacy"
