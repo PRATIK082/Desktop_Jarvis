@@ -902,7 +902,9 @@ function CredentialSettings() {
     gemini: "",
     openai_compatible: "",
   });
-  const [stored, setStored] = useState<Record<CloudCredentialId, boolean | null>>({
+  const [stored, setStored] = useState<
+    Record<CloudCredentialId, boolean | null>
+  >({
     openai: null,
     anthropic: null,
     gemini: null,
@@ -924,7 +926,10 @@ function CredentialSettings() {
         }
       }),
     );
-    setStored((current) => ({ ...current, ...Object.fromEntries(entries) }));
+    setStored((current) => ({
+      ...current,
+      ...Object.fromEntries(entries),
+    }));
   }, []);
 
   useEffect(() => {
@@ -945,7 +950,9 @@ function CredentialSettings() {
       setStored((current) => ({ ...current, [providerId]: true }));
       setNotice("Credential saved in the operating-system vault.");
     } catch {
-      setNotice("Could not save the credential. Check that your OS credential store is available.");
+      setNotice(
+        "Could not save the credential. Check that your OS credential store is available.",
+      );
     } finally {
       setValues((current) => ({ ...current, [providerId]: "" }));
       setBusy(null);
@@ -960,7 +967,9 @@ function CredentialSettings() {
       setStored((current) => ({ ...current, [providerId]: false }));
       setNotice("Credential removed from the operating-system vault.");
     } catch {
-      setNotice("Could not remove the credential from the operating-system vault.");
+      setNotice(
+        "Could not remove the credential from the operating-system vault.",
+      );
     } finally {
       setBusy(null);
     }
@@ -979,7 +988,10 @@ function CredentialSettings() {
           Saving a key does not enable cloud routing.
         </p>
         {CLOUD_CREDENTIAL_PROVIDERS.map((provider) => (
-          <div key={provider.id} className="space-y-2 border-b border-surface-panel pb-3 last:border-0">
+          <div
+            key={provider.id}
+            className="space-y-2 border-b border-surface-panel pb-3 last:border-0"
+          >
             <div className="flex flex-wrap items-center justify-between gap-2">
               <span className="font-medium text-light">{provider.label}</span>
               <span className="text-xs text-surface-panel" role="status">
@@ -1026,7 +1038,11 @@ function CredentialSettings() {
           </div>
         ))}
         {notice ? (
-          <p className="text-xs text-surface-panel" role="status" aria-live="polite">
+          <p
+            className="text-xs text-surface-panel"
+            role="status"
+            aria-live="polite"
+          >
             {notice}
           </p>
         ) : null}
