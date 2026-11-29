@@ -25,7 +25,7 @@ Already present in the codebase or documented as implemented:
 Important gaps to validate before extending:
 
 - Provider abstraction is not yet a complete multi-vendor LLM adapter layer. The current orchestration path is Ollama-centric; the provider protocol file currently focuses on Ollama and voice contracts.
-- The configuration already has a local/cloud engine selector and a cloud key field, but this alone is not a secure, production-ready cloud provider/router.
+- The configuration has a local/cloud engine selector and explicit routing policy. Cloud credentials are stored separately in the OS credential vault; this alone is not a production-ready cloud provider/router.
 - The global production plan describes plugins, MCP, computer use, browser automation, multi-agent workflows and proactive assistance as future capabilities; do not present them as shipped until implemented and tested.
 - The current activity-awareness concept needs an explicit consent, minimization, retention and pause/delete design before collecting desktop activity.
 
@@ -49,7 +49,7 @@ Important gaps to validate before extending:
 - [x] Inventory the core sidecar provider/orchestration/API wiring, CI and tests (see ARCHITECTURE_AUDIT_2026-11.md); full UI and endpoint inventory remains open.
 - [ ] Establish a capability matrix: implemented, partial, planned, unsupported.
 - [ ] Add architecture decision records for provider routing, activity timeline, plugins/MCP and computer use.
-- [ ] Verify secret handling; move provider credentials to OS keychain/credential vault rather than ordinary config.
+- [x] Move provider credentials out of ordinary configuration and into the OS credential vault; see docs/SECURE_CREDENTIAL_STORAGE.md.
 - [ ] Add provider/tool contract tests and CI checks for dependency/security scanning.
 - [ ] Add explicit data export, retention and deletion acceptance tests.
 - **Exit gate:** current behavior documented, tests reproducible, no feature claims exceed implementation.
@@ -212,3 +212,15 @@ Start with **P1: provider-neutral model gateway**, but first complete the P0 inv
 - Added configuration switches with safe defaults: local_only and cloud providers disabled.
 - Added focused async tests for local preference, no-cloud local-only mode, approval gating, sensitive-data denial, global disablement, capability matching and explicitly approved cloud routing.
 - Router is not yet wired into the live orchestrator and no cloud adapter is active. That integration is a separate next step after CI validates this policy module.
+
+
+### 2026-11-29 — P1 secure credential vault
+- Added cross-platform OS credential storage via Rust keyring: Windows Credential Manager, macOS Keychain, and Linux Secret Service.
+- Added allowlisted provider slots for OpenAI, Anthropic, Gemini and OpenAI-compatible endpoints.
+- Added native store/status/delete commands. Status returns only presence; there is no command to read a secret back to the webview.
+- Added input validation, bounded secret size, control-character rejection, and best-effort clearing of the Rust-owned input buffer after storage.
+- Added Settings controls for save/status/remove. The UI never persists keys in localStorage; saving a key does not enable cloud routing.
+- Removed the plaintext cloud_api_key field from Python settings. Local-only and cloud-disabled remain the defaults.
+- Added Linux D-Bus development packages to CI for the Secret Service backend.
+- This milestone stores credentials only. The Python sidecar/provider adapter does not yet retrieve or use them; secure native-to-backend credential handoff is a separate next step.
+- The last observed CI run failed at backend lint on routing-policy formatting. That failure is being addressed separately; this milestone is not marked CI-green until the full matrix passes.
