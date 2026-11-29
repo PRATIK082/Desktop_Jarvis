@@ -218,9 +218,9 @@ Start with **P1: provider-neutral model gateway**, but first complete the P0 inv
 - Added cross-platform OS credential storage via Rust keyring: Windows Credential Manager, macOS Keychain, and Linux Secret Service.
 - Added allowlisted provider slots for OpenAI, Anthropic, Gemini and OpenAI-compatible endpoints.
 - Added native store/status/delete commands. Status returns only presence; there is no command to read a secret back to the webview.
-- Added input validation, bounded secret size, control-character rejection, and best-effort clearing of the Rust-owned input buffer after storage.
+- Added input validation, bounded secret size, control-character rejection, zeroizing buffers on success and validation failure, and serialized access to the native credential store.
 - Added Settings controls for save/status/remove. The UI never persists keys in localStorage; saving a key does not enable cloud routing.
 - Removed the plaintext cloud_api_key field from Python settings. Local-only and cloud-disabled remain the defaults.
-- Added Linux D-Bus development packages to CI for the Secret Service backend.
+- Added Linux D-Bus development packages to CI for the Secret Service backend, plus Rust formatting and unit-test steps.
 - This milestone stores credentials only. The Python sidecar/provider adapter does not yet retrieve or use them; secure native-to-backend credential handoff is a separate next step.
-- The last observed CI run failed at backend lint on routing-policy formatting. That failure is being addressed separately; this milestone is not marked CI-green until the full matrix passes.
+- Earlier CI failures in the routing policy and credential UI formatting were corrected. The latest matrix is still running; do not mark this milestone CI-green until frontend, Python and Rust checks/tests all pass.
