@@ -337,6 +337,13 @@ fn validate_provider_id(provider_id: &str) -> Result<(), String> {
     }
 }
 
+fn validate_secret(secret: &str) -> Result<(), String> {
+    if secret.trim().is_empty() || secret.len() > 8192 || secret.chars().any(char::is_control) {
+        return Err("credential is empty, too long, or contains control characters".to_string());
+    }
+    Ok(())
+}
+
 fn credential_entry(provider_id: &str) -> Result<keyring::Entry, String> {
     validate_provider_id(provider_id)?;
     keyring::Entry::new("com.jarvis.desktop", provider_id)
@@ -346,9 +353,7 @@ fn credential_entry(provider_id: &str) -> Result<keyring::Entry, String> {
 #[command]
 async fn store_cloud_credential(provider_id: String, secret: String) -> Result<(), String> {
     validate_provider_id(&provider_id)?;
-    if secret.trim().is_empty() || secret.len() > 8192 || secret.chars().any(char::is_control) {
-        return Err("credential is empty, too long, or contains control characters".to_string());
-    }
+    validate_secret(&secret)?;
 
     tauri::async_runtime::spawn_blocking(move || {
         use zeroize::Zeroize;
@@ -401,7 +406,7 @@ async fn delete_cloud_credential(provider_id: String) -> Result<bool, String> {
 
 #[cfg(test)]
 mod credential_tests {
-    use super::validate_provider_id;
+    use super::{validate_provider_id, validate_secret};
 
     #[test]
     fn accepts_only_supported_provider_slots() {
@@ -415,6 +420,15 @@ mod credential_tests {
         for provider in ["", "../openai", "OpenAI", "provider:openai", "openai/key"] {
             assert!(validate_provider_id(provider).is_err());
         }
+    }
+
+    #[test]
+    fn validates_secret_input_without_exposing_its_value() {
+        assert!(validate_secret("sk-example-key").is_ok());
+        assert!(validate_secret("").is_err());
+        assert!(validate_secret("   ").is_err());
+        assert!(validate_secret("key\\nwith-newline").is_err());
+        assert!(validate_secret(&"x".repeat(8193)).is_err());
     }
 }
 
