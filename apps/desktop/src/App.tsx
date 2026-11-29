@@ -1014,7 +1014,7 @@ function CredentialSettings() {
                 {busy === provider.id ? "Saving…" : "Save"}
               </Button>
               <Button
-                variant="secondary"
+                variant="danger"
                 size="sm"
                 disabled={busy !== null || stored[provider.id] !== true}
                 onClick={() => void removeCredential(provider.id)}
