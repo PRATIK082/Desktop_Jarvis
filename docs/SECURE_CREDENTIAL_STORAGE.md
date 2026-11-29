@@ -30,13 +30,14 @@ does not fall back to plaintext files if the credential store is unavailable.
 
 No command returns a stored secret to the frontend. Provider IDs are allowlisted
 before they are used to construct a keyring entry. Secrets are rejected if empty,
-over 8 KiB, or contain control characters. The Rust command clears its owned
-input buffer after the keyring write attempt.
+over 8 KiB, or contain control characters. The Rust command wraps the input in a
+zeroizing buffer before validation, so rejected inputs are cleared as well. Keyring
+operations are serialized to avoid concurrent access to the same credential entry.
 
 ## User-interface behavior
 
 Settings accepts a key in a password input, sends it directly to a Tauri native
-command, clears the input after a successful save, and shows presence-only
+command, clears the input after every save attempt, and shows presence-only
 status. Remove is explicit. No key is written to localStorage or application
 settings. Saving a key does not enable cloud routing; local-only remains the
 default and cloud routing still needs its independent policy/consent gates.
