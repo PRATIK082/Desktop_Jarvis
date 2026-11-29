@@ -328,6 +328,96 @@ fn cleanup_stale_processes() {
     // Non-Windows stale cleanup is future work (pkill by pattern).
 }
 
+/// Restrict credential identifiers to known provider slots. The provider ID
+/// is never used as a filesystem path or an arbitrary keyring service name.
+fn validate_provider_id(provider_id: &str) -> Result<(), String> {
+    match provider_id {
+        "openai" | "anthropic" | "gemini" | "openai_compatible" => Ok(()),
+        _ => Err("unsupported cloud provider".to_string()),
+    }
+}
+
+fn credential_entry(provider_id: &str) -> Result<keyring::Entry, String> {
+    validate_provider_id(provider_id)?;
+    keyring::Entry::new("com.jarvis.desktop", provider_id)
+        .map_err(|_| "operating-system credential store unavailable".to_string())
+}
+
+#[command]
+async fn store_cloud_credential(provider_id: String, secret: String) -> Result<(), String> {
+    validate_provider_id(&provider_id)?;
+    if secret.trim().is_empty() || secret.len() > 8192 || secret.chars().any(char::is_control) {
+        return Err("credential is empty, too long, or contains control characters".to_string());
+    }
+
+    tauri::async_runtime::spawn_blocking(move || {
+        use zeroize::Zeroize;
+
+        let mut secret = secret;
+        let result = credential_entry(&provider_id)
+            .and_then(|entry| {
+                entry
+                    .set_password(&secret)
+                    .map_err(|_| "failed to write operating-system credential".to_string())
+            });
+        secret.zeroize();
+        result
+    })
+    .await
+    .map_err(|_| "credential storage task failed".to_string())?
+}
+
+#[command]
+async fn cloud_credential_status(provider_id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let entry = credential_entry(&provider_id)?;
+        match entry.get_password() {
+            Ok(mut secret) => {
+                use zeroize::Zeroize;
+                secret.zeroize();
+                Ok(true)
+            }
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(_) => Err("operating-system credential store unavailable".to_string()),
+        }
+    })
+    .await
+    .map_err(|_| "credential status task failed".to_string())?
+}
+
+#[command]
+async fn delete_cloud_credential(provider_id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let entry = credential_entry(&provider_id)?;
+        match entry.delete_credential() {
+            Ok(()) => Ok(true),
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(_) => Err("failed to delete operating-system credential".to_string()),
+        }
+    })
+    .await
+    .map_err(|_| "credential deletion task failed".to_string())?
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::validate_provider_id;
+
+    #[test]
+    fn accepts_only_supported_provider_slots() {
+        for provider in ["openai", "anthropic", "gemini", "openai_compatible"] {
+            assert!(validate_provider_id(provider).is_ok());
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_or_path_like_provider_ids() {
+        for provider in ["", "../openai", "OpenAI", "provider:openai", "openai/key"] {
+            assert!(validate_provider_id(provider).is_err());
+        }
+    }
+}
+
 fn main() {
     // Auto-cleanup first: never run on top of a stale app/sidecar.
     cleanup_stale_processes();
@@ -339,6 +429,9 @@ fn main() {
             restart_sidecar,
             health,
             sidecar_config,
+            store_cloud_credential,
+            cloud_credential_status,
+            delete_cloud_credential,
         ])
         .setup(|_app| {
             // Window setup handled by frontend.
