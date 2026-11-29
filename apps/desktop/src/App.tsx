@@ -947,6 +947,7 @@ function CredentialSettings() {
     } catch {
       setNotice("Could not save the credential. Check that your OS credential store is available.");
     } finally {
+      setValues((current) => ({ ...current, [providerId]: "" }));
       setBusy(null);
     }
   };
