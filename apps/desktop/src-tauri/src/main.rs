@@ -330,6 +330,9 @@ fn cleanup_stale_processes() {
 
 /// Restrict credential identifiers to known provider slots. The provider ID
 /// is never used as a filesystem path or an arbitrary keyring service name.
+// keyring-rs advises serializing access to an individual credential entry.
+static CREDENTIAL_STORE_LOCK: Mutex<()> = Mutex::new(());
+
 fn validate_provider_id(provider_id: &str) -> Result<(), String> {
     match provider_id {
         "openai" | "anthropic" | "gemini" | "openai_compatible" => Ok(()),
@@ -357,6 +360,9 @@ async fn store_cloud_credential(provider_id: String, secret: String) -> Result<(
     validate_secret(secret.as_str())?;
 
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = CREDENTIAL_STORE_LOCK
+            .lock()
+            .map_err(|_| "credential store lock unavailable".to_string())?;
         credential_entry(&provider_id).and_then(|entry| {
             entry
                 .set_password(secret.as_str())
@@ -370,6 +376,9 @@ async fn store_cloud_credential(provider_id: String, secret: String) -> Result<(
 #[command]
 async fn cloud_credential_status(provider_id: String) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = CREDENTIAL_STORE_LOCK
+            .lock()
+            .map_err(|_| "credential store lock unavailable".to_string())?;
         let entry = credential_entry(&provider_id)?;
         match entry.get_password() {
             Ok(secret) => {
@@ -387,6 +396,9 @@ async fn cloud_credential_status(provider_id: String) -> Result<bool, String> {
 #[command]
 async fn delete_cloud_credential(provider_id: String) -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _guard = CREDENTIAL_STORE_LOCK
+            .lock()
+            .map_err(|_| "credential store lock unavailable".to_string())?;
         let entry = credential_entry(&provider_id)?;
         match entry.delete_credential() {
             Ok(()) => Ok(true),
