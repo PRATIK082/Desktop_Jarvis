@@ -224,3 +224,13 @@ Start with **P1: provider-neutral model gateway**, but first complete the P0 inv
 - Added Linux D-Bus development packages to CI for the Secret Service backend, plus Rust formatting and unit-test steps.
 - This milestone stores credentials only. The Python sidecar/provider adapter does not yet retrieve or use them; secure native-to-backend credential handoff is a separate next step.
 - Earlier CI failures in the routing policy and credential UI formatting were corrected. The latest matrix is still running; do not mark this milestone CI-green until frontend, Python and Rust checks/tests all pass.
+
+
+### 2026-12-02 — P1 OpenAI-compatible provider adapter
+- Added an asynchronous implementation of the existing LLMProvider contract for OpenAI-compatible APIs.
+- Added model discovery, model details, SSE chat streaming, JSON-object structured output, embeddings, health checks, cancellation and bounded retries for transient connection failures.
+- Required HTTPS for remote endpoints; permitted HTTP only for loopback development services; disabled redirects.
+- Normalized provider errors so response bodies and credentials are not exposed.
+- Added offline MockTransport tests for protocol conformance, URL policy, model discovery, streaming, structured output, embeddings and error redaction.
+- Adapter is intentionally not yet registered with the live router. Secure native credential handoff, request-level consent, data classification and schema validation must be completed before cloud inference is enabled.
+- See docs/OPENAI_COMPATIBLE_PROVIDER.md.

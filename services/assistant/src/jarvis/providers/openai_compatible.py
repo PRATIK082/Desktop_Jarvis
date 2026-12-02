@@ -1,0 +1,352 @@
+"""OpenAI-compatible cloud LLM adapter.
+
+Credentials are injected by the trusted application boundary; this module
+never reads environment variables, persists secrets, or logs request headers.
+The adapter is intentionally not wired into routing until the secure native
+credential handoff and per-request consent flow are complete.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import json
+from collections.abc import AsyncIterator
+from urllib.parse import quote, urlsplit
+
+import httpx
+
+from jarvis.providers.safety import LLMProviderError
+
+DEFAULT_TIMEOUT_S = 45.0
+MAX_RETRIES = 2
+MAX_ERROR_BODY_CHARS = 512
+
+
+class OpenAICompatibleError(LLMProviderError):
+    """Provider-neutral error with a stable, non-sensitive error code."""
+
+
+def _validate_base_url(base_url: str) -> str:
+    """Require HTTPS, except for explicitly local development endpoints."""
+    parsed = urlsplit(base_url)
+    if (
+        parsed.scheme not in {"https", "http"}
+        or not parsed.hostname
+        or parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise ValueError("base_url must be an absolute HTTPS URL without embedded credentials")
+
+    is_loopback = parsed.hostname.lower() == "localhost"
+    try:
+        is_loopback = is_loopback or ipaddress.ip_address(parsed.hostname).is_loopback
+    except ValueError:
+        pass
+    if parsed.scheme != "https" and not is_loopback:
+        raise ValueError("cloud provider URLs must use HTTPS; HTTP is allowed only for loopback")
+    return base_url.rstrip("/")
+
+
+def _error_for_status(status_code: int) -> OpenAICompatibleError:
+    if status_code in {401, 403}:
+        return OpenAICompatibleError("cloud provider rejected authentication", "provider_auth_error")
+    if status_code == 429:
+        return OpenAICompatibleError("cloud provider rate limit reached", "provider_rate_limited")
+    if status_code >= 500:
+        return OpenAICompatibleError("cloud provider is temporarily unavailable", "provider_server_error")
+    return OpenAICompatibleError(
+        f"cloud provider returned HTTP {status_code}",
+        "provider_http_error",
+    )
+
+
+class OpenAICompatibleProvider:
+    """Async chat-completions adapter for OpenAI-compatible HTTPS APIs.
+
+    The API key is held only in this instance's memory. Call close() when the
+    provider is retired. Pass an injected httpx client only for tests.
+    """
+
+    def __init__(
+        self,
+        api_key: str,
+        base_url: str = "https://api.openai.com/v1",
+        timeout_s: float = DEFAULT_TIMEOUT_S,
+        max_retries: int = MAX_RETRIES,
+        client: httpx.AsyncClient | None = None,
+    ) -> None:
+        if not api_key or not api_key.strip() or len(api_key) > 8192:
+            raise ValueError("a valid API key is required")
+        if timeout_s <= 0 or timeout_s > 600:
+            raise ValueError("timeout_s must be greater than 0 and at most 600")
+        if max_retries < 0 or max_retries > 3:
+            raise ValueError("max_retries must be between 0 and 3")
+
+        self._api_key = api_key
+        self.base_url = _validate_base_url(base_url)
+        self.timeout_s = timeout_s
+        self.max_retries = max_retries
+        self._owns_client = client is None
+        self._client = client or httpx.AsyncClient(
+            base_url=self.base_url,
+            timeout=httpx.Timeout(timeout_s),
+            headers={
+                "Authorization": f"Bearer {self._api_key}",
+                "Content-Type": "application/json",
+            },
+            follow_redirects=False,
+        )
+        self._active_stream_task: asyncio.Task[object] | None = None
+
+    async def _request(self, method: str, path: str, **kwargs: object) -> httpx.Response:
+        """Retry only connection/timeouts; never retry provider HTTP errors."""
+        for attempt in range(self.max_retries + 1):
+            try:
+                response = await self._client.request(
+                    method,
+                    path,
+                    timeout=self.timeout_s,
+                    **kwargs,
+                )
+                if response.status_code >= 400:
+                    raise _error_for_status(response.status_code)
+                return response
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as exc:
+                if attempt >= self.max_retries:
+                    raise OpenAICompatibleError(
+                        "cloud provider connection timed out or failed",
+                        "provider_connection_error",
+                    ) from exc
+                await asyncio.sleep(0.25 * (2**attempt))
+            except httpx.RequestError as exc:
+                raise OpenAICompatibleError(
+                    "cloud provider request failed",
+                    "provider_connection_error",
+                ) from exc
+        raise OpenAICompatibleError("cloud provider request failed", "provider_connection_error")
+
+    @staticmethod
+    def _json_object(response: httpx.Response) -> dict[str, object]:
+        try:
+            value = response.json()
+        except (ValueError, json.JSONDecodeError) as exc:
+            raise OpenAICompatibleError(
+                "cloud provider returned malformed JSON",
+                "provider_malformed_response",
+            ) from exc
+        if not isinstance(value, dict):
+            raise OpenAICompatibleError(
+                "cloud provider returned an unexpected response",
+                "provider_malformed_response",
+            )
+        return value
+
+    async def health_check(self) -> bool:
+        try:
+            await self._request("GET", "/models")
+            return True
+        except (OpenAICompatibleError, httpx.HTTPError):
+            return False
+
+    async def list_models(self) -> list[str]:
+        response = await self._request("GET", "/models")
+        payload = self._json_object(response)
+        data = payload.get("data")
+        if not isinstance(data, list):
+            raise OpenAICompatibleError(
+                "cloud provider model list has an unexpected shape",
+                "provider_malformed_response",
+            )
+        return [
+            item["id"]
+            for item in data
+            if isinstance(item, dict) and isinstance(item.get("id"), str)
+        ]
+
+    async def show_model(self, model: str) -> dict[str, object]:
+        if not model or len(model) > 256:
+            raise ValueError("model must be a non-empty identifier")
+        response = await self._request("GET", f"/models/{quote(model, safe='')}")
+        return self._json_object(response)
+
+    async def chat_stream(
+        self,
+        messages: list[dict[str, object]],
+        model: str | None = None,
+        temperature: float = 0.2,
+    ) -> AsyncIterator[str]:
+        """Yield text deltas from a Server-Sent Events chat completion."""
+        if not model:
+            raise ValueError("model is required for cloud chat")
+        if not -2.0 <= temperature <= 2.0:
+            raise ValueError("temperature must be between -2 and 2")
+
+        payload: dict[str, object] = {
+            "model": model,
+            "messages": messages,
+            "temperature": temperature,
+            "stream": True,
+        }
+        task = asyncio.current_task()
+        self._active_stream_task = task
+        try:
+            async with self._client.stream(
+                "POST",
+                "/chat/completions",
+                json=payload,
+                timeout=httpx.Timeout(self.timeout_s),
+            ) as response:
+                if response.status_code >= 400:
+                    raise _error_for_status(response.status_code)
+                async for line in response.aiter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if not data:
+                        continue
+                    if data == "[DONE]":
+                        return
+                    try:
+                        event = json.loads(data)
+                    except json.JSONDecodeError as exc:
+                        raise OpenAICompatibleError(
+                            "cloud provider sent a malformed stream event",
+                            "provider_malformed_response",
+                        ) from exc
+                    if not isinstance(event, dict):
+                        continue
+                    choices = event.get("choices")
+                    if not isinstance(choices, list) or not choices:
+                        continue
+                    choice = choices[0]
+                    if not isinstance(choice, dict):
+                        continue
+                    delta = choice.get("delta")
+                    if isinstance(delta, dict):
+                        content = delta.get("content")
+                        if isinstance(content, str) and content:
+                            yield content
+        except asyncio.CancelledError:
+            raise
+        except httpx.TimeoutException as exc:
+            raise OpenAICompatibleError(
+                "cloud response timed out",
+                "provider_timeout",
+            ) from exc
+        except httpx.RequestError as exc:
+            raise OpenAICompatibleError(
+                "cloud streaming request failed",
+                "provider_connection_error",
+            ) from exc
+        finally:
+            if self._active_stream_task is task:
+                self._active_stream_task = None
+
+    async def chat_structured(
+        self,
+        messages: list[dict[str, object]],
+        schema: dict[str, object],
+        model: str | None = None,
+        temperature: float = 0.1,
+    ) -> dict[str, object]:
+        """Request JSON-object output and parse it without executing model data."""
+        if not model:
+            raise ValueError("model is required for cloud chat")
+        if not -2.0 <= temperature <= 2.0:
+            raise ValueError("temperature must be between -2 and 2")
+        structured_messages = [
+            *messages,
+            {
+                "role": "system",
+                "content": (
+                    "Return only a JSON object matching this JSON schema. "
+                    + json.dumps(schema, separators=(",", ":"))
+                ),
+            },
+        ]
+        response = await self._request(
+            "POST",
+            "/chat/completions",
+            json={
+                "model": model,
+                "messages": structured_messages,
+                "temperature": temperature,
+                "stream": False,
+                "response_format": {"type": "json_object"},
+            },
+        )
+        payload = self._json_object(response)
+        choices = payload.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise OpenAICompatibleError(
+                "cloud provider returned no structured completion",
+                "provider_malformed_response",
+            )
+        message = choices[0].get("message")
+        content = message.get("content") if isinstance(message, dict) else None
+        if not isinstance(content, str):
+            raise OpenAICompatibleError(
+                "cloud provider returned no structured content",
+                "provider_malformed_response",
+            )
+        try:
+            result = json.loads(content)
+        except json.JSONDecodeError as exc:
+            raise OpenAICompatibleError(
+                "cloud provider returned invalid structured JSON",
+                "provider_malformed_response",
+            ) from exc
+        if not isinstance(result, dict):
+            raise OpenAICompatibleError(
+                "structured completion must be a JSON object",
+                "provider_malformed_response",
+            )
+        return result
+
+    async def embed(self, text: str, model: str | None = None) -> list[float]:
+        if not model:
+            raise ValueError("embedding model is required")
+        response = await self._request(
+            "POST",
+            "/embeddings",
+            json={"model": model, "input": text},
+        )
+        payload = self._json_object(response)
+        data = payload.get("data")
+        if not isinstance(data, list) or not data or not isinstance(data[0], dict):
+            raise OpenAICompatibleError(
+                "cloud provider returned no embedding",
+                "provider_malformed_response",
+            )
+        embedding = data[0].get("embedding")
+        if not isinstance(embedding, list) or not all(
+            isinstance(value, (int, float)) and not isinstance(value, bool)
+            for value in embedding
+        ):
+            raise OpenAICompatibleError(
+                "cloud provider returned an invalid embedding",
+                "provider_malformed_response",
+            )
+        return [float(value) for value in embedding]
+
+    async def cancel_generation(self) -> None:
+        task = self._active_stream_task
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+
+    async def get_runtime_metrics(self) -> dict[str, object]:
+        return {
+            "provider": "openai_compatible",
+            "base_url": self.base_url,
+            "timeout_s": self.timeout_s,
+            "stream_active": self._active_stream_task is not None,
+        }
+
+    async def close(self) -> None:
+        """Close the HTTP client and release the in-memory credential reference."""
+        if self._owns_client:
+            await self._client.aclose()
+        self._api_key = ""
