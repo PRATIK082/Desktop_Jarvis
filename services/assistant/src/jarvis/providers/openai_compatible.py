@@ -24,17 +24,50 @@ MAX_ERROR_BODY_CHARS = 512
 
 
 class OpenAICompatibleError(LLMProviderError):
-    """Provider-neutral error with a stable, non-sensitive error code."""
+    """Provider-neutral error with stable, sanitized messages."""
+
+    _MESSAGES = {
+        "provider_auth_error": "cloud provider rejected authentication",
+        "provider_rate_limited": "cloud provider rate limit reached",
+        "provider_server_error": "cloud provider is temporarily unavailable",
+        "provider_http_error": "cloud provider returned an HTTP error",
+        "provider_connection_error": "cloud provider connection failed",
+        "provider_malformed_response": "cloud provider returned a malformed response",
+        "provider_timeout": "cloud response timed out",
+    }
+
+    def __init__(self, error_code: str, status_code: int | None = None) -> None:
+        message = self._MESSAGES.get(error_code, "cloud provider request failed")
+        if error_code == "provider_http_error" and status_code is not None:
+            message = f"cloud provider returned HTTP {status_code}"
+        super().__init__(message, error_code)
 
 
-def _provider_error(message: str, error_code: str) -> OpenAICompatibleError:
-    """Construct a provider error with a stable, non-sensitive message."""
-    return OpenAICompatibleError(message, error_code)
+class InvalidProviderConfig(ValueError):
+    """Safe input validation errors for provider configuration."""
+
+    _MESSAGES = {
+        "invalid_base_url": "base_url must be an absolute HTTPS URL without embedded credentials",
+        "insecure_base_url": "cloud provider URLs must use HTTPS; HTTP is allowed only for loopback",
+        "invalid_api_key": "a valid API key is required",
+        "invalid_timeout": "timeout_s must be greater than 0 and at most 600",
+        "invalid_retry_count": "max_retries must be between 0 and 3",
+        "invalid_model": "model must be a non-empty identifier",
+        "missing_chat_model": "model is required for cloud chat",
+        "invalid_temperature": "temperature must be between -2 and 2",
+        "missing_embedding_model": "embedding model is required",
+    }
+
+    def __init__(self, error_code: str) -> None:
+        super().__init__(self._MESSAGES.get(error_code, "invalid provider configuration"))
 
 
-def _value_error(message: str) -> ValueError:
-    """Construct a validation error without embedding exception policy at call sites."""
-    return ValueError(message)
+def _provider_error(error_code: str, status_code: int | None = None) -> OpenAICompatibleError:
+    return OpenAICompatibleError(error_code, status_code)
+
+
+def _value_error(error_code: str) -> InvalidProviderConfig:
+    return InvalidProviderConfig(error_code)
 
 
 def _validate_base_url(base_url: str) -> str:
@@ -48,7 +81,7 @@ def _validate_base_url(base_url: str) -> str:
         or parsed.query
         or parsed.fragment
     ):
-        raise _value_error("base_url must be an absolute HTTPS URL without embedded credentials")
+        raise _value_error("invalid_base_url")
 
     is_loopback = parsed.hostname.lower() == "localhost"
     try:
@@ -56,17 +89,17 @@ def _validate_base_url(base_url: str) -> str:
     except ValueError:
         pass
     if parsed.scheme != "https" and not is_loopback:
-        raise _value_error("cloud provider URLs must use HTTPS; HTTP is allowed only for loopback")
+        raise _value_error("insecure_base_url")
     return base_url.rstrip("/")
 
 
 def _error_for_status(status_code: int) -> OpenAICompatibleError:
     if status_code in {401, 403}:
-        return _provider_error("cloud provider rejected authentication", "provider_auth_error")
+        return _provider_error("provider_auth_error")
     if status_code == 429:
-        return _provider_error("cloud provider rate limit reached", "provider_rate_limited")
+        return _provider_error("provider_rate_limited")
     if status_code >= 500:
-        return _provider_error("cloud provider is temporarily unavailable", "provider_server_error")
+        return _provider_error("provider_server_error")
     return _provider_error(
         f"cloud provider returned HTTP {status_code}",
         "provider_http_error",
@@ -89,11 +122,11 @@ class OpenAICompatibleProvider:
         client: httpx.AsyncClient | None = None,
     ) -> None:
         if not api_key or not api_key.strip() or len(api_key) > 8192:
-            raise _value_error("a valid API key is required")
+            raise _value_error("invalid_api_key")
         if timeout_s <= 0 or timeout_s > 600:
-            raise _value_error("timeout_s must be greater than 0 and at most 600")
+            raise _value_error("invalid_timeout")
         if max_retries < 0 or max_retries > 3:
-            raise _value_error("max_retries must be between 0 and 3")
+            raise _value_error("invalid_retry_count")
 
         self._api_key = api_key
         self.base_url = _validate_base_url(base_url)
@@ -180,7 +213,7 @@ class OpenAICompatibleProvider:
 
     async def show_model(self, model: str) -> dict[str, object]:
         if not model or len(model) > 256:
-            raise _value_error("model must be a non-empty identifier")
+            raise _value_error("invalid_model")
         response = await self._request("GET", f"/models/{quote(model, safe='')}")
         return self._json_object(response)
 
@@ -192,9 +225,9 @@ class OpenAICompatibleProvider:
     ) -> AsyncIterator[str]:
         """Yield text deltas from a Server-Sent Events chat completion."""
         if not model:
-            raise _value_error("model is required for cloud chat")
+            raise _value_error("missing_chat_model")
         if not -2.0 <= temperature <= 2.0:
-            raise _value_error("temperature must be between -2 and 2")
+            raise _value_error("invalid_temperature")
 
         payload: dict[str, object] = {
             "model": model,
@@ -244,10 +277,7 @@ class OpenAICompatibleProvider:
         except asyncio.CancelledError:
             raise
         except httpx.TimeoutException as exc:
-            raise _provider_error(
-                "cloud response timed out",
-                "provider_timeout",
-            ) from exc
+            raise _provider_error("provider_timeout") from exc
         except httpx.RequestError as exc:
             raise _provider_error(
                 "cloud streaming request failed",
@@ -266,9 +296,9 @@ class OpenAICompatibleProvider:
     ) -> dict[str, object]:
         """Request JSON-object output and parse it without executing model data."""
         if not model:
-            raise _value_error("model is required for cloud chat")
+            raise _value_error("missing_chat_model")
         if not -2.0 <= temperature <= 2.0:
-            raise _value_error("temperature must be between -2 and 2")
+            raise _value_error("invalid_temperature")
         structured_messages = [
             *messages,
             {
@@ -320,7 +350,7 @@ class OpenAICompatibleProvider:
 
     async def embed(self, text: str, model: str | None = None) -> list[float]:
         if not model:
-            raise _value_error("embedding model is required")
+            raise _value_error("missing_embedding_model")
         response = await self._request(
             "POST",
             "/embeddings",
