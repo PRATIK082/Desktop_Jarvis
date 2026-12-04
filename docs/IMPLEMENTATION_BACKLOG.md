@@ -237,7 +237,8 @@ Start with **P1: provider-neutral model gateway**, but first complete the P0 inv
 
 
 ### 2026-12-04 — P1 native-only cloud credential handoff
-- Python-side internal provider configuration endpoint and in-memory provider manager are implemented. The native Rust bridge and separate native-only token are the next sub-step; until that lands, the endpoint cannot be activated by the desktop app.
+- Added a second cryptographically random sidecar bridge token that is never emitted to the frontend; the existing UI token remains separate.
+- Added native Tauri activate/deactivate commands. The native process retrieves the OS-vault credential and sends it over authenticated loopback HTTP directly to the sidecar; the secret is never returned to React or included in the command result.
 - Added an internal-only sidecar endpoint protected with constant-time token comparison and an in-memory provider manager for OpenAI and OpenAI-compatible endpoints.
-- Added lifecycle replacement/close behavior and tests for the manager and internal endpoint.
+- Added provider replacement, explicit deactivation, app-shutdown cleanup and tests. The Settings UI now supports base URL configuration and connect/remove actions for implemented adapters; Anthropic and Gemini remain vault-only until their adapters are implemented.
 - Cloud inference is still not connected to chat routing. Per-request approval, privacy classification and explicit router integration remain required before inference can use the provider.

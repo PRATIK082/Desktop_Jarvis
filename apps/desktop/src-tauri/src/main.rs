@@ -364,14 +364,12 @@ async fn deactivate_cloud_provider(
     if provider_id != "openai" && provider_id != "openai_compatible" {
         return Err("provider is not supported by the current cloud adapter".to_string());
     }
-    let port = (*handle.port.lock().unwrap())
-        .ok_or_else(|| "sidecar not running".to_string())?;
-    let internal_token = handle
-        .internal_auth_token
-        .lock()
-        .unwrap()
-        .clone()
-        .ok_or_else(|| "native sidecar bridge unavailable".to_string())?;
+    let Some(port) = *handle.port.lock().unwrap() else {
+        return Ok(());
+    };
+    let Some(internal_token) = handle.internal_auth_token.lock().unwrap().clone() else {
+        return Ok(());
+    };
     let url = format!("http://127.0.0.1:{port}/internal/providers/{}", provider_id);
     tauri::async_runtime::spawn_blocking(move || {
         ureq::delete(&url)
