@@ -170,7 +170,7 @@ class OpenAICompatibleProvider:
                 if response.status_code >= 400:
                     raise _error_for_status(response.status_code)
                 return response
-        raise _provider_error("cloud provider request failed", "provider_connection_error")
+        raise _provider_error("provider_connection_error")
 
     @staticmethod
     def _json_object(response: httpx.Response) -> dict[str, object]:
