@@ -952,6 +952,13 @@ function CredentialSettings() {
     setBusy(providerId);
     setNotice("");
     try {
+      if (
+        connected[providerId] &&
+        (providerId === "openai" || providerId === "openai_compatible")
+      ) {
+        await invoke("deactivate_cloud_provider", { providerId });
+        setConnected((current) => ({ ...current, [providerId]: false }));
+      }
       await invoke("store_cloud_credential", { providerId, secret });
       setValues((current) => ({ ...current, [providerId]: "" }));
       setStored((current) => ({ ...current, [providerId]: true }));
