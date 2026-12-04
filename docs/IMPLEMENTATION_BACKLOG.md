@@ -234,3 +234,11 @@ Start with **P1: provider-neutral model gateway**, but first complete the P0 inv
 - Added offline MockTransport tests for protocol conformance, URL policy, model discovery, streaming, structured output, embeddings and error redaction.
 - Adapter is intentionally not yet registered with the live router. Secure native credential handoff, request-level consent, data classification and schema validation must be completed before cloud inference is enabled.
 - See docs/OPENAI_COMPATIBLE_PROVIDER.md.
+
+
+### 2026-12-04 — P1 native-only cloud credential handoff
+- Added a second cryptographically random sidecar bridge token that is never emitted to the frontend; the existing UI token remains separate.
+- Added a native Tauri command that retrieves saved credentials from the OS vault and forwards them over authenticated loopback HTTP directly to the Python sidecar. The credential is never returned to React or included in the command result.
+- Added an internal-only sidecar endpoint protected with constant-time token comparison and an in-memory provider manager for OpenAI and OpenAI-compatible endpoints.
+- Added lifecycle replacement/close behavior and tests for the manager and internal endpoint.
+- Cloud inference is still not connected to chat routing. Per-request approval, privacy classification and explicit router integration remain required before inference can use the provider.

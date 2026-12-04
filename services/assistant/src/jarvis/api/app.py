@@ -17,6 +17,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import secrets
 import threading
 
 from fastapi import (
@@ -31,7 +32,7 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, SecretStr
 
 from jarvis.api.ollama import OllamaClient
 from jarvis.api.security import (
@@ -46,6 +47,7 @@ from jarvis.lifecycle import lifecycle
 from jarvis.orchestration import Orchestrator, event_to_dict
 from jarvis.orchestration.events import AssistantErrorEvent
 from jarvis.policy.engine import PolicyEngine
+from jarvis.providers.manager import CloudProviderManager
 from jarvis.telemetry.logger import get_logger, log_event
 from jarvis.tools.registry import ToolRegistry, build_default_registry
 
@@ -56,6 +58,7 @@ _registry: ToolRegistry | None = None  # noqa: PLW0603 — module-level singleto
 _policy: PolicyEngine | None = None  # noqa: PLW0603 — module-level singleton
 _orchestrator: Orchestrator | None = None  # noqa: PLW0603 — module-level singleton
 _stt_provider: object | None = None  # noqa: PLW0603 — module-level singleton
+_cloud_provider_manager: CloudProviderManager | None = None  # noqa: PLW0603 — module-level singleton
 
 
 class ChatRequest(BaseModel):
@@ -67,6 +70,12 @@ class ChatRequest(BaseModel):
 
 class SelectModelRequest(BaseModel):
     model: str
+
+
+class NativeCloudProviderConfig(BaseModel):
+    provider_id: str
+    api_key: SecretStr
+    base_url: str | None = None
 
 
 def _get_ollama() -> OllamaClient:
@@ -91,6 +100,22 @@ def _get_policy() -> PolicyEngine:
     if _policy is None:
         _policy = PolicyEngine()
     return _policy
+
+
+def _get_cloud_provider_manager() -> CloudProviderManager:
+    global _cloud_provider_manager  # noqa: PLW0603 — module-level singleton
+    if _cloud_provider_manager is None:
+        _cloud_provider_manager = CloudProviderManager()
+    return _cloud_provider_manager
+
+
+def _verify_internal_token(token: str | None) -> None:
+    expected = settings.internal_auth_token
+    if not expected or token is None or not secrets.compare_digest(token, expected):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="invalid native sidecar token",
+        )
 
 
 def _get_orchestrator() -> Orchestrator:
@@ -160,6 +185,8 @@ def create_app() -> FastAPI:
     _configure_events(app)
     _configure_chat(app)
     _configure_models(app)
+    _configure_internal_cloud_provider(app)
+    app.state.cloud_provider_manager = _get_cloud_provider_manager()
     _configure_transcribe(app)
     _configure_shutdown(app)
     _configure_restart(app)
@@ -380,6 +407,26 @@ def _configure_models(app: FastAPI) -> None:
             )
         settings.ollama_chat_model = name
         return {"status": "ok", "selected": name}
+
+
+def _configure_internal_cloud_provider(app: FastAPI) -> None:
+    @app.post("/internal/providers/configure")
+    async def configure_cloud_provider(
+        body: NativeCloudProviderConfig,
+        native_token: str | None = Header(default=None, alias="X-Jarvis-Internal-Token"),
+    ) -> dict[str, object]:
+        _verify_internal_token(native_token)
+        try:
+            return await _get_cloud_provider_manager().configure(
+                provider_id=body.provider_id,
+                api_key=body.api_key.get_secret_value(),
+                base_url=body.base_url,
+            )
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="invalid cloud provider configuration",
+            ) from exc
 
 
 def _configure_transcribe(app: FastAPI) -> None:

@@ -23,7 +23,8 @@ class Settings(BaseSettings):
     # Sidecar network (loopback only, ephemeral port chosen by Tauri host)
     host: str = Field("127.0.0.1", description="Bind address (loopback only)")
     port: int = Field(0, description="0 = ephemeral free port chosen by Tauri")
-    auth_token: str = Field("", description="Per-launch ephemeral auth token (set by Tauri host)")
+    auth_token: str = Field("", description="Per-launch UI auth token (set by Tauri host)")
+    internal_auth_token: str = Field("", description="Native-only sidecar bridge token (never sent to UI)")
 
     # Ollama
     ollama_base_url: str = Field("http://127.0.0.1:11434", description="Ollama base URL")
