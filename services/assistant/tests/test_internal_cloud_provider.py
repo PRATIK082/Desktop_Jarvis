@@ -70,3 +70,27 @@ def test_native_handoff_rejects_unsupported_provider(internal_client: TestClient
         json={"provider_id": "anthropic", "api_key": "sk-test-secret"},
     )
     assert response.status_code == 400
+
+
+
+def test_native_handoff_can_deactivate_provider(internal_client: TestClient) -> None:
+    configured = internal_client.post(
+        "/internal/providers/configure",
+        headers={"X-Jarvis-Internal-Token": "native-only-secret"},
+        json={
+            "provider_id": "openai_compatible",
+            "api_key": "sk-test-secret",
+            "base_url": "https://provider.example/v1",
+        },
+    )
+    assert configured.status_code == 200
+    response = internal_client.delete(
+        "/internal/providers/openai_compatible",
+        headers={"X-Jarvis-Internal-Token": "native-only-secret"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "provider_id": "openai_compatible",
+        "deactivated": True,
+    }
+    assert internal_client.app.state.cloud_provider_manager.get("openai_compatible") is None
