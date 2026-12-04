@@ -913,7 +913,9 @@ function CredentialSettings() {
   const [busy, setBusy] = useState<CloudCredentialId | null>(null);
   const [notice, setNotice] = useState("");
   const [baseUrl, setBaseUrl] = useState("https://api.openai.com/v1");
-  const [connected, setConnected] = useState<Record<CloudCredentialId, boolean>>({
+  const [connected, setConnected] = useState<
+    Record<CloudCredentialId, boolean>
+  >({
     openai: false,
     anthropic: false,
     gemini: false,
@@ -990,9 +992,13 @@ function CredentialSettings() {
         baseUrl: providerId === "openai_compatible" ? baseUrl.trim() : null,
       });
       setConnected((current) => ({ ...current, [providerId]: true }));
-      setNotice("Provider credential delivered to the sidecar securely. Cloud routing remains disabled until explicitly enabled.");
+      setNotice(
+        "Provider credential delivered to the sidecar securely. Cloud routing remains disabled until explicitly enabled.",
+      );
     } catch {
-      setNotice("Could not activate the provider. Confirm JARVIS is running and the credential is stored.");
+      setNotice(
+        "Could not activate the provider. Confirm JARVIS is running and the credential is stored.",
+      );
     } finally {
       setBusy(null);
     }
@@ -1055,9 +1061,11 @@ function CredentialSettings() {
                 className="w-full rounded-lg border border-surface-panel bg-surface-deep px-3 py-2 text-light"
               />
             ) : null}
-            {provider.id !== "openai" && provider.id !== "openai_compatible" ? (
+            {provider.id !== "openai" &&
+            provider.id !== "openai_compatible" ? (
               <p className="text-xs text-surface-panel">
-                Credential vault storage is available; this provider adapter is not implemented yet.
+                Credential vault storage is available; this provider adapter is
+                not implemented yet.
               </p>
             ) : null}
             <div className="flex flex-wrap gap-2">
@@ -1084,14 +1092,23 @@ function CredentialSettings() {
               >
                 {busy === provider.id ? "Saving…" : "Save"}
               </Button>
-              {provider.id === "openai" || provider.id === "openai_compatible" ? (
+              {provider.id === "openai" ||
+              provider.id === "openai_compatible" ? (
                 <Button
                   variant="ghost"
                   size="sm"
-                  disabled={busy !== null || stored[provider.id] !== true || connected[provider.id]}
+                  disabled={
+                    busy !== null ||
+                    stored[provider.id] !== true ||
+                    connected[provider.id]
+                  }
                   onClick={() => void activateCredential(provider.id)}
                 >
-                  {connected[provider.id] ? "Connected" : busy === provider.id ? "Connecting…" : "Connect"}
+                  {connected[provider.id]
+                    ? "Connected"
+                    : busy === provider.id
+                      ? "Connecting…"
+                      : "Connect"}
                 </Button>
               ) : null}
               <Button
