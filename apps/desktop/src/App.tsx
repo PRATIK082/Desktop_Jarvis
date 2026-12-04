@@ -1014,7 +1014,9 @@ function CredentialSettings() {
       }
       await invoke("delete_cloud_credential", { providerId });
       setStored((current) => ({ ...current, [providerId]: false }));
-      setNotice("Credential removed from the operating-system vault and sidecar.");
+      setNotice(
+        "Credential removed from the operating-system vault and sidecar.",
+      );
     } catch {
       setNotice(
         "Could not fully disconnect the provider. The stored credential was retained when disconnection failed.",
@@ -1061,8 +1063,7 @@ function CredentialSettings() {
                 className="w-full rounded-lg border border-surface-panel bg-surface-deep px-3 py-2 text-light"
               />
             ) : null}
-            {provider.id !== "openai" &&
-            provider.id !== "openai_compatible" ? (
+            {provider.id !== "openai" && provider.id !== "openai_compatible" ? (
               <p className="text-xs text-surface-panel">
                 Credential vault storage is available; this provider adapter is
                 not implemented yet.
