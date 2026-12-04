@@ -478,11 +478,17 @@ async fn activate_cloud_provider(
     .await
     .map_err(|_| "credential retrieval task failed".to_string())??;
 
-    let payload = serde_json::json!({
-        "provider_id": provider_id,
-        "api_key": secret.as_str(),
-        "base_url": base_url,
-    });
+    #[derive(Serialize)]
+    struct NativeCloudProviderPayload<'a> {
+        provider_id: &'a str,
+        api_key: &'a str,
+        base_url: Option<&'a str>,
+    }
+    let payload = NativeCloudProviderPayload {
+        provider_id: &provider_id,
+        api_key: secret.as_str(),
+        base_url: base_url.as_deref(),
+    };
     let body = zeroize::Zeroizing::new(
         serde_json::to_string(&payload)
             .map_err(|_| "failed to prepare native provider configuration".to_string())?,
