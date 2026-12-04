@@ -465,14 +465,15 @@ async fn activate_cloud_provider(
         .clone()
         .ok_or_else(|| "native sidecar bridge unavailable".to_string())?;
 
+    let credential_provider_id = provider_id.clone();
     let secret = tauri::async_runtime::spawn_blocking(move || {
         let _guard = CREDENTIAL_STORE_LOCK
             .lock()
             .map_err(|_| "credential store lock unavailable".to_string())?;
-        let entry = credential_entry(&provider_id)?;
-        let value = entry
-            .get_password()
-            .map_err(|_| "cloud credential is not available in the operating-system vault".to_string())?;
+        let entry = credential_entry(&credential_provider_id)?;
+        let value = entry.get_password().map_err(|_| {
+            "cloud credential is not available in the operating-system vault".to_string()
+        })?;
         validate_secret(&value)?;
         Ok::<_, String>(zeroize::Zeroizing::new(value))
     })
