@@ -1079,7 +1079,7 @@ function CredentialSettings() {
               </Button>
               {provider.id === "openai" || provider.id === "openai_compatible" ? (
                 <Button
-                  variant="secondary"
+                  variant="ghost"
                   size="sm"
                   disabled={busy !== null || stored[provider.id] !== true || connected[provider.id]}
                   onClick={() => void activateCredential(provider.id)}
