@@ -48,7 +48,9 @@ class InvalidProviderConfig(ValueError):
 
     _MESSAGES = {
         "invalid_base_url": "base_url must be an absolute HTTPS URL without embedded credentials",
-        "insecure_base_url": "cloud provider URLs must use HTTPS; HTTP is allowed only for loopback",
+        "insecure_base_url": (
+            "cloud provider URLs must use HTTPS; HTTP is allowed only for loopback"
+        ),
         "invalid_api_key": "a valid API key is required",
         "invalid_timeout": "timeout_s must be greater than 0 and at most 600",
         "invalid_retry_count": "max_retries must be between 0 and 3",
