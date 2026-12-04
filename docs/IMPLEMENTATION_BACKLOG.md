@@ -232,7 +232,7 @@ Start with **P1: provider-neutral model gateway**, but first complete the P0 inv
 - Required HTTPS for remote endpoints; permitted HTTP only for loopback development services; disabled redirects.
 - Normalized provider errors so response bodies and credentials are not exposed.
 - Added offline MockTransport tests for protocol conformance, URL policy, model discovery, streaming, structured output, embeddings and error redaction.
-- Adapter is intentionally not yet registered with the live router. Secure native credential handoff, request-level consent, data classification and schema validation must be completed before cloud inference is enabled.
+- Adapter is intentionally not yet registered with the live chat router. Native credential handoff is implemented separately; request-level consent, data classification, spend controls and schema validation remain required before cloud inference is enabled.
 - See docs/OPENAI_COMPATIBLE_PROVIDER.md.
 
 

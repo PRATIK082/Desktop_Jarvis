@@ -27,6 +27,10 @@ does not fall back to plaintext files if the credential store is unavailable.
 - cloud_credential_status(providerId): returns only whether a credential exists.
 - delete_cloud_credential(providerId): removes a credential and returns whether
   an entry was deleted.
+- activate_cloud_provider(providerId, baseUrl): retrieves the saved credential
+  inside the native host and sends it to the sidecar over authenticated loopback.
+- deactivate_cloud_provider(providerId): removes the in-memory provider instance
+  from the sidecar. Removal is safe to call when the sidecar is stopped.
 
 No command returns a stored secret to the frontend. Provider IDs are allowlisted
 before they are used to construct a keyring entry. Secrets are rejected if empty,
@@ -34,24 +38,45 @@ over 8 KiB, or contain control characters. The Rust command wraps the input in a
 zeroizing buffer before validation, so rejected inputs are cleared as well. Keyring
 operations are serialized to avoid concurrent access to the same credential entry.
 
+## Native-to-sidecar handoff
+
+The Tauri host creates two independent 256-bit random tokens at sidecar startup:
+the existing UI token and a native-only bridge token. Only the UI token is
+emitted to the frontend. The bridge token is passed to the sidecar through its
+process environment and is never returned to the webview.
+
+When the user selects Connect, the native command reads the credential from the
+OS vault, wraps temporary Rust-owned buffers with zeroization, and sends the
+configuration to a loopback-only sidecar endpoint with the native-only token.
+The Python sidecar compares that token in constant time and stores the provider
+instance in an in-memory manager. The API response contains only provider ID
+and configured status. The API key is never returned to React or included in
+the native command result.
+
+The sidecar clears provider references and closes clients when a provider is
+removed or the sidecar shuts down. The adapter also clears its authorization
+header and in-memory key reference during close.
+
 ## User-interface behavior
 
-Settings accepts a key in a password input, sends it directly to a Tauri native
-command, clears the input after every save attempt, and shows presence-only
-status. Remove is explicit. No key is written to localStorage or application
-settings. Saving a key does not enable cloud routing; local-only remains the
-default and cloud routing still needs its independent policy/consent gates.
+Settings supports Connect and Remove for OpenAI and OpenAI-compatible providers.
+The compatible provider accepts a base URL; remote URLs must use HTTPS. HTTP is
+accepted only for loopback development endpoints. Anthropic and Gemini credential
+slots remain vault-only until their provider adapters are implemented.
+
+Saving a key does not enable cloud routing. Local-only remains the default.
+Provider activation makes the adapter available in the sidecar but does not
+automatically send prompts to it.
 
 ## Security boundaries and remaining work
 
-- This vault is a storage layer, not a provider adapter.
-- The Python sidecar does not yet retrieve credentials from the OS vault.
-- No cloud inference request is sent by this change.
-- The next integration must keep retrieval inside the trusted native/backend
-  boundary; never return a key to React, Zustand, browser storage, or logs.
-- Per-provider model selection, request-level consent, data classification,
-  redaction, spend limits, revocation and audit metadata remain separate policy
-  requirements.
+- Cloud inference is not yet wired into the chat orchestrator or ModelRouter.
+- Per-request consent, data classification, redaction, spend limits, provider
+  model selection, audit metadata and safe fallback behavior remain required
+  before a cloud provider can process user prompts.
+- The loopback bridge protects against accidental frontend access; it is not a
+  defense against a fully compromised local user account or malicious process
+  running with the same OS privileges.
 - Linux availability depends on a configured Secret Service. No insecure
   fallback is permitted.
 

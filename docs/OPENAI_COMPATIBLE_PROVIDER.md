@@ -18,9 +18,14 @@ connection retries.
 - Provider error messages are normalized and never include response bodies,
   request headers or credential values.
 - API keys remain in process memory only. Call close() when retiring an adapter.
-- This module is not yet wired into the desktop router. Secure native credential
-  retrieval/handoff and per-request consent must be implemented before enabling
-  real cloud inference.
+- The Tauri host now retrieves saved keys from the OS vault and transfers them
+  to the sidecar through a separate native-only authentication token. The key
+  is never returned to the frontend.
+- A sidecar manager owns configured provider instances in memory and closes
+  them on replacement, explicit deactivation or sidecar shutdown.
+- The adapter is not yet wired into the desktop chat orchestrator or ModelRouter.
+  Per-request consent, data classification, safe fallback and spend controls
+  must be completed before cloud inference can process prompts.
 
 ## Supported endpoints
 
