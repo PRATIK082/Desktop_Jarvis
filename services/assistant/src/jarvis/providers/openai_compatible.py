@@ -390,7 +390,9 @@ class OpenAICompatibleProvider:
         }
 
     async def close(self) -> None:
-        """Close the HTTP client and release the in-memory credential reference."""
+        """Close the HTTP client and clear retained credential material."""
+        await self.cancel_generation()
+        self._client.headers.pop("Authorization", None)
         if self._owns_client:
             await self._client.aclose()
         self._api_key = ""

@@ -46,6 +46,7 @@ async def test_replaces_and_closes_previous_provider() -> None:
     assert first is not None and second is not None
     assert second.base_url == "https://two.example/v1"
     assert first._api_key == ""
+    assert "Authorization" not in first._client.headers
     await manager.close()
 
 
@@ -57,4 +58,5 @@ async def test_remove_and_close_release_provider_credentials() -> None:
     assert provider is not None
     assert await manager.remove("openai") is True
     assert provider._api_key == ""
+    assert "Authorization" not in provider._client.headers
     assert await manager.remove("openai") is False
