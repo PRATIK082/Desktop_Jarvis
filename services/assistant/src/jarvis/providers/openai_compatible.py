@@ -27,6 +27,16 @@ class OpenAICompatibleError(LLMProviderError):
     """Provider-neutral error with a stable, non-sensitive error code."""
 
 
+def _provider_error(message: str, error_code: str) -> OpenAICompatibleError:
+    """Construct a provider error with a stable, non-sensitive message."""
+    return OpenAICompatibleError(message, error_code)
+
+
+def _value_error(message: str) -> ValueError:
+    """Construct a validation error without embedding exception policy at call sites."""
+    return ValueError(message)
+
+
 def _validate_base_url(base_url: str) -> str:
     """Require HTTPS, except for explicitly local development endpoints."""
     parsed = urlsplit(base_url)
@@ -38,7 +48,7 @@ def _validate_base_url(base_url: str) -> str:
         or parsed.query
         or parsed.fragment
     ):
-        raise ValueError("base_url must be an absolute HTTPS URL without embedded credentials")
+        raise _value_error("base_url must be an absolute HTTPS URL without embedded credentials")
 
     is_loopback = parsed.hostname.lower() == "localhost"
     try:
@@ -46,18 +56,18 @@ def _validate_base_url(base_url: str) -> str:
     except ValueError:
         pass
     if parsed.scheme != "https" and not is_loopback:
-        raise ValueError("cloud provider URLs must use HTTPS; HTTP is allowed only for loopback")
+        raise _value_error("cloud provider URLs must use HTTPS; HTTP is allowed only for loopback")
     return base_url.rstrip("/")
 
 
 def _error_for_status(status_code: int) -> OpenAICompatibleError:
     if status_code in {401, 403}:
-        return OpenAICompatibleError("cloud provider rejected authentication", "provider_auth_error")
+        return _provider_error("cloud provider rejected authentication", "provider_auth_error")
     if status_code == 429:
-        return OpenAICompatibleError("cloud provider rate limit reached", "provider_rate_limited")
+        return _provider_error("cloud provider rate limit reached", "provider_rate_limited")
     if status_code >= 500:
-        return OpenAICompatibleError("cloud provider is temporarily unavailable", "provider_server_error")
-    return OpenAICompatibleError(
+        return _provider_error("cloud provider is temporarily unavailable", "provider_server_error")
+    return _provider_error(
         f"cloud provider returned HTTP {status_code}",
         "provider_http_error",
     )
@@ -79,11 +89,11 @@ class OpenAICompatibleProvider:
         client: httpx.AsyncClient | None = None,
     ) -> None:
         if not api_key or not api_key.strip() or len(api_key) > 8192:
-            raise ValueError("a valid API key is required")
+            raise _value_error("a valid API key is required")
         if timeout_s <= 0 or timeout_s > 600:
-            raise ValueError("timeout_s must be greater than 0 and at most 600")
+            raise _value_error("timeout_s must be greater than 0 and at most 600")
         if max_retries < 0 or max_retries > 3:
-            raise ValueError("max_retries must be between 0 and 3")
+            raise _value_error("max_retries must be between 0 and 3")
 
         self._api_key = api_key
         self.base_url = _validate_base_url(base_url)
@@ -111,34 +121,35 @@ class OpenAICompatibleProvider:
                     timeout=self.timeout_s,
                     **kwargs,
                 )
-                if response.status_code >= 400:
-                    raise _error_for_status(response.status_code)
-                return response
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as exc:
                 if attempt >= self.max_retries:
-                    raise OpenAICompatibleError(
+                    raise _provider_error(
                         "cloud provider connection timed out or failed",
                         "provider_connection_error",
                     ) from exc
                 await asyncio.sleep(0.25 * (2**attempt))
             except httpx.RequestError as exc:
-                raise OpenAICompatibleError(
+                raise _provider_error(
                     "cloud provider request failed",
                     "provider_connection_error",
                 ) from exc
-        raise OpenAICompatibleError("cloud provider request failed", "provider_connection_error")
+            else:
+                if response.status_code >= 400:
+                    raise _error_for_status(response.status_code)
+                return response
+        raise _provider_error("cloud provider request failed", "provider_connection_error")
 
     @staticmethod
     def _json_object(response: httpx.Response) -> dict[str, object]:
         try:
             value = response.json()
         except (ValueError, json.JSONDecodeError) as exc:
-            raise OpenAICompatibleError(
+            raise _provider_error(
                 "cloud provider returned malformed JSON",
                 "provider_malformed_response",
             ) from exc
         if not isinstance(value, dict):
-            raise OpenAICompatibleError(
+            raise _provider_error(
                 "cloud provider returned an unexpected response",
                 "provider_malformed_response",
             )
@@ -147,16 +158,17 @@ class OpenAICompatibleProvider:
     async def health_check(self) -> bool:
         try:
             await self._request("GET", "/models")
-            return True
         except (OpenAICompatibleError, httpx.HTTPError):
             return False
+        else:
+            return True
 
     async def list_models(self) -> list[str]:
         response = await self._request("GET", "/models")
         payload = self._json_object(response)
         data = payload.get("data")
         if not isinstance(data, list):
-            raise OpenAICompatibleError(
+            raise _provider_error(
                 "cloud provider model list has an unexpected shape",
                 "provider_malformed_response",
             )
@@ -168,7 +180,7 @@ class OpenAICompatibleProvider:
 
     async def show_model(self, model: str) -> dict[str, object]:
         if not model or len(model) > 256:
-            raise ValueError("model must be a non-empty identifier")
+            raise _value_error("model must be a non-empty identifier")
         response = await self._request("GET", f"/models/{quote(model, safe='')}")
         return self._json_object(response)
 
@@ -180,9 +192,9 @@ class OpenAICompatibleProvider:
     ) -> AsyncIterator[str]:
         """Yield text deltas from a Server-Sent Events chat completion."""
         if not model:
-            raise ValueError("model is required for cloud chat")
+            raise _value_error("model is required for cloud chat")
         if not -2.0 <= temperature <= 2.0:
-            raise ValueError("temperature must be between -2 and 2")
+            raise _value_error("temperature must be between -2 and 2")
 
         payload: dict[str, object] = {
             "model": model,
@@ -212,7 +224,7 @@ class OpenAICompatibleProvider:
                     try:
                         event = json.loads(data)
                     except json.JSONDecodeError as exc:
-                        raise OpenAICompatibleError(
+                        raise _provider_error(
                             "cloud provider sent a malformed stream event",
                             "provider_malformed_response",
                         ) from exc
@@ -232,12 +244,12 @@ class OpenAICompatibleProvider:
         except asyncio.CancelledError:
             raise
         except httpx.TimeoutException as exc:
-            raise OpenAICompatibleError(
+            raise _provider_error(
                 "cloud response timed out",
                 "provider_timeout",
             ) from exc
         except httpx.RequestError as exc:
-            raise OpenAICompatibleError(
+            raise _provider_error(
                 "cloud streaming request failed",
                 "provider_connection_error",
             ) from exc
@@ -254,9 +266,9 @@ class OpenAICompatibleProvider:
     ) -> dict[str, object]:
         """Request JSON-object output and parse it without executing model data."""
         if not model:
-            raise ValueError("model is required for cloud chat")
+            raise _value_error("model is required for cloud chat")
         if not -2.0 <= temperature <= 2.0:
-            raise ValueError("temperature must be between -2 and 2")
+            raise _value_error("temperature must be between -2 and 2")
         structured_messages = [
             *messages,
             {
@@ -281,26 +293,26 @@ class OpenAICompatibleProvider:
         payload = self._json_object(response)
         choices = payload.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise OpenAICompatibleError(
+            raise _provider_error(
                 "cloud provider returned no structured completion",
                 "provider_malformed_response",
             )
         message = choices[0].get("message")
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str):
-            raise OpenAICompatibleError(
+            raise _provider_error(
                 "cloud provider returned no structured content",
                 "provider_malformed_response",
             )
         try:
             result = json.loads(content)
         except json.JSONDecodeError as exc:
-            raise OpenAICompatibleError(
+            raise _provider_error(
                 "cloud provider returned invalid structured JSON",
                 "provider_malformed_response",
             ) from exc
         if not isinstance(result, dict):
-            raise OpenAICompatibleError(
+            raise _provider_error(
                 "structured completion must be a JSON object",
                 "provider_malformed_response",
             )
@@ -308,7 +320,7 @@ class OpenAICompatibleProvider:
 
     async def embed(self, text: str, model: str | None = None) -> list[float]:
         if not model:
-            raise ValueError("embedding model is required")
+            raise _value_error("embedding model is required")
         response = await self._request(
             "POST",
             "/embeddings",
@@ -317,7 +329,7 @@ class OpenAICompatibleProvider:
         payload = self._json_object(response)
         data = payload.get("data")
         if not isinstance(data, list) or not data or not isinstance(data[0], dict):
-            raise OpenAICompatibleError(
+            raise _provider_error(
                 "cloud provider returned no embedding",
                 "provider_malformed_response",
             )
@@ -326,7 +338,7 @@ class OpenAICompatibleProvider:
             isinstance(value, (int, float)) and not isinstance(value, bool)
             for value in embedding
         ):
-            raise OpenAICompatibleError(
+            raise _provider_error(
                 "cloud provider returned an invalid embedding",
                 "provider_malformed_response",
             )
