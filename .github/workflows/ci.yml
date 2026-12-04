@@ -62,6 +62,10 @@ jobs:
         run: npx eslint .
         working-directory: apps/desktop
 
+      - name: Print formatted credential settings for review
+        run: npx prettier src/App.tsx | sed -n '/^function CredentialSettings()/,/^function SettingsScreen()/p'
+        working-directory: apps/desktop
+
       - name: Frontend format check
         run: npx prettier --check .
         working-directory: apps/desktop
