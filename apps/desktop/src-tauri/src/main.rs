@@ -357,6 +357,34 @@ fn credential_entry(provider_id: &str) -> Result<keyring::Entry, String> {
 }
 
 #[command]
+async fn deactivate_cloud_provider(
+    handle: State<'_, SidecarHandle>,
+    provider_id: String,
+) -> Result<(), String> {
+    if provider_id != "openai" && provider_id != "openai_compatible" {
+        return Err("provider is not supported by the current cloud adapter".to_string());
+    }
+    let port = (*handle.port.lock().unwrap())
+        .ok_or_else(|| "sidecar not running".to_string())?;
+    let internal_token = handle
+        .internal_auth_token
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "native sidecar bridge unavailable".to_string())?;
+    let url = format!("http://127.0.0.1:{port}/internal/providers/{}", provider_id);
+    tauri::async_runtime::spawn_blocking(move || {
+        ureq::delete(&url)
+            .set("X-Jarvis-Internal-Token", &internal_token)
+            .call()
+            .map(|_| ())
+            .map_err(|_| "sidecar could not deactivate the cloud provider".to_string())
+    })
+    .await
+    .map_err(|_| "native provider deactivation task failed".to_string())?
+}
+
+#[command]
 async fn store_cloud_credential(provider_id: String, secret: String) -> Result<(), String> {
     let secret = zeroize::Zeroizing::new(secret);
     validate_provider_id(&provider_id)?;
@@ -508,6 +536,7 @@ fn main() {
         .manage(SidecarHandle::default())
         .invoke_handler(tauri::generate_handler![
             activate_cloud_provider,
+            deactivate_cloud_provider,
             start_sidecar,
             stop_sidecar,
             restart_sidecar,

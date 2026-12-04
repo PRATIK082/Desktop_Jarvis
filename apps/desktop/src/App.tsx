@@ -912,6 +912,13 @@ function CredentialSettings() {
   });
   const [busy, setBusy] = useState<CloudCredentialId | null>(null);
   const [notice, setNotice] = useState("");
+  const [baseUrl, setBaseUrl] = useState("https://api.openai.com/v1");
+  const [connected, setConnected] = useState<Record<CloudCredentialId, boolean>>({
+    openai: false,
+    anthropic: false,
+    gemini: false,
+    openai_compatible: false,
+  });
 
   const refreshStatus = useCallback(async () => {
     const entries = await Promise.all(
@@ -959,16 +966,45 @@ function CredentialSettings() {
     }
   };
 
+  const activateCredential = async (providerId: CloudCredentialId) => {
+    if (providerId !== "openai" && providerId !== "openai_compatible") {
+      setNotice("This provider adapter is not available yet.");
+      return;
+    }
+    if (providerId === "openai_compatible" && !baseUrl.trim()) {
+      setNotice("Enter an HTTPS base URL for the compatible provider.");
+      return;
+    }
+    setBusy(providerId);
+    setNotice("");
+    try {
+      await invoke("activate_cloud_provider", {
+        providerId,
+        baseUrl: providerId === "openai_compatible" ? baseUrl.trim() : null,
+      });
+      setConnected((current) => ({ ...current, [providerId]: true }));
+      setNotice("Provider credential delivered to the sidecar securely. Cloud routing remains disabled until explicitly enabled.");
+    } catch {
+      setNotice("Could not activate the provider. Confirm JARVIS is running and the credential is stored.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
   const removeCredential = async (providerId: CloudCredentialId) => {
     setBusy(providerId);
     setNotice("");
     try {
+      if (connected[providerId]) {
+        await invoke("deactivate_cloud_provider", { providerId });
+        setConnected((current) => ({ ...current, [providerId]: false }));
+      }
       await invoke("delete_cloud_credential", { providerId });
       setStored((current) => ({ ...current, [providerId]: false }));
-      setNotice("Credential removed from the operating-system vault.");
+      setNotice("Credential removed from the operating-system vault and sidecar.");
     } catch {
       setNotice(
-        "Could not remove the credential from the operating-system vault.",
+        "Could not fully disconnect the provider. The stored credential was retained when disconnection failed.",
       );
     } finally {
       setBusy(null);
@@ -1002,6 +1038,21 @@ function CredentialSettings() {
                     : "No credential stored"}
               </span>
             </div>
+            {provider.id === "openai_compatible" ? (
+              <input
+                type="url"
+                value={baseUrl}
+                onChange={(event) => setBaseUrl(event.target.value)}
+                placeholder="https://provider.example/v1"
+                aria-label="OpenAI-compatible base URL"
+                className="w-full rounded-lg border border-surface-panel bg-surface-deep px-3 py-2 text-light"
+              />
+            ) : null}
+            {provider.id !== "openai" && provider.id !== "openai_compatible" ? (
+              <p className="text-xs text-surface-panel">
+                Credential vault storage is available; this provider adapter is not implemented yet.
+              </p>
+            ) : null}
             <div className="flex flex-wrap gap-2">
               <input
                 type="password"
@@ -1026,6 +1077,16 @@ function CredentialSettings() {
               >
                 {busy === provider.id ? "Saving…" : "Save"}
               </Button>
+              {provider.id === "openai" || provider.id === "openai_compatible" ? (
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  disabled={busy !== null || stored[provider.id] !== true || connected[provider.id]}
+                  onClick={() => void activateCredential(provider.id)}
+                >
+                  {connected[provider.id] ? "Connected" : busy === provider.id ? "Connecting…" : "Connect"}
+                </Button>
+              ) : null}
               <Button
                 variant="danger"
                 size="sm"

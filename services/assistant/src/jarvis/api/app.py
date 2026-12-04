@@ -429,6 +429,25 @@ def _configure_internal_cloud_provider(app: FastAPI) -> None:
             ) from exc
 
 
+    @app.delete("/internal/providers/{provider_id}")
+    async def deactivate_cloud_provider(
+        provider_id: str,
+        native_token: str | None = Header(default=None, alias="X-Jarvis-Internal-Token"),
+    ) -> dict[str, object]:
+        _verify_internal_token(native_token)
+        if provider_id not in {"openai", "openai_compatible"}:
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail="unsupported cloud provider",
+            )
+        removed = await _get_cloud_provider_manager().remove(provider_id)
+        return {"provider_id": provider_id, "deactivated": removed}
+
+    @app.on_event("shutdown")
+    async def _close_cloud_providers() -> None:
+        await _get_cloud_provider_manager().close()
+
+
 def _configure_transcribe(app: FastAPI) -> None:
     @app.post("/v1/transcribe")
     async def transcribe(
