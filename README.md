@@ -27,6 +27,12 @@ No cloud, no telemetry, no paid APIs for core features.
 - **ErrorBoundary** safety net so crashes show cause + reload instead of a
   blank screen.
 
+## Demo
+
+![JARVIS Desktop demo](assets/demo.gif)
+
+_Local desktop UI: chat, voice-to-text dictation, settings, and adaptive layout._
+
 ## Architecture
 
 ```
@@ -125,3 +131,6 @@ Copy `.env.example` to `.env` and adjust. See `.env.example` for all keys
 ## License
 
 MIT (see LICENSE).
+## Development roadmap
+
+The staged implementation backlog, including local/cloud model routing, memory evolution, privacy-controlled activity awareness, plugins/MCP, computer use and multi-agent execution, is maintained in [`docs/IMPLEMENTATION_BACKLOG.md`](docs/IMPLEMENTATION_BACKLOG.md). The broader product and architecture vision is documented in [`docs/PRODUCTION_GLOBAL_PLAN.md`](docs/PRODUCTION_GLOBAL_PLAN.md).

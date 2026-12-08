@@ -11,12 +11,13 @@ from __future__ import annotations
 import asyncio
 import io
 import os
+import re
 import tempfile
 from collections.abc import AsyncIterator
 from typing import Any
 
 try:
-    import numpy as _np
+    import numpy as _np  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover — numpy optional
     _np = None  # type: ignore[assignment]
 
@@ -26,17 +27,62 @@ except ImportError:  # pragma: no cover — faster-whisper optional
     WhisperModel = None  # type: ignore[assignment, misc]
 
 try:
-    import av as _av
+    import av as _av  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover — av optional (pulled by faster-whisper)
     _av = None  # type: ignore[assignment]
 
 try:
-    import piper as _piper
+    import piper as _piper  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover — piper optional
     _piper = None  # type: ignore[assignment]
 
 from jarvis.config import settings
 from jarvis.telemetry.logger import log_event
+
+# Whisper segments whose no-speech probability is at least this high are
+# treated as silence/noise and dropped from the transcript.
+_NO_SPEECH_THRESHOLD = 0.6
+# Lenient fallback: looser no-speech cut and the shortest clip worth retrying.
+_LENIENT_NO_SPEECH_THRESHOLD = 0.85
+_MIN_FALLBACK_SECONDS = 0.8
+# A phrase repeated at least this often is boilerplate, not speech.
+_REPEAT_MIN_SENTENCES = 3
+
+# Boilerplate Whisper invents on silence/noise. Rejected only on the lenient
+# fallback pass, where no VAD has already removed the silence.
+_HALLUCINATION_PHRASES = frozenset(
+    {
+        "thank you",
+        "thanks for watching",
+        "thank you for watching",
+        "ill see you in the next video",
+        "see you in the next video",
+        "thats what im talking about",
+        "where did the big house go",
+        "please subscribe",
+        "like and subscribe",
+        "subtitles by",
+        "bye",
+        "okay",
+        "you",
+    }
+)
+
+
+def _normalize_transcript(text: str) -> str:
+    return re.sub(r"[^a-z0-9 ]+", "", text.lower()).strip()
+
+
+def _is_hallucinated(text: str) -> bool:
+    """True when text looks like Whisper boilerplate rather than speech."""
+    norm = _normalize_transcript(text)
+    if not norm:
+        return True
+    if norm in _HALLUCINATION_PHRASES:
+        return True
+    # Repeated identical sentence, e.g. "Thank you. Thank you. Thank you."
+    sentences = [s.strip() for s in re.split(r"[.!?]+", norm) if s.strip()]
+    return len(sentences) >= _REPEAT_MIN_SENTENCES and len(set(sentences)) == 1
 
 
 class FasterWhisperSTT:
@@ -158,10 +204,7 @@ class FasterWhisperSTT:
                 )
                 return ""
             duration_s = len(samples) / 16000.0
-            segments, _ = self._model.transcribe(
-                samples, language=settings.stt_language
-            )
-            text = "".join(seg.text for seg in segments)
+            text = self._transcribe_samples(samples)
             log_event(
                 "jarvis.audio.providers",
                 "faster_whisper_transcribed",
@@ -213,8 +256,55 @@ class FasterWhisperSTT:
         if self._model is None or _np is None:
             return ""
         samples = _np.frombuffer(audio, dtype=_np.int16).astype(_np.float32) / 32768.0
-        segments, _ = self._model.transcribe(samples, language=settings.stt_language)
-        return "".join(seg.text for seg in segments)
+        return self._transcribe_samples(samples)
+
+    def _transcribe_samples(self, samples: Any) -> str:
+        """Transcribe PCM samples: strict VAD pass, then a lenient fallback.
+
+        The strict pass removes silence (and with it most Whisper
+        hallucinations). If it yields nothing on an audible clip, retry
+        without VAD so quiet speech is not lost, and reject boilerplate
+        phrases Whisper invents on silence.
+        """
+        if self._model is None:
+            return ""
+        segments, _ = self._model.transcribe(
+            samples,
+            language=settings.stt_language,
+            vad_filter=True,
+            condition_on_previous_text=False,
+            no_speech_threshold=0.6,
+            log_prob_threshold=-1.0,
+            temperature=0.0,
+        )
+        text = "".join(
+            seg.text for seg in segments if seg.no_speech_prob < _NO_SPEECH_THRESHOLD
+        ).strip()
+        if text:
+            return text
+        if _np is None or len(samples) / 16000.0 < _MIN_FALLBACK_SECONDS:
+            return ""
+        segments, _ = self._model.transcribe(
+            samples,
+            language=settings.stt_language,
+            vad_filter=False,
+            condition_on_previous_text=False,
+            no_speech_threshold=0.85,
+            log_prob_threshold=-2.0,
+            temperature=0.0,
+        )
+        fallback = "".join(
+            seg.text for seg in segments if seg.no_speech_prob < _LENIENT_NO_SPEECH_THRESHOLD
+        ).strip()
+        if _is_hallucinated(fallback):
+            return ""
+        log_event(
+            "jarvis.audio.providers",
+            "faster_whisper_lenient_fallback",
+            level="info",
+            details={"chars": len(fallback)},
+        )
+        return fallback
 
 
 class PiperTTS:

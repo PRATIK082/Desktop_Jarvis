@@ -16,7 +16,7 @@ from typing import Protocol, runtime_checkable
 class STTProvider(Protocol):
     """Speech-to-text provider. Stream transcripts from audio."""
 
-    async def transcribe_stream(self, audio_chunks: AsyncIterator[bytes]) -> AsyncIterator[str]:
+    def transcribe_stream(self, audio_chunks: AsyncIterator[bytes]) -> AsyncIterator[str]:
         ...
 
     async def health(self) -> bool:
@@ -27,7 +27,7 @@ class STTProvider(Protocol):
 class WakeWordProvider(Protocol):
     """Optional wake-word detection provider."""
 
-    async def detect(self, audio_chunks: AsyncIterator[bytes]) -> AsyncIterator[bool]:
+    def detect(self, audio_chunks: AsyncIterator[bytes]) -> AsyncIterator[bool]:
         ...
 
     async def health(self) -> bool:
@@ -38,7 +38,7 @@ class WakeWordProvider(Protocol):
 class TTSProvider(Protocol):
     """Text-to-speech provider. Stream audio from text."""
 
-    async def synthesize_stream(self, text: str) -> AsyncIterator[bytes]:
+    def synthesize_stream(self, text: str) -> AsyncIterator[bytes]:
         ...
 
     async def health(self) -> bool:
@@ -46,8 +46,13 @@ class TTSProvider(Protocol):
 
 
 @runtime_checkable
-class OllamaProvider(Protocol):
-    """Ollama local LLM provider (Agent.md §8)."""
+class LLMProvider(Protocol):
+    """Provider-neutral contract for chat, structured output and embeddings.
+
+    Implementations should be constructed lazily. Provider-specific
+    exceptions should expose a stable error_code and must not leak
+    credentials or raw request payloads in their messages.
+    """
 
     async def health_check(self) -> bool:
         ...
@@ -58,7 +63,7 @@ class OllamaProvider(Protocol):
     async def show_model(self, model: str) -> dict[str, object]:
         ...
 
-    async def chat_stream(
+    def chat_stream(
         self,
         messages: list[dict[str, object]],
         model: str | None = None,
@@ -83,6 +88,11 @@ class OllamaProvider(Protocol):
 
     async def get_runtime_metrics(self) -> dict[str, object]:
         ...
+
+
+@runtime_checkable
+class OllamaProvider(LLMProvider, Protocol):
+    """Backward-compatible name for an Ollama-compatible LLM provider."""
 
 
 @dataclass

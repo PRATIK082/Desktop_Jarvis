@@ -81,26 +81,32 @@ def test_memory_stub_verdict_unverified() -> None:
     assert result.message
 
 
-def test_clipboard_read_verdict_ask() -> None:
+def test_clipboard_read_is_real_or_unsupported() -> None:
+    import os
+
     registry = build_default_registry()
     result = registry.execute("get_clipboard_text", {})
-    assert result.verdict == "ask"
-    assert result.message
+    if os.name == "nt":
+        assert result.ok is True
+        assert "text" in result.result
+        assert result.verdict == "done"
+    else:
+        assert result.ok is False
+        assert result.error_code == "unsupported_platform"
 
 
-def test_open_application_delegates_with_started_verdict() -> None:
+def test_open_application_rejects_unknown_app() -> None:
     registry = build_default_registry()
-    result = registry.execute("open_application", {"name": "notepad"})
-    assert result.ok is True
-    assert result.verdict == "started"
-    assert result.message
+    result = registry.execute("open_application", {"name": "definitely-not-allowed"})
+    assert result.ok is False
+    assert result.error_code == "not_allowlisted"
 
 
-def test_open_url_delegates_with_started_verdict() -> None:
+def test_open_url_rejects_non_http_scheme() -> None:
     registry = build_default_registry()
-    result = registry.execute("open_url", {"url": "https://example.com"})
-    assert result.ok is True
-    assert result.verdict == "started"
+    result = registry.execute("open_url", {"url": "file:///etc/passwd"})
+    assert result.ok is False
+    assert result.error_code == "invalid_scheme"
 
 
 def test_notification_stub_verdict_started() -> None:

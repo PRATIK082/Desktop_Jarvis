@@ -20,7 +20,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
-          cache: "npm"
 
       - name: Set up Python ${{ matrix.python-version }}
         uses: actions/setup-python@v5
@@ -29,12 +28,28 @@ jobs:
           cache: "pip"
 
       - name: Install Node dependencies
-        run: npm ci --workspaces
+        run: npm install --workspaces --no-audit --no-fund
 
       - name: Install Python dependencies
         run: |
           pip install -e services/assistant
           pip install ruff mypy pytest pytest-asyncio
+
+      - name: Install Linux system dependencies for Tauri
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            build-essential \
+            curl \
+            wget \
+            file \
+            libxdo-dev \
+            libssl-dev \
+            librsvg2-dev \
+            libayatana-appindicator3-dev \
+            libdbus-1-dev \
+            pkg-config
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
@@ -67,8 +82,16 @@ jobs:
         run: pytest
         working-directory: services/assistant
 
+      - name: Rust format check
+        run: cargo fmt --all -- --check
+        working-directory: apps/desktop/src-tauri
+
       - name: Rust check
         run: cargo check
+        working-directory: apps/desktop/src-tauri
+
+      - name: Rust tests
+        run: cargo test
         working-directory: apps/desktop/src-tauri
 
   dependency-audit:

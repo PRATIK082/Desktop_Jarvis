@@ -101,6 +101,9 @@ app.build/
 .turbo/
 
 
+# --- Vendored third-party source (fetched by setup scripts) ---
+services/computer-use/ufo/
+
 # --- AI agent / tooling (local only, never committed) ---
 Agent.md
 AGENTS.md

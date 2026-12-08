@@ -23,7 +23,10 @@ class Settings(BaseSettings):
     # Sidecar network (loopback only, ephemeral port chosen by Tauri host)
     host: str = Field("127.0.0.1", description="Bind address (loopback only)")
     port: int = Field(0, description="0 = ephemeral free port chosen by Tauri")
-    auth_token: str = Field("", description="Per-launch ephemeral auth token (set by Tauri host)")
+    auth_token: str = Field("", description="Per-launch UI auth token (set by Tauri host)")
+    internal_auth_token: str = Field(
+        "", description="Native-only sidecar bridge token (never sent to UI)"
+    )
 
     # Ollama
     ollama_base_url: str = Field("http://127.0.0.1:11434", description="Ollama base URL")
@@ -62,14 +65,22 @@ class Settings(BaseSettings):
     # STT / TTS provider selection (E2: real local providers are the default;
     # both degrade gracefully when their package/model is not installed)
     stt_provider: str = Field("faster_whisper", description="STT provider: faster_whisper or mock")
-    stt_model: str = Field("base", description="faster-whisper model size (tiny/base/small/medium)")
+    stt_model: str = Field(
+        "small.en", description="faster-whisper model size (tiny/base/small/medium)"
+    )
     stt_language: str = Field("en", description="STT recognition language code")
     tts_provider: str = Field("piper", description="TTS provider: piper or mock")
     tts_voice: str | None = Field(None, description="Piper voice model path (None = default voice)")
 
     # Engine selection (clean-room engine abstraction)
     engine: str = Field("local", description="Active engine: local or cloud")
-    cloud_api_key: str = Field("", description="Operator-provided cloud engine key (never logged)")
+    llm_routing_mode: str = Field(
+        "local_only",
+        description="Model routing policy: local_only, ask_before_cloud, cloud_allowed",
+    )
+    cloud_providers_enabled: bool = Field(
+        False, description="Allow configured cloud provider adapters"
+    )
 
     # VAD
     vad_enabled: bool = Field(True, description="Enable voice activity detection")

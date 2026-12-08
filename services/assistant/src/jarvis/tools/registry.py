@@ -21,10 +21,18 @@ filesystem access, or security-control modification.
 
 from __future__ import annotations
 
+import html as html_lib
+import json
 import os
 import platform
+import re
 import shutil
+import subprocess
 import tempfile
+import time
+import urllib.parse
+import urllib.request
+import webbrowser
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -44,6 +52,27 @@ ALLOWED_APPLICATIONS: dict[str, str] = {
     "notepad": "notepad.exe",
     "calculator": "calc.exe",
     "explorer": "explorer.exe",
+    "cmd": "cmd.exe",
+    "powershell": "powershell.exe",
+    "paint": "mspaint.exe",
+    "task manager": "taskmgr.exe",
+    "settings": "ms-settings:",
+    "vscode": "code",
+    "chrome": "chrome",
+    "edge": "msedge",
+    "excel": "EXCEL.EXE",
+    "word": "WINWORD.EXE",
+    "outlook": "OUTLOOK.EXE",
+}
+
+# Process image names for close_application (only what we can target safely).
+CLOSABLE_APPLICATIONS: dict[str, str] = {
+    "notepad": "notepad.exe",
+    "explorer": "explorer.exe",
+    "paint": "mspaint.exe",
+    "vscode": "Code.exe",
+    "chrome": "chrome.exe",
+    "edge": "msedge.exe",
 }
 
 # Max search results to return from search_allowed_files.
@@ -126,7 +155,185 @@ def _validate_path(path: str, workspace: str = ALLOWED_WORKSPACE) -> str:
     return canon
 
 
+# ── desktop control helpers (Windows-native, stdlib only) ──────────────
+
+_IS_WINDOWS = os.name == "nt"
+_NO_WINDOW = 0x08000000 if _IS_WINDOWS else 0  # CREATE_NO_WINDOW
+
+
+def _run_powershell(
+    script: str, stdin_text: str | None = None, timeout: float = 10.0
+) -> subprocess.CompletedProcess[str]:
+    """Run one fixed PowerShell script (never model-provided code)."""
+    return subprocess.run(  # noqa: S603 - fixed script, never model-provided code
+        ["powershell", "-NoProfile", "-NonInteractive", "-Command", script],  # noqa: S607
+        input=stdin_text,
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        creationflags=_NO_WINDOW,
+        check=False,
+    )
+
+
+def _set_clipboard(text: str) -> bool:
+    if not _IS_WINDOWS:
+        return False
+    try:
+        return _run_powershell("$input | Set-Clipboard", stdin_text=text).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _get_clipboard() -> str:
+    if not _IS_WINDOWS:
+        return ""
+    try:
+        proc = _run_powershell("Get-Clipboard -Raw")
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return proc.stdout.rstrip("\r\n") if proc.returncode == 0 else ""
+
+
+def _user32() -> Any:
+    import ctypes  # noqa: PLC0415
+
+    return ctypes.windll.user32  # type: ignore[attr-defined]
+
+
+def _enum_windows() -> list[dict[str, Any]]:
+    """List visible top-level windows with a title."""
+    if not _IS_WINDOWS:
+        return []
+    import ctypes  # noqa: PLC0415
+    from ctypes import wintypes  # noqa: PLC0415
+
+    user32 = _user32()
+    windows: list[dict[str, Any]] = []
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def _callback(hwnd: int, _lparam: int) -> bool:
+        if user32.IsWindowVisible(hwnd):
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                title = buf.value.strip()
+                if title:
+                    windows.append({"handle": int(hwnd or 0), "title": title})
+        return True
+
+    user32.EnumWindows(enum_proc(_callback), 0)
+    return windows
+
+
+def _find_window(query: str) -> dict[str, Any] | None:
+    q = query.strip().lower()
+    if not q:
+        return None
+    for window in _enum_windows():
+        if q in str(window["title"]).lower():
+            return window
+    return None
+
+
+def _focus_window(handle: int) -> bool:
+    if not _IS_WINDOWS:
+        return False
+    user32 = _user32()
+    user32.ShowWindow(handle, 9)  # SW_RESTORE
+    return bool(user32.SetForegroundWindow(handle))
+
+
+def _send_keys(vk: int, ctrl: bool = False) -> None:
+    user32 = _user32()
+    vk_control, keyup = 0x11, 0x0002
+    if ctrl:
+        user32.keybd_event(vk_control, 0, 0, 0)
+    user32.keybd_event(vk, 0, 0, 0)
+    user32.keybd_event(vk, 0, keyup, 0)
+    if ctrl:
+        user32.keybd_event(vk_control, 0, keyup, 0)
+
+
+def _parse_ddg_results(page: str, limit: int) -> list[dict[str, str]]:
+    """Extract title/url/snippet triples from a DuckDuckGo HTML page."""
+    anchors = re.findall(
+        r'<a[^>]*class="result__a"[^>]*href="([^"]+)"[^>]*>(.*?)</a>',
+        page,
+        flags=re.DOTALL,
+    )
+    snippets = re.findall(
+        r'class="result__snippet"[^>]*>(.*?)</(?:a|div)>',
+        page,
+        flags=re.DOTALL,
+    )
+    results: list[dict[str, str]] = []
+    for index, (href, raw_title) in enumerate(anchors[:limit]):
+        url = html_lib.unescape(href)
+        if "uddg=" in url:
+            params = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)
+            url = params.get("uddg", [url])[0]
+        if url.startswith("//"):
+            url = "https:" + url
+        title = html_lib.unescape(re.sub(r"<[^>]+>", "", raw_title)).strip()
+        snippet = ""
+        if index < len(snippets):
+            snippet = html_lib.unescape(re.sub(r"<[^>]+>", " ", snippets[index]))
+            snippet = re.sub(r"\s+", " ", snippet).strip()
+        results.append({"title": title, "url": url, "snippet": snippet})
+    return results
+
+
 # ── registry ------------------------------------------------------------
+
+
+# ── local computer-use bridge (Microsoft UFO) ──────────────────────────
+
+UFO_BRIDGE_URL = os.environ.get("JARVIS_UFO_BRIDGE_URL", "http://127.0.0.1:8790")
+COMPUTER_USE_DIR = os.path.abspath(
+    os.environ.get(
+        "JARVIS_COMPUTER_USE_DIR",
+        os.path.join(os.path.dirname(__file__), "..", "..", "..", "..", "computer-use"),
+    )
+)
+
+
+def _ufo_bridge_health() -> dict[str, Any] | None:
+    """Return the bridge health payload, or None when it is not running."""
+    try:
+        with urllib.request.urlopen(f"{UFO_BRIDGE_URL}/health", timeout=1.5) as resp:  # noqa: S310
+            data = json.loads(resp.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _ensure_ufo_bridge() -> bool:
+    """Start the local UFO bridge if needed; True when it is reachable."""
+    if _ufo_bridge_health() is not None:
+        return True
+    python = os.path.join(COMPUTER_USE_DIR, ".venv", "Scripts", "python.exe")
+    server = os.path.join(COMPUTER_USE_DIR, "server.py")
+    if not (os.path.isfile(python) and os.path.isfile(server)):
+        return False
+    flags = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)) | int(
+        getattr(subprocess, "DETACHED_PROCESS", 0)
+    )
+    subprocess.Popen(  # noqa: S603 - fixed interpreter and script paths
+        [python, server],
+        cwd=COMPUTER_USE_DIR,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=flags,
+        close_fds=True,
+    )
+    for _ in range(20):
+        time.sleep(0.5)
+        if _ufo_bridge_health() is not None:
+            return True
+    return False
 
 
 class ToolRegistry:
@@ -451,48 +658,308 @@ class ListRunningApplications(Tool):
 
 
 class GetClipboardText(Tool):
-    """Level 2: get clipboard text (requires approval / explicit permission)."""
+    """Level 2: read the clipboard text."""
 
     def execute(self, args: dict[str, Any]) -> ToolResult:
+        del args
+        if not _IS_WINDOWS:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="unsupported_platform",
+                message="clipboard read is currently Windows-only",
+            )
+        text = _get_clipboard()
         return ToolResult(
             tool_id=self.definition.id,
             ok=True,
-            result={"text": "", "note": "clipboard read requires UI approval"},
-            message="nothing was read — clipboard access needs your approval first",
-            verdict="ask",
+            result={"text": text[:10000], "length": len(text)},
         )
 
 
 class OpenApplication(Tool):
-    """Level 2: open an application from the allowlist."""
+    """Level 2: open an application from the allowlist (real launch)."""
 
     def execute(self, args: dict[str, Any]) -> ToolResult:
         name = str(args.get("name", ""))
-        resolved = ALLOWED_APPLICATIONS.get(name)
-        if resolved is None:
+        command = ALLOWED_APPLICATIONS.get(name)
+        if command is None:
             return ToolResult(
                 tool_id=self.definition.id,
                 ok=False,
                 error_code="not_allowlisted",
                 message=f"application not in allowlist: {name}",
             )
-        # Never accept arbitrary executable arguments from the model.
+        if not _IS_WINDOWS:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="unsupported_platform",
+                message="application launch is currently Windows-only",
+            )
+        # Fixed allowlisted command only: the model never supplies the command.
+        try:
+            subprocess.Popen(  # noqa: S603 - fixed allowlisted command
+                ["cmd", "/c", "start", "", command],  # noqa: S607
+                creationflags=_NO_WINDOW,
+            )
+        except OSError as exc:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="launch_failed",
+                message=str(exc),
+            )
         return ToolResult(
             tool_id=self.definition.id,
             ok=True,
-            result={
-                "name": name,
-                "resolved": resolved,
-                "launched": False,
-                "note": "launch performed by Tauri host after approval",
-            },
-            message="handed to the Tauri host for launch — outcome follows separately",
-            verdict="started",
+            result={"name": name, "command": command, "launched": True},
+            message="launch requested; confirm the window appeared",
+            verdict="unverified",
+        )
+
+
+class CloseApplication(Tool):
+    """Level 2: close an allowlisted application (graceful taskkill)."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        name = str(args.get("name", ""))
+        image = CLOSABLE_APPLICATIONS.get(name)
+        if image is None:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="not_allowlisted",
+                message=f"application not closable by JARVIS: {name}",
+            )
+        if not _IS_WINDOWS:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="unsupported_platform",
+                message="application close is currently Windows-only",
+            )
+        try:
+            completed = subprocess.run(  # noqa: S603 - fixed taskkill invocation
+                ["taskkill", "/IM", image, "/T"],  # noqa: S607
+                capture_output=True,
+                text=True,
+                timeout=10,
+                creationflags=_NO_WINDOW,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as exc:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="close_failed",
+                message=str(exc),
+            )
+        if completed.returncode != 0:
+            detail = (completed.stderr or completed.stdout).strip()[:300]
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="not_running",
+                message=detail or f"{name} is not running",
+            )
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={"name": name, "process": image, "closed": True},
+        )
+
+
+class ListWindows(Tool):
+    """Level 1: list visible top-level windows."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        del args
+        windows = _enum_windows()
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={"windows": windows[:100], "count": len(windows)},
+        )
+
+
+class FocusWindow(Tool):
+    """Level 2: bring a window matching a title fragment to the foreground."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        query = str(args.get("title", "")).strip()
+        window = _find_window(query)
+        if window is None:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="window_not_found",
+                message=f"no visible window matching: {query}",
+            )
+        focused = _focus_window(int(window["handle"]))
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=focused,
+            result={"title": window["title"], "handle": window["handle"], "focused": focused},
+            error_code=None if focused else "focus_failed",
+            message=None if focused else "window found but Windows refused focus",
+            verdict="done" if focused else "unverified",
+        )
+
+
+class TypeText(Tool):
+    """Level 2: paste text into the focused window (clipboard + Ctrl+V)."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        text = str(args.get("text", ""))
+        submit = bool(args.get("submit", False))
+        if not text:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="empty_text",
+                message="text is required",
+            )
+        if not _IS_WINDOWS:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="unsupported_platform",
+                message="typing is currently Windows-only",
+            )
+        if not _set_clipboard(text):
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="clipboard_failed",
+                message="could not place text on the clipboard",
+            )
+        _send_keys(0x56, ctrl=True)  # Ctrl+V
+        if submit:
+            _send_keys(0x0D)  # Enter
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={"typed_chars": len(text), "submitted": submit},
+            message="text pasted into the focused window; confirm the content",
+            verdict="unverified",
+        )
+
+
+class WebSearch(Tool):
+    """Level 1: search the web and return titles, URLs and snippets."""
+
+    _MAX_RESULTS = 5
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        query = str(args.get("query", "")).strip()
+        if not query:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="empty_query",
+                message="query is required",
+            )
+        url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(query)
+        request = urllib.request.Request(  # noqa: S310 - https URL only
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) JARVIS/0.1"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:  # noqa: S310 - https only
+                page = response.read().decode("utf-8", "replace")
+        except OSError as exc:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="web_search_failed",
+                message=str(exc),
+                result={"query": query, "search_url": url},
+            )
+        results = _parse_ddg_results(page, self._MAX_RESULTS)
+        if not results:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=True,
+                result={"query": query, "results": [], "search_url": url},
+                message="no results parsed; open the search URL instead",
+                verdict="unverified",
+            )
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={"query": query, "results": results, "search_url": url},
+        )
+
+
+class WindowsAgent(Tool):
+    """Level 2: delegate a desktop task to the local Microsoft UFO agent."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        task_id = str(args.get("task_id", "")).strip()
+        if not _ensure_ufo_bridge():
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="computer_use_unavailable",
+                message=(
+                    "Local UFO bridge is not available. Run "
+                    "services/computer-use/setup.ps1, then retry."
+                ),
+            )
+        wait_s = max(1, min(int(args.get("wait_s", 15)), 300))
+        if not task_id:
+            request = str(args.get("request", "")).strip()
+            if not request:
+                return ToolResult(
+                    tool_id=self.definition.id,
+                    ok=False,
+                    error_code="invalid_arguments",
+                    message="provide either request (new task) or task_id (check task)",
+                )
+            payload = json.dumps({"request": request}).encode("utf-8")
+            post = urllib.request.Request(  # noqa: S310 - fixed local bridge URL
+                f"{UFO_BRIDGE_URL}/task",
+                data=payload,
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(post, timeout=10) as resp:  # noqa: S310
+                task_id = str(json.loads(resp.read().decode("utf-8"))["task_id"])
+        deadline = time.monotonic() + wait_s
+        status: dict[str, Any] = {}
+        while True:
+            task_url = f"{UFO_BRIDGE_URL}/task/{task_id}"
+            with urllib.request.urlopen(task_url, timeout=10) as resp:  # noqa: S310
+                status = json.loads(resp.read().decode("utf-8"))
+            if status.get("status") in ("succeeded", "failed", "timed_out"):
+                break
+            if time.monotonic() >= deadline:
+                break
+            time.sleep(1.5)
+        state = str(status.get("status", "unknown"))
+        output = status.get("output") or []
+        tail = output[-15:] if isinstance(output, list) else []
+        succeeded = state == "succeeded"
+        still_running = state in ("queued", "running")
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=succeeded or still_running,
+            result={"task_id": task_id, "status": state, "output_tail": tail},
+            error_code=None if succeeded or still_running else state,
+            message=(
+                None
+                if succeeded
+                else f"UFO is still working; call again with task_id={task_id}"
+                if still_running
+                else str(status.get("error") or f"UFO task status: {state}")
+            ),
+            verdict="done" if succeeded else "unverified",
         )
 
 
 class OpenUrl(Tool):
-    """Level 2: open a URL (http/https by default; validate scheme)."""
+    """Level 2: open a URL (http/https only) in the default browser."""
 
     def execute(self, args: dict[str, Any]) -> ToolResult:
         url = str(args.get("url", ""))
@@ -509,12 +976,22 @@ class OpenUrl(Tool):
             hostname = url.split("//", 1)[1].split("/", 1)[0].split(":", 1)[0]
         except IndexError:
             pass
+        try:
+            opened = webbrowser.open(url, new=2)
+        except (OSError, webbrowser.Error) as exc:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="open_failed",
+                message=str(exc),
+            )
         return ToolResult(
             tool_id=self.definition.id,
-            ok=True,
-            result={"url": url, "hostname": hostname, "opened": False},
-            message="handed to the Tauri host to open — outcome follows separately",
-            verdict="started",
+            ok=bool(opened),
+            result={"url": url, "hostname": hostname, "opened": bool(opened)},
+            error_code=None if opened else "open_failed",
+            message=None if opened else "the system did not accept the URL",
+            verdict="unverified" if opened else "failed",
         )
 
 
@@ -623,15 +1100,24 @@ class UpdateTextFile(Tool):
 
 
 class CopyTextToClipboard(Tool):
-    """Level 2: copy text to clipboard (stub; UI approval in Phase 9)."""
+    """Level 2: copy text to the clipboard."""
 
     def execute(self, args: dict[str, Any]) -> ToolResult:
+        text = str(args.get("text", ""))
+        if not _IS_WINDOWS:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="unsupported_platform",
+                message="clipboard write is currently Windows-only",
+            )
+        copied = _set_clipboard(text)
         return ToolResult(
             tool_id=self.definition.id,
-            ok=True,
-            result={"copied": False, "note": "clipboard write requires UI approval"},
-            message="Nothing copied: clipboard write requires UI approval first.",
-            verdict="ask",
+            ok=copied,
+            result={"copied": copied, "length": len(text)},
+            error_code=None if copied else "clipboard_failed",
+            message=None if copied else "could not write to the clipboard",
         )
 
 
@@ -883,6 +1369,105 @@ def build_default_registry() -> ToolRegistry:
         risk_level=RiskLevel.LEVEL_2,
         permission_category="url:open",
         timeout_s=10.0,
+    )
+    _add(
+        CloseApplication,
+        id="close_application",
+        description="Close an allowlisted desktop application.",
+        input_schema={
+            "type": "object",
+            "properties": {"name": {"type": "string", "enum": list(CLOSABLE_APPLICATIONS)}},
+            "required": ["name"],
+            "additionalProperties": False,
+        },
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category="apps:control",
+        timeout_s=15.0,
+    )
+    _add(
+        ListWindows,
+        id="list_windows",
+        description="List visible desktop windows (titles and handles).",
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_1,
+        permission_category="system:read",
+        timeout_s=10.0,
+    )
+    _add(
+        FocusWindow,
+        id="focus_window",
+        description="Bring a window matching a title fragment to the foreground.",
+        input_schema={
+            "type": "object",
+            "properties": {"title": {"type": "string"}},
+            "required": ["title"],
+            "additionalProperties": False,
+        },
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category="apps:control",
+        timeout_s=10.0,
+    )
+    _add(
+        TypeText,
+        id="type_text",
+        description="Paste text into the focused window (optionally press Enter).",
+        input_schema={
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+                "submit": {"type": "boolean"},
+            },
+            "required": ["text"],
+            "additionalProperties": False,
+        },
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category="input:control",
+        timeout_s=10.0,
+    )
+    _add(
+        WebSearch,
+        id="web_search",
+        description="Search the web and return result titles, URLs and snippets.",
+        input_schema={
+            "type": "object",
+            "properties": {"query": {"type": "string"}},
+            "required": ["query"],
+            "additionalProperties": False,
+        },
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_1,
+        permission_category="web:read",
+        timeout_s=15.0,
+    )
+    _add(
+        WindowsAgent,
+        id="windows_agent",
+        description=(
+            "Delegate a multi-step Windows desktop task to the local Microsoft UFO "
+            "computer-use agent (operate apps, click, type, navigate UI). Do NOT use "
+            "this just to launch an app - use open_application for that. Pass request "
+            "to start a task or task_id to check one. Runs fully offline on this PC."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "request": {
+                    "type": "string",
+                    "description": "Desktop task, e.g. 'open notepad and write a note'",
+                },
+                "task_id": {"type": "string", "description": "Existing UFO task id to check"},
+                "wait_s": {"type": "integer", "minimum": 1, "maximum": 300},
+            },
+            "additionalProperties": False,
+        },
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category="apps:control",
+        timeout_s=330.0,
     )
     _add(
         CreateTextFile,

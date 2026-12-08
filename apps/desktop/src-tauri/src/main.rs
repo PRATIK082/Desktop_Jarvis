@@ -9,13 +9,13 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{command, AppHandle, Emitter, State};
 
 struct SidecarHandle {
     child: Mutex<Option<std::process::Child>>,
     port: Mutex<Option<u16>>,
     auth_token: Mutex<Option<String>>,
+    internal_auth_token: Mutex<Option<String>>,
 }
 
 impl Default for SidecarHandle {
@@ -24,6 +24,7 @@ impl Default for SidecarHandle {
             child: Mutex::new(None),
             port: Mutex::new(None),
             auth_token: Mutex::new(None),
+            internal_auth_token: Mutex::new(None),
         }
     }
 }
@@ -56,11 +57,9 @@ struct SidecarConfig {
 }
 
 fn generate_auth_token() -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    format!("{:x}", now)
+    let mut bytes = [0_u8; 32];
+    getrandom::getrandom(&mut bytes).expect("operating-system random source unavailable");
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Find a Python interpreter on the current platform.
@@ -125,9 +124,11 @@ async fn start_sidecar(
 
     // Generate ephemeral auth token.
     let auth_token = generate_auth_token();
+    let internal_auth_token = generate_auth_token();
 
     *handle.port.lock().unwrap() = Some(port);
     *handle.auth_token.lock().unwrap() = Some(auth_token.clone());
+    *handle.internal_auth_token.lock().unwrap() = Some(internal_auth_token.clone());
 
     // Find Python interpreter.
     let python_cmd = find_python_interpreter().ok_or_else(|| {
@@ -184,6 +185,7 @@ async fn start_sidecar(
     cmd.env("JARVIS_HOST", "127.0.0.1");
     cmd.env("JARVIS_PORT", port.to_string());
     cmd.env("JARVIS_AUTH_TOKEN", auth_token.clone());
+    cmd.env("JARVIS_INTERNAL_AUTH_TOKEN", internal_auth_token);
     cmd.env("JARVIS_LOG_LEVEL", "info");
     cmd.current_dir(&repo_root);
 
@@ -240,6 +242,7 @@ async fn stop_sidecar(handle: State<'_, SidecarHandle>) -> Result<(), String> {
     }
     *handle.port.lock().unwrap() = None;
     *handle.auth_token.lock().unwrap() = None;
+    *handle.internal_auth_token.lock().unwrap() = None;
     Ok(())
 }
 
@@ -328,17 +331,225 @@ fn cleanup_stale_processes() {
     // Non-Windows stale cleanup is future work (pkill by pattern).
 }
 
+/// Restrict credential identifiers to known provider slots. The provider ID
+/// is never used as a filesystem path or an arbitrary keyring service name.
+// keyring-rs advises serializing access to an individual credential entry.
+static CREDENTIAL_STORE_LOCK: Mutex<()> = Mutex::new(());
+
+fn validate_provider_id(provider_id: &str) -> Result<(), String> {
+    match provider_id {
+        "openai" | "anthropic" | "gemini" | "openai_compatible" => Ok(()),
+        _ => Err("unsupported cloud provider".to_string()),
+    }
+}
+
+fn validate_secret(secret: &str) -> Result<(), String> {
+    if secret.trim().is_empty() || secret.len() > 8192 || secret.chars().any(char::is_control) {
+        return Err("credential is empty, too long, or contains control characters".to_string());
+    }
+    Ok(())
+}
+
+fn credential_entry(provider_id: &str) -> Result<keyring::Entry, String> {
+    validate_provider_id(provider_id)?;
+    keyring::Entry::new("com.jarvis.desktop", provider_id)
+        .map_err(|_| "operating-system credential store unavailable".to_string())
+}
+
+#[command]
+async fn deactivate_cloud_provider(
+    handle: State<'_, SidecarHandle>,
+    provider_id: String,
+) -> Result<(), String> {
+    if provider_id != "openai" && provider_id != "openai_compatible" {
+        return Err("provider is not supported by the current cloud adapter".to_string());
+    }
+    let Some(port) = *handle.port.lock().unwrap() else {
+        return Ok(());
+    };
+    let Some(internal_token) = handle.internal_auth_token.lock().unwrap().clone() else {
+        return Ok(());
+    };
+    let url = format!("http://127.0.0.1:{port}/internal/providers/{}", provider_id);
+    tauri::async_runtime::spawn_blocking(move || {
+        ureq::delete(&url)
+            .set("X-Jarvis-Internal-Token", &internal_token)
+            .call()
+            .map(|_| ())
+            .map_err(|_| "sidecar could not deactivate the cloud provider".to_string())
+    })
+    .await
+    .map_err(|_| "native provider deactivation task failed".to_string())?
+}
+
+#[command]
+async fn store_cloud_credential(provider_id: String, secret: String) -> Result<(), String> {
+    let secret = zeroize::Zeroizing::new(secret);
+    validate_provider_id(&provider_id)?;
+    validate_secret(secret.as_str())?;
+
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = CREDENTIAL_STORE_LOCK
+            .lock()
+            .map_err(|_| "credential store lock unavailable".to_string())?;
+        credential_entry(&provider_id).and_then(|entry| {
+            entry
+                .set_password(secret.as_str())
+                .map_err(|_| "failed to write operating-system credential".to_string())
+        })
+    })
+    .await
+    .map_err(|_| "credential storage task failed".to_string())?
+}
+
+#[command]
+async fn cloud_credential_status(provider_id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = CREDENTIAL_STORE_LOCK
+            .lock()
+            .map_err(|_| "credential store lock unavailable".to_string())?;
+        let entry = credential_entry(&provider_id)?;
+        match entry.get_password() {
+            Ok(secret) => {
+                let _secret = zeroize::Zeroizing::new(secret);
+                Ok(true)
+            }
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(_) => Err("operating-system credential store unavailable".to_string()),
+        }
+    })
+    .await
+    .map_err(|_| "credential status task failed".to_string())?
+}
+
+#[command]
+async fn delete_cloud_credential(provider_id: String) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = CREDENTIAL_STORE_LOCK
+            .lock()
+            .map_err(|_| "credential store lock unavailable".to_string())?;
+        let entry = credential_entry(&provider_id)?;
+        match entry.delete_credential() {
+            Ok(()) => Ok(true),
+            Err(keyring::Error::NoEntry) => Ok(false),
+            Err(_) => Err("failed to delete operating-system credential".to_string()),
+        }
+    })
+    .await
+    .map_err(|_| "credential deletion task failed".to_string())?
+}
+
+#[command]
+async fn activate_cloud_provider(
+    handle: State<'_, SidecarHandle>,
+    provider_id: String,
+    base_url: Option<String>,
+) -> Result<(), String> {
+    if provider_id != "openai" && provider_id != "openai_compatible" {
+        return Err("provider is not supported by the current cloud adapter".to_string());
+    }
+    if provider_id == "openai" && base_url.is_some() {
+        return Err("the OpenAI provider uses its fixed official endpoint".to_string());
+    }
+    if provider_id == "openai_compatible" && base_url.is_none() {
+        return Err("a base URL is required for compatible providers".to_string());
+    }
+
+    let port = handle.port.lock().unwrap().ok_or_else(|| "sidecar not running".to_string())?;
+    let internal_token = handle
+        .internal_auth_token
+        .lock()
+        .unwrap()
+        .clone()
+        .ok_or_else(|| "native sidecar bridge unavailable".to_string())?;
+
+    let credential_provider_id = provider_id.clone();
+    let secret = tauri::async_runtime::spawn_blocking(move || {
+        let _guard = CREDENTIAL_STORE_LOCK
+            .lock()
+            .map_err(|_| "credential store lock unavailable".to_string())?;
+        let entry = credential_entry(&credential_provider_id)?;
+        let value = entry.get_password().map_err(|_| {
+            "cloud credential is not available in the operating-system vault".to_string()
+        })?;
+        validate_secret(&value)?;
+        Ok::<_, String>(zeroize::Zeroizing::new(value))
+    })
+    .await
+    .map_err(|_| "credential retrieval task failed".to_string())??;
+
+    #[derive(Serialize)]
+    struct NativeCloudProviderPayload<'a> {
+        provider_id: &'a str,
+        api_key: &'a str,
+        base_url: Option<&'a str>,
+    }
+    let payload = NativeCloudProviderPayload {
+        provider_id: &provider_id,
+        api_key: secret.as_str(),
+        base_url: base_url.as_deref(),
+    };
+    let body = zeroize::Zeroizing::new(
+        serde_json::to_string(&payload)
+            .map_err(|_| "failed to prepare native provider configuration".to_string())?,
+    );
+    let url = format!("http://127.0.0.1:{port}/internal/providers/configure");
+    tauri::async_runtime::spawn_blocking(move || {
+        ureq::post(&url)
+            .set("X-Jarvis-Internal-Token", &internal_token)
+            .set("Content-Type", "application/json")
+            .send_string(body.as_str())
+            .map(|_| ())
+            .map_err(|_| "sidecar rejected native cloud provider configuration".to_string())
+    })
+    .await
+    .map_err(|_| "native provider configuration task failed".to_string())?
+}
+
+#[cfg(test)]
+mod credential_tests {
+    use super::{validate_provider_id, validate_secret};
+
+    #[test]
+    fn accepts_only_supported_provider_slots() {
+        for provider in ["openai", "anthropic", "gemini", "openai_compatible"] {
+            assert!(validate_provider_id(provider).is_ok());
+        }
+    }
+
+    #[test]
+    fn rejects_unknown_or_path_like_provider_ids() {
+        for provider in ["", "../openai", "OpenAI", "provider:openai", "openai/key"] {
+            assert!(validate_provider_id(provider).is_err());
+        }
+    }
+
+    #[test]
+    fn validates_secret_input_without_exposing_its_value() {
+        assert!(validate_secret("sk-example-key").is_ok());
+        assert!(validate_secret("").is_err());
+        assert!(validate_secret("   ").is_err());
+        assert!(validate_secret("key\nwith-newline").is_err());
+        assert!(validate_secret(&"x".repeat(8193)).is_err());
+    }
+}
+
 fn main() {
     // Auto-cleanup first: never run on top of a stale app/sidecar.
     cleanup_stale_processes();
     tauri::Builder::default()
         .manage(SidecarHandle::default())
         .invoke_handler(tauri::generate_handler![
+            activate_cloud_provider,
+            deactivate_cloud_provider,
             start_sidecar,
             stop_sidecar,
             restart_sidecar,
             health,
             sidecar_config,
+            store_cloud_credential,
+            cloud_credential_status,
+            delete_cloud_credential,
         ])
         .setup(|_app| {
             // Window setup handled by frontend.

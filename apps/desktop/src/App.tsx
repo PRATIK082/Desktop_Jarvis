@@ -72,6 +72,35 @@ export default function App() {
 
   const [inputValue, setInputValue] = useState("");
 
+  // Single place that speaks assistant replies (WS stream and REST fallback).
+  const speakReply = useCallback(
+    (text: string) => {
+      try {
+        if (!text || !speechEnabled || muted || !("speechSynthesis" in window)) {
+          setIsSpeaking(false);
+          return;
+        }
+        speechSynthesis.cancel();
+        setIsSpeaking(true);
+        const utterance = new SpeechSynthesisUtterance(text);
+        utterance.onend = () => setIsSpeaking(false);
+        utterance.onerror = () => setIsSpeaking(false);
+        speechSynthesis.speak(utterance);
+      } catch {
+        setIsSpeaking(false);
+      }
+    },
+    [speechEnabled, muted, setIsSpeaking],
+  );
+
+  // Values used inside the websocket handlers. They change often, so they are
+  // read through refs: depending on them directly would close the socket
+  // mid-turn and drop the answer.
+  const selectedModelRef = useRef(selectedModel);
+  selectedModelRef.current = selectedModel;
+  const speakReplyRef = useRef(speakReply);
+  speakReplyRef.current = speakReply;
+
   const connectWebSocket = useCallback(
     (url: string, token: string) => {
       const ws = new WebSocket(
@@ -148,7 +177,7 @@ export default function App() {
               typeof data.selected === "string" ? data.selected : "";
             if (preferred && names.includes(preferred)) {
               setSelectedModel(preferred);
-            } else if (!selectedModel && names.length > 0) {
+            } else if (!selectedModelRef.current && names.length > 0) {
               // Auto-select: first non-embedding model, else first model.
               const chatModel =
                 names.find((n) => !/embed|bge-|nomic|e5-/i.test(n)) ?? names[0];
@@ -163,10 +192,20 @@ export default function App() {
       ws.onmessage = (event) => {
         try {
           const payload = JSON.parse(event.data);
-          if (Array.isArray(payload)) {
-            payload.forEach((ev) => processEvent(ev as AssistantEvent));
-          } else {
-            processEvent(payload as AssistantEvent);
+          const events: AssistantEvent[] = Array.isArray(payload)
+            ? (payload as AssistantEvent[])
+            : [payload as AssistantEvent];
+          for (const ev of events) {
+            processEvent(ev);
+            // Speak the final assistant reply as soon as it streams in.
+            if (
+              ev.type === "transcript" &&
+              ev.role === "assistant" &&
+              ev.is_final &&
+              ev.text
+            ) {
+              speakReplyRef.current(ev.text);
+            }
           }
         } catch (_) {
           // ignore malformed frames
@@ -198,7 +237,6 @@ export default function App() {
       setSelectedModel,
       setEngineActive,
       setAudioStatus,
-      selectedModel,
     ],
   );
 
@@ -320,9 +358,10 @@ export default function App() {
       setStreamingText("");
       setLiveTranscript(text);
       setInputValue("");
-      // Fire-and-forget over WS (backend now loops + streams replies back).
-      try {
-        if (wsRef.current?.readyState === WebSocket.OPEN) {
+      // Prefer the streaming WebSocket path: exactly one turn, events arrive
+      // live. The REST call below is only a fallback when the socket is down.
+      if (wsRef.current?.readyState === WebSocket.OPEN) {
+        try {
           wsRef.current.send(
             JSON.stringify({
               type: "user_input",
@@ -331,11 +370,12 @@ export default function App() {
               request_id: turnId,
             }),
           );
+          return;
+        } catch {
+          // fall through to REST
         }
-      } catch {
-        // best-effort; REST below is authoritative
       }
-      // Authoritative path: POST /v1/chat, then feed returned events
+      // Authoritative fallback: POST /v1/chat, then feed returned events
       // through the same store reducer the WS path uses.
       try {
         if (!sidecarUrl || !authToken) {
@@ -384,26 +424,14 @@ export default function App() {
         const events = Array.isArray(data.events) ? data.events : [];
         for (const ev of events) processEvent(ev as AssistantEvent);
         // Iron-Man touch: speak the assistant's final reply out loud.
-        try {
-          const reply = [...events]
-            .reverse()
-            .find(
-              (e: { type?: string; role?: string; text?: string }) =>
-                e?.type === "transcript" && e?.role === "assistant" && e?.text,
-            )?.text as string | undefined;
-          if (reply && speechEnabled && !muted && "speechSynthesis" in window) {
-            speechSynthesis.cancel();
-            setIsSpeaking(true);
-            const utterance = new SpeechSynthesisUtterance(reply);
-            utterance.onend = () => setIsSpeaking(false);
-            utterance.onerror = () => setIsSpeaking(false);
-            speechSynthesis.speak(utterance);
-          } else {
-            setIsSpeaking(false);
-          }
-        } catch {
-          // voice output is best-effort
-        }
+        const reply = [...events]
+          .reverse()
+          .find(
+            (e: { type?: string; role?: string; text?: string }) =>
+              e?.type === "transcript" && e?.role === "assistant" && e?.text,
+          )?.text as string | undefined;
+        if (reply) speakReply(reply);
+        else setIsSpeaking(false);
       } catch (err) {
         setLastError({
           code: "chat_failed",
@@ -424,9 +452,8 @@ export default function App() {
       setLiveTranscript,
       processEvent,
       setLastError,
-      speechEnabled,
-      muted,
       setIsSpeaking,
+      speakReply,
     ],
   );
 
@@ -886,6 +913,257 @@ function ModelsScreen() {
     </div>
   );
 }
+const CLOUD_CREDENTIAL_PROVIDERS = [
+  { id: "openai", label: "OpenAI" },
+  { id: "anthropic", label: "Anthropic" },
+  { id: "gemini", label: "Google Gemini" },
+  { id: "openai_compatible", label: "OpenAI-compatible endpoint" },
+] as const;
+
+type CloudCredentialId = (typeof CLOUD_CREDENTIAL_PROVIDERS)[number]["id"];
+
+function CredentialSettings() {
+  const [values, setValues] = useState<Record<CloudCredentialId, string>>({
+    openai: "",
+    anthropic: "",
+    gemini: "",
+    openai_compatible: "",
+  });
+  const [stored, setStored] = useState<
+    Record<CloudCredentialId, boolean | null>
+  >({
+    openai: null,
+    anthropic: null,
+    gemini: null,
+    openai_compatible: null,
+  });
+  const [busy, setBusy] = useState<CloudCredentialId | null>(null);
+  const [notice, setNotice] = useState("");
+  const [baseUrl, setBaseUrl] = useState("https://api.openai.com/v1");
+  const [connected, setConnected] = useState<
+    Record<CloudCredentialId, boolean>
+  >({
+    openai: false,
+    anthropic: false,
+    gemini: false,
+    openai_compatible: false,
+  });
+
+  const refreshStatus = useCallback(async () => {
+    const entries = await Promise.all(
+      CLOUD_CREDENTIAL_PROVIDERS.map(async (provider) => {
+        try {
+          const exists = await invoke<boolean>("cloud_credential_status", {
+            providerId: provider.id,
+          });
+          return [provider.id, exists] as const;
+        } catch {
+          return [provider.id, null] as const;
+        }
+      }),
+    );
+    setStored((current) => ({
+      ...current,
+      ...Object.fromEntries(entries),
+    }));
+  }, []);
+
+  useEffect(() => {
+    void refreshStatus();
+  }, [refreshStatus]);
+
+  const saveCredential = async (providerId: CloudCredentialId) => {
+    const secret = values[providerId];
+    if (!secret.trim()) {
+      setNotice("Enter a credential before saving.");
+      return;
+    }
+    setBusy(providerId);
+    setNotice("");
+    try {
+      if (
+        connected[providerId] &&
+        (providerId === "openai" || providerId === "openai_compatible")
+      ) {
+        await invoke("deactivate_cloud_provider", { providerId });
+        setConnected((current) => ({ ...current, [providerId]: false }));
+      }
+      await invoke("store_cloud_credential", { providerId, secret });
+      setValues((current) => ({ ...current, [providerId]: "" }));
+      setStored((current) => ({ ...current, [providerId]: true }));
+      setNotice("Credential saved in the operating-system vault.");
+    } catch {
+      setNotice(
+        "Could not save the credential. Check that your OS credential store is available.",
+      );
+    } finally {
+      setValues((current) => ({ ...current, [providerId]: "" }));
+      setBusy(null);
+    }
+  };
+
+  const activateCredential = async (providerId: CloudCredentialId) => {
+    if (providerId !== "openai" && providerId !== "openai_compatible") {
+      setNotice("This provider adapter is not available yet.");
+      return;
+    }
+    if (providerId === "openai_compatible" && !baseUrl.trim()) {
+      setNotice("Enter an HTTPS base URL for the compatible provider.");
+      return;
+    }
+    setBusy(providerId);
+    setNotice("");
+    try {
+      await invoke("activate_cloud_provider", {
+        providerId,
+        baseUrl: providerId === "openai_compatible" ? baseUrl.trim() : null,
+      });
+      setConnected((current) => ({ ...current, [providerId]: true }));
+      setNotice(
+        "Provider credential delivered to the sidecar securely. Cloud routing remains disabled until explicitly enabled.",
+      );
+    } catch {
+      setNotice(
+        "Could not activate the provider. Confirm JARVIS is running and the credential is stored.",
+      );
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const removeCredential = async (providerId: CloudCredentialId) => {
+    setBusy(providerId);
+    setNotice("");
+    try {
+      if (providerId === "openai" || providerId === "openai_compatible") {
+        await invoke("deactivate_cloud_provider", { providerId });
+        setConnected((current) => ({ ...current, [providerId]: false }));
+      }
+      await invoke("delete_cloud_credential", { providerId });
+      setStored((current) => ({ ...current, [providerId]: false }));
+      setNotice(
+        "Credential removed from the operating-system vault and sidecar.",
+      );
+    } catch {
+      setNotice(
+        "Could not fully disconnect the provider. The stored credential was retained when disconnection failed.",
+      );
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  return (
+    <Card>
+      <CardHeader
+        title="Cloud provider credentials"
+        subtitle="Stored in your operating-system credential vault"
+      />
+      <div className="p-4 space-y-4 text-sm">
+        <p className="text-xs text-surface-panel">
+          Keys are never written to JARVIS settings or browser storage. JARVIS
+          can check whether a key exists, but the interface cannot read it back.
+          Saving a key does not enable cloud routing.
+        </p>
+        {CLOUD_CREDENTIAL_PROVIDERS.map((provider) => (
+          <div
+            key={provider.id}
+            className="space-y-2 border-b border-surface-panel pb-3 last:border-0"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="font-medium text-light">{provider.label}</span>
+              <span className="text-xs text-surface-panel" role="status">
+                {stored[provider.id] === null
+                  ? "Vault status unavailable"
+                  : stored[provider.id]
+                    ? "Credential stored"
+                    : "No credential stored"}
+              </span>
+            </div>
+            {provider.id === "openai_compatible" ? (
+              <input
+                type="url"
+                value={baseUrl}
+                onChange={(event) => setBaseUrl(event.target.value)}
+                placeholder="https://provider.example/v1"
+                aria-label="OpenAI-compatible base URL"
+                className="w-full rounded-lg border border-surface-panel bg-surface-deep px-3 py-2 text-light"
+              />
+            ) : null}
+            {provider.id !== "openai" && provider.id !== "openai_compatible" ? (
+              <p className="text-xs text-surface-panel">
+                Credential vault storage is available; this provider adapter is
+                not implemented yet.
+              </p>
+            ) : null}
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="password"
+                autoComplete="new-password"
+                spellCheck={false}
+                value={values[provider.id]}
+                onChange={(event) =>
+                  setValues((current) => ({
+                    ...current,
+                    [provider.id]: event.target.value,
+                  }))
+                }
+                placeholder="Paste API key"
+                aria-label={provider.label + " API key"}
+                className="min-w-0 flex-1 rounded-lg border border-surface-panel bg-surface-deep px-3 py-2 text-light"
+              />
+              <Button
+                variant="primary"
+                size="sm"
+                disabled={busy !== null || !values[provider.id].trim()}
+                onClick={() => void saveCredential(provider.id)}
+              >
+                {busy === provider.id ? "Saving…" : "Save"}
+              </Button>
+              {provider.id === "openai" ||
+              provider.id === "openai_compatible" ? (
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  disabled={
+                    busy !== null ||
+                    stored[provider.id] !== true ||
+                    connected[provider.id]
+                  }
+                  onClick={() => void activateCredential(provider.id)}
+                >
+                  {connected[provider.id]
+                    ? "Connected"
+                    : busy === provider.id
+                      ? "Connecting…"
+                      : "Connect"}
+                </Button>
+              ) : null}
+              <Button
+                variant="danger"
+                size="sm"
+                disabled={busy !== null || stored[provider.id] !== true}
+                onClick={() => void removeCredential(provider.id)}
+              >
+                Remove
+              </Button>
+            </div>
+          </div>
+        ))}
+        {notice ? (
+          <p
+            className="text-xs text-surface-panel"
+            role="status"
+            aria-live="polite"
+          >
+            {notice}
+          </p>
+        ) : null}
+      </div>
+    </Card>
+  );
+}
+
 function SettingsScreen() {
   const {
     speechEnabled,
@@ -1184,6 +1462,7 @@ function SettingsScreen() {
           </label>
         </div>
       </Card>
+      <CredentialSettings />
       <Card>
         <CardHeader
           title="Privacy"

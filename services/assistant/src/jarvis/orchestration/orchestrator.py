@@ -33,7 +33,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
 
-from jarvis.api.ollama import OllamaClient, OllamaError, _sanitize_tool_output
 from jarvis.config import settings
 from jarvis.orchestration.events import (
     AssistantErrorEvent,
@@ -46,6 +45,8 @@ from jarvis.orchestration.events import (
     TranscriptEvent,
 )
 from jarvis.policy.engine import PolicyEngine, RiskLevel
+from jarvis.providers.base import LLMProvider
+from jarvis.providers.safety import LLMProviderError, sanitize_untrusted_output
 from jarvis.state import AWAITING_APPROVAL, EXECUTING, IDLE, THINKING
 from jarvis.telemetry.logger import get_logger
 from jarvis.tools.registry import ToolRegistry, ToolResult
@@ -138,12 +139,13 @@ class Orchestrator:
 
     def __init__(
         self,
-        ollama: OllamaClient,
+        ollama: LLMProvider,
         registry: ToolRegistry,
         policy: PolicyEngine,
         max_tool_iterations: int = DEFAULT_MAX_TOOL_ITERATIONS,
     ) -> None:
-        self.ollama = ollama
+        self.llm = ollama
+        self.ollama = ollama  # Backward-compatible attribute alias.
         self.registry = registry
         self.policy = policy
         self.max_tool_iterations = max_tool_iterations
@@ -175,9 +177,10 @@ class Orchestrator:
         )
         self._turn_store[request_id] = turn
 
-        # Reset approval state for this turn.
+        # Reset approval state and loop-prevention history for this turn.
         self._approval_decision = None
         self._approval_event.clear()
+        self._recent_calls.clear()
 
         try:
             # ── Step 1: accept input, transition to thinking ---------------
@@ -214,8 +217,8 @@ class Orchestrator:
             context = self._retrieve_context(category, user_input)
             turn.context = context
 
-            # ── Steps 4-10: deterministic loop ----------------------------
-            final_response, loop_events = await self._run_loop(
+            # ── Steps 4-10: deterministic loop (streams as it goes) --------
+            async for event in self._run_loop(
                 user_input=user_input,
                 category=category,
                 context=context,
@@ -223,10 +226,9 @@ class Orchestrator:
                 conversation_id=conversation_id,
                 turn=turn,
                 model=model,
-            )
-            turn.final_response = final_response
-            for event in loop_events:
+            ):
                 yield event
+            final_response = turn.final_response
 
             # ── Step 10 (cont.): produce final response -------------------
             if final_response:
@@ -262,15 +264,21 @@ class Orchestrator:
 
     # ── classification -----------------------------------------------------
 
-    def _classify(self, user_input: str) -> str:
+    def _classify(self, user_input: str) -> str:  # noqa: PLR0911
         """Heuristic request classification (Phase 3; may be LLM-based later).
 
         Not a security boundary — the policy engine enforces authorization.
         """
         text = user_input.lower()
+        words = set(text.replace("?", " ").replace(",", " ").replace(".", " ").split())
+        if words & {"time", "date", "clock", "datetime", "today", "tomorrow", "yesterday"}:
+            return CATEGORY_LOCAL_ACTION
+        if "search the web" in text or "web search" in text or "search online" in text:
+            return CATEGORY_LOCAL_ACTION
         action_verbs = (
             "open ", "launch ", "start ", "create ", "write ", "update ",
-            "copy ", "copy ", "remind ", "timer ", "notification ", "notify ",
+            "copy ", "remind ", "timer ", "notification ", "notify ",
+            "close ", "switch ", "focus ", "type ", "google ",
         )
         if any(v in text for v in action_verbs):
             return CATEGORY_LOCAL_ACTION
@@ -304,7 +312,7 @@ class Orchestrator:
         if settings.ollama_chat_model:
             return settings.ollama_chat_model
         try:
-            installed = await self.ollama.list_models()
+            installed = await self.llm.list_models()
         except Exception:  # noqa: BLE001 — best-effort fallback
             return None
         for name in installed:
@@ -323,79 +331,96 @@ class Orchestrator:
         conversation_id: str,
         turn: TurnRecord,
         model: str | None = None,
-    ) -> tuple[str, list[AssistantEvent]]:
+    ) -> AsyncIterator[AssistantEvent]:
         """Steps 4-10: at most `max_tool_iterations` tool rounds, then final answer.
 
-        Returns (final_response, events) where events are yielded to the caller
-        (run_turn) for streaming to the UI.
+        Yields events as they are produced (streaming) and always finishes with
+        a non-empty ``turn.final_response`` when the model is reachable.
         """
-        events: list[AssistantEvent] = []
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self._system_prompt(category, context)},
             {"role": "user", "content": user_input},
         ]
-
-        final_response = ""
+        turn.final_response = ""
 
         resolved_model = await self._resolve_model(model)
         if resolved_model is None:
-            events.append(
-                AssistantErrorEvent(
-                    code="model_missing",
-                    message=(
-                        "No language model is available. Pull a model with "
-                        "'ollama pull qwen2.5:3b' (or set one in the backend .env "
-                        "as JARVIS_OLLAMA_CHAT_MODEL) and select it on the "
-                        "Models screen."
-                    ),
-                    recoverable=True,
-                    retry_available=False,
-                    request_id=request_id,
-                    conversation_id=conversation_id,
-                )
+            yield AssistantErrorEvent(
+                code="model_missing",
+                message=(
+                    "No language model is available. Pull a model with "
+                    "'ollama pull qwen2.5:3b' (or set one in the backend .env "
+                    "as JARVIS_OLLAMA_CHAT_MODEL) and select it on the "
+                    "Models screen."
+                ),
+                recoverable=True,
+                retry_available=False,
+                request_id=request_id,
+                conversation_id=conversation_id,
             )
-            return "", events
+            return
 
-        for iteration in range(self.max_tool_iterations + 1):
-            if iteration > 0:
-                # We've already executed a tool; feed result back and ask model again.
-                pass
+        tool_categories = (
+            CATEGORY_LOCAL_ACTION,
+            CATEGORY_SCHEDULED,
+            CATEGORY_MEMORY,
+            CATEGORY_DOCUMENT,
+        )
 
-            # Decide conversational vs tool proposal based on category.
-            if category in (
-                CATEGORY_LOCAL_ACTION,
-                CATEGORY_SCHEDULED,
-                CATEGORY_MEMORY,
-                CATEGORY_DOCUMENT,
-            ):
-                should_stop, tool_response = await self._handle_tool_category(
-                    messages=messages,
-                    category=category,
-                    context=context,
-                    request_id=request_id,
-                    conversation_id=conversation_id,
-                    turn=turn,
-                    events=events,
-                    model=resolved_model,
-                )
-                if should_stop:
-                    final_response = tool_response
-                    break
-                continue
+        if category in tool_categories:
+            catalog = "\n".join(
+                f"- {tool.id}: {tool.description} "
+                f"args={json.dumps(tool.input_schema.get('properties', {}))}"
+                for tool in self.registry.list_tools()
+            )
+            messages.append(
+                {
+                    "role": "system",
+                    "content": (
+                        "Available tools (use only these exact ids):\n"
+                        f"{catalog}\n"
+                        "Propose at most one tool call. If no tool is needed, answer "
+                        "the user directly in plain text."
+                    ),
+                }
+            )
 
-                continue
-
-            # Conversational / knowledge category: stream a direct answer.
-            final_response = await self._stream_conversational(
-                messages,
-                request_id,
-                events,
-                turn_id=request_id,
+        tool_rounds = 0
+        while category in tool_categories and tool_rounds < self.max_tool_iterations:
+            tool_rounds += 1
+            events: list[AssistantEvent] = []
+            should_stop, proposal_text = await self._handle_tool_category(
+                messages=messages,
+                category=category,
+                context=context,
+                request_id=request_id,
+                conversation_id=conversation_id,
+                turn=turn,
+                events=events,
                 model=resolved_model,
             )
-            break
+            for event in events:
+                yield event
+            if should_stop:
+                if proposal_text.strip():
+                    turn.final_response = proposal_text
+                    return
+                # Empty proposal → fall through to a streamed answer.
+                break
 
-        return final_response or "", events
+        # Final conversational answer: streamed token by token. Also the safety
+        # net when the tool loop was exhausted without a spoken answer.
+        chunks: list[str] = []
+        async for event in self._stream_conversational(
+            messages,
+            request_id,
+            turn_id=request_id,
+            model=resolved_model,
+        ):
+            if isinstance(event, StreamChunkEvent):
+                chunks.append(event.delta)
+            yield event
+        turn.final_response = "".join(chunks)
 
     async def _handle_tool_category(
         self,
@@ -481,18 +506,20 @@ class Orchestrator:
             permission_category=category_name,
         )
 
-        # Emit proposal event so the UI can show an approval card.
-        events.append(
-            ToolProposalEvent(
-                tool_id=tool_id,
-                arguments=args,
-                risk_level=int(risk_level),
-                reason=policy_result.reason,
-                expected_effect=self._expected_effect(tool_id, args),
-                request_id=request_id,
-                conversation_id=conversation_id,
+        # Emit a proposal event only when the user actually has to decide;
+        # allowed tools execute immediately without a dangling approval card.
+        if policy_result.decision.value == "require_approval":
+            events.append(
+                ToolProposalEvent(
+                    tool_id=tool_id,
+                    arguments=args,
+                    risk_level=int(risk_level),
+                    reason=policy_result.reason,
+                    expected_effect=self._expected_effect(tool_id, args),
+                    request_id=request_id,
+                    conversation_id=conversation_id,
+                )
             )
-        )
 
         # ── Step 7: approval --------------------------------------
         if policy_result.decision.value == "deny":
@@ -700,10 +727,13 @@ class Orchestrator:
 
 
     def _system_prompt(self, category: str, context: dict[str, Any]) -> str:
+        now = datetime.now().astimezone().isoformat(timespec="seconds")
         return (
             "You are JARVIS, a privacy-first local desktop assistant. "
-            "You run entirely on the user's machine with Ollama. "
+            "You use the configured language-model provider under the user's "
+            "local-first privacy policy. "
             f"Current request category: {category}. "
+            f"Current local date and time: {now}. "
             "Available context: " + json.dumps(context)[:1000] + ". "
             "Rules: (1) Never pretend you performed an action you did not. "
             "(2) Every tool call must be approved by the user unless level 0. "
@@ -717,6 +747,9 @@ class Orchestrator:
             "'ask' means nothing was done — say what is needed before acting; "
             "'started' means it is under way, outcome to follow — "
             "say so and do not claim completion. "
+            "(6) Never say you will call a tool unless you are emitting a tool "
+            "call in this turn. If you already know the answer (for example the "
+            "current date and time above), answer directly. "
             "When proposing a tool, output ONLY the structured JSON per the schema. "
             "When answering conversationally, output plain text only."
         )
@@ -726,11 +759,14 @@ class Orchestrator:
     ) -> dict[str, Any]:
         """Step 4: request a structured tool proposal from the model."""
         try:
-            proposal = await self.ollama.chat_structured(
-                messages=messages,
-                schema=TOOL_PLAN_SCHEMA,
-                temperature=0.1,  # low temperature for action planning
-                model=model,
+            proposal = await asyncio.wait_for(
+                self.llm.chat_structured(
+                    messages=messages,
+                    schema=TOOL_PLAN_SCHEMA,
+                    temperature=0.1,  # low temperature for action planning
+                    model=model,
+                ),
+                timeout=120.0,
             )
             return proposal if isinstance(proposal, dict) else {"tool_calls": [], "text": ""}
         except Exception:  # noqa: BLE001 — degrade to conversation
@@ -740,36 +776,37 @@ class Orchestrator:
         self,
         messages: list[dict[str, Any]],
         request_id: str,
-        events: list[AssistantEvent],
         turn_id: str | None = None,
         model: str | None = None,
-    ) -> str:
+    ) -> AsyncIterator[StreamChunkEvent | AssistantErrorEvent]:
         """Step 10 (conversational branch): stream the assistant answer.
 
-        Appends StreamChunkEvents to `events` and returns the full text.
-        Failures emit an AssistantErrorEvent only — never speakable text —
-        so error details cannot be read aloud as if they were the reply.
+        Yields StreamChunkEvents as tokens arrive. Failures emit an
+        AssistantErrorEvent only — never speakable text — so error details
+        cannot be read aloud as if they were the reply.
         """
-        chunks: list[str] = []
         try:
-            async for delta in self.ollama.chat_stream(
+            stream = self.llm.chat_stream(
                 messages=messages, temperature=0.2, model=model
-            ):
-                chunks.append(delta)
-                events.append(StreamChunkEvent(delta=delta, turn_id=turn_id))
+            ).__aiter__()
+            while True:
+                try:
+                    # Per-token bound: a stalled provider can never hang a turn.
+                    delta = await asyncio.wait_for(stream.__anext__(), timeout=120.0)
+                except StopAsyncIteration:
+                    break
+                yield StreamChunkEvent(delta=delta, turn_id=turn_id)
         except Exception as exc:  # noqa: BLE001 — degrade gracefully
-            code = exc.error_code if isinstance(exc, OllamaError) else "internal_error"
-            events.append(
-                AssistantErrorEvent(
-                    code=code,
-                    message="I couldn't reach the language model. "
-                    "Check that Ollama is running and a model is selected.",
-                    recoverable=True,
-                    retry_available=True,
-                    request_id=request_id,
-                )
+            code = exc.error_code if isinstance(exc, LLMProviderError) else "internal_error"
+            yield AssistantErrorEvent(
+                code=code,
+                message="I couldn't reach the language model. "
+                "Check that the selected language-model provider is available "
+                "and a model is selected.",
+                recoverable=True,
+                retry_available=True,
+                request_id=request_id,
             )
-        return "".join(chunks)
 
     def _validate_proposal(self, tool_id: str, args: dict[str, Any]) -> _Validation:
         """Step 5: validate a tool proposal against the registry schema."""
@@ -809,9 +846,12 @@ class Orchestrator:
         return tool.definition.description
 
     async def _await_approval(self, request_id: str) -> ApprovalDecision:
-        """Wait for the UI to supply an approval decision."""
+        """Wait for the UI to supply an approval decision (bounded, never hangs)."""
         self._approval_event.clear()
-        await self._approval_event.wait()
+        try:
+            await asyncio.wait_for(self._approval_event.wait(), timeout=120.0)
+        except TimeoutError:
+            return ApprovalDecision(request_id=request_id, decision="denied")
         if self._approval_decision is None or self._approval_decision.request_id != request_id:
             return ApprovalDecision(request_id=request_id, decision="denied")
         return self._approval_decision
@@ -826,7 +866,7 @@ class Orchestrator:
         # Redact/truncate any string values.
         for key, value in list(out.items()):
             if isinstance(value, str):
-                out[key] = _sanitize_tool_output(value)
+                out[key] = sanitize_untrusted_output(value)
         out["ok"] = result.ok
         out["verdict"] = result.verdict or ("done" if result.ok else "failed")
         out["error_code"] = result.error_code

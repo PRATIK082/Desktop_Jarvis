@@ -239,6 +239,34 @@ export function BottomDock({
   const [isListeningSTT, setIsListeningSTT] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
 
+  // Latest flags for timer/event callbacks (avoids stale closures).
+  const continuousListeningRef = useRef(continuousListening);
+  continuousListeningRef.current = continuousListening;
+  const mutedRef = useRef(muted);
+  mutedRef.current = muted;
+
+  // Hands-free loop for the sidecar STT path (MediaRecorder → /v1/transcribe).
+  const handsFreeStartRef = useRef<(() => void) | null>(null);
+  const handsFreeRecordingRef = useRef(false);
+  const handsFreeMonitorRef = useRef<ReturnType<typeof setInterval> | null>(
+    null,
+  );
+  const handsFreeAudioCtxRef = useRef<AudioContext | null>(null);
+  const handsFreeHeardSpeechRef = useRef(false);
+  const handsFreeSilenceMsRef = useRef(0);
+  const handsFreeNoSpeechMsRef = useRef(0);
+  const handsFreePeakRmsRef = useRef(0);
+  const handsFreeDiscardRef = useRef(false);
+  const handsFreeRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+
+  // Barge-in: listen while the assistant speaks so the user can interrupt.
+  const bargeInStreamRef = useRef<MediaStream | null>(null);
+  const bargeInCtxRef = useRef<AudioContext | null>(null);
+  const bargeInTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const bargeInFramesRef = useRef(0);
+
   const startListening = async () => {
     const w = window as unknown as {
       SpeechRecognition?: new () => SpeechRecognitionInstance;
@@ -350,14 +378,136 @@ export function BottomDock({
   };
 
   // ── Offline STT: record via MediaRecorder → sidecar /v1/transcribe ──
-  const startRecording = async () => {
-    if (isRecording) return;
+  const cleanupHandsFreeMonitor = () => {
+    if (handsFreeMonitorRef.current) {
+      clearInterval(handsFreeMonitorRef.current);
+      handsFreeMonitorRef.current = null;
+    }
+    const ctx = handsFreeAudioCtxRef.current;
+    handsFreeAudioCtxRef.current = null;
+    if (ctx) {
+      void ctx.close().catch(() => undefined);
+    }
+  };
+
+  // Barge-in: while the assistant is speaking, watch the mic (echo-cancelled)
+  // and stop the speech the moment the user starts talking over it.
+  const cleanupBargeIn = () => {
+    if (bargeInTimerRef.current) {
+      clearInterval(bargeInTimerRef.current);
+      bargeInTimerRef.current = null;
+    }
+    const ctx = bargeInCtxRef.current;
+    bargeInCtxRef.current = null;
+    bargeInStreamRef.current?.getTracks().forEach((t) => t.stop());
+    bargeInStreamRef.current = null;
+    bargeInFramesRef.current = 0;
+    if (ctx) {
+      void ctx.close().catch(() => undefined);
+    }
+  };
+
+  const startBargeInMonitor = () => {
+    if (bargeInTimerRef.current || bargeInStreamRef.current) return;
+    if (!continuousListeningRef.current || mutedRef.current) return;
+    void (async () => {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            ...(inputDeviceId
+              ? { deviceId: { exact: inputDeviceId } }
+              : {}),
+          },
+        });
+        if (!isSpeakingRef.current) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        bargeInStreamRef.current = stream;
+        const ctx = new AudioContext();
+        bargeInCtxRef.current = ctx;
+        void ctx.resume().catch(() => undefined);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 512;
+        ctx.createMediaStreamSource(stream).connect(analyser);
+        const data = new Uint8Array(analyser.fftSize);
+        bargeInTimerRef.current = setInterval(() => {
+          analyser.getByteTimeDomainData(data);
+          let sum = 0;
+          for (let i = 0; i < data.length; i++) {
+            const v = (data[i] - 128) / 128;
+            sum += v * v;
+          }
+          const rms = Math.sqrt(sum / data.length);
+          if (rms > 0.06) {
+            bargeInFramesRef.current += 1;
+          } else {
+            bargeInFramesRef.current = 0;
+          }
+          if (bargeInFramesRef.current >= 3) {
+            try {
+              window.speechSynthesis?.cancel();
+            } catch {
+              // ignore
+            }
+            const store = useAssistantStore.getState();
+            store.setIsSpeaking(false);
+            if (store.state === "speaking") store.setState("idle");
+            isSpeakingRef.current = false;
+            cleanupBargeIn();
+            scheduleHandsFreeRestart(50);
+          }
+        }, 100);
+      } catch {
+        // Mic unavailable: skip barge-in silently.
+      }
+    })();
+  };
+
+  // Self-healing restart: keeps polling while the assistant is still
+  // thinking/speaking so hands-free always comes back after an answer.
+  const scheduleHandsFreeRestart = (delayMs = 600) => {
+    if (!continuousListeningRef.current || mutedRef.current) return;
+    if (handsFreeRestartTimerRef.current) {
+      clearTimeout(handsFreeRestartTimerRef.current);
+    }
+    handsFreeRestartTimerRef.current = setTimeout(() => {
+      handsFreeRestartTimerRef.current = null;
+      if (!continuousListeningRef.current || mutedRef.current) return;
+      if (
+        isSpeakingRef.current ||
+        handsFreeRecordingRef.current ||
+        mediaRecorderRef.current?.state === "recording"
+      ) {
+        if (isSpeakingRef.current && !handsFreeRecordingRef.current) {
+          startBargeInMonitor();
+        }
+        scheduleHandsFreeRestart(500);
+        return;
+      }
+      cleanupBargeIn();
+      handsFreeStartRef.current?.();
+    }, delayMs);
+  };
+
+  const startRecording = async (handsFree = false) => {
+    if (mediaRecorderRef.current?.state === "recording") return;
     if (!sidecarUrl || !authToken) {
       setLastError({
         code: "sidecar_disconnected",
         message: "Sidecar is not connected yet.",
         recoverable: true,
       });
+      if (handsFree) scheduleHandsFreeRestart(2000);
+      return;
+    }
+    if (
+      handsFree &&
+      (isSpeakingRef.current || state === "thinking" || state === "speaking")
+    ) {
+      scheduleHandsFreeRestart(500);
       return;
     }
     // Barge-in: stop any ongoing speech.
@@ -367,8 +517,16 @@ export function BottomDock({
       // ignore
     }
     try {
+      // Echo cancellation keeps JARVIS's own spoken replies out of the
+      // recording, otherwise Whisper transcribes them as user speech.
+      const audioConstraints: MediaTrackConstraints = {
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      };
+      if (inputDeviceId) audioConstraints.deviceId = { exact: inputDeviceId };
       const stream = await navigator.mediaDevices.getUserMedia({
-        audio: inputDeviceId ? { deviceId: { exact: inputDeviceId } } : true,
+        audio: audioConstraints,
       });
       setMicPermissionGranted(true);
       recordedChunksRef.current = [];
@@ -385,18 +543,28 @@ export function BottomDock({
       };
       mr.onstop = async () => {
         stream.getTracks().forEach((t) => t.stop());
+        cleanupHandsFreeMonitor();
+        handsFreeRecordingRef.current = false;
         mediaRecorderRef.current = null;
         setIsRecording(false);
         setMicListening(false);
+        if (handsFree && handsFreeDiscardRef.current) {
+          handsFreeDiscardRef.current = false;
+          scheduleHandsFreeRestart(300);
+          return;
+        }
         const blob = new Blob(recordedChunksRef.current, { type: blobType });
         recordedChunksRef.current = [];
         const suffix = blobType === "audio/mp4" ? ".mp4" : ".webm";
         if (blob.size < 1000) {
           setLastError({
             code: "heard_nothing",
-            message: "Recording too short — hold the mic longer.",
+            message: handsFree
+              ? "Nothing heard yet — keeping the mic open."
+              : "Recording too short — hold the mic longer.",
             recoverable: true,
           });
+          if (handsFree) scheduleHandsFreeRestart(600);
           return;
         }
         try {
@@ -411,11 +579,13 @@ export function BottomDock({
           const data = await res.json();
           const text = typeof data.text === "string" ? data.text.trim() : "";
           if (text) {
-            if (dictationMode) {
+            // Hands-free always submits; dictation only applies to push-to-talk.
+            if (dictationMode && !handsFree) {
               onInputChange(text);
               setLiveTranscript(text);
             } else {
               onSendMessage(text);
+              if (handsFree) scheduleHandsFreeRestart(800);
             }
           } else {
             setLastError({
@@ -425,6 +595,7 @@ export function BottomDock({
                 "No speech detected. Try again or use typed input.",
               recoverable: true,
             });
+            if (handsFree) scheduleHandsFreeRestart(600);
           }
         } catch (err) {
           setLastError({
@@ -432,17 +603,67 @@ export function BottomDock({
             message: `Transcription failed: ${err}`,
             recoverable: true,
           });
+          if (handsFree) scheduleHandsFreeRestart(1500);
         }
       };
       mr.start();
       setIsRecording(true);
       setMicListening(true);
-      if (recordingTimerRef.current) clearTimeout(recordingTimerRef.current);
-      recordingTimerRef.current = setTimeout(() => {
-        if (mediaRecorderRef.current?.state === "recording") {
-          mediaRecorderRef.current.stop();
+      if (handsFree) {
+        handsFreeRecordingRef.current = true;
+        handsFreeDiscardRef.current = false;
+        handsFreeHeardSpeechRef.current = false;
+        handsFreeSilenceMsRef.current = 0;
+        handsFreeNoSpeechMsRef.current = 0;
+        handsFreePeakRmsRef.current = 0;
+        try {
+          // Simple RMS monitor: auto-stop after speech + ~1.2s silence,
+          // or discard after 8s of pure silence (keeps the loop alive).
+          const ctx = new AudioContext();
+          handsFreeAudioCtxRef.current = ctx;
+          const source = ctx.createMediaStreamSource(stream);
+          const analyser = ctx.createAnalyser();
+          analyser.fftSize = 1024;
+          source.connect(analyser);
+          const data = new Uint8Array(analyser.fftSize);
+          handsFreeMonitorRef.current = setInterval(() => {
+            analyser.getByteTimeDomainData(data);
+            let sum = 0;
+            for (let i = 0; i < data.length; i += 1) {
+              const v = (data[i] - 128) / 128;
+              sum += v * v;
+            }
+            const rms = Math.sqrt(sum / data.length);
+            if (rms > handsFreePeakRmsRef.current) handsFreePeakRmsRef.current = rms;
+            if (rms > 0.015) {
+              handsFreeHeardSpeechRef.current = true;
+              handsFreeSilenceMsRef.current = 0;
+            } else if (handsFreeHeardSpeechRef.current) {
+              handsFreeSilenceMsRef.current += 100;
+              if (handsFreeSilenceMsRef.current >= 1200) stopRecording();
+            } else {
+              handsFreeNoSpeechMsRef.current += 100;
+              if (handsFreeNoSpeechMsRef.current >= 10000) {
+                // Quiet mics may never cross the speech threshold: only
+                // discard when the window was truly silent.
+                handsFreeDiscardRef.current = handsFreePeakRmsRef.current < 0.006;
+                stopRecording();
+              }
+            }
+          }, 100);
+        } catch {
+          // Analyser unavailable: the recording cap still ends the turn.
         }
-      }, 15000);
+      }
+      if (recordingTimerRef.current) clearTimeout(recordingTimerRef.current);
+      recordingTimerRef.current = setTimeout(
+        () => {
+          if (mediaRecorderRef.current?.state === "recording") {
+            mediaRecorderRef.current.stop();
+          }
+        },
+        handsFree ? 20000 : 15000,
+      );
     } catch (err) {
       setMicPermissionGranted(false);
       setLastError({
@@ -450,8 +671,23 @@ export function BottomDock({
         message: `Could not access microphone: ${err}`,
         recoverable: true,
       });
+      if (handsFree) scheduleHandsFreeRestart(3000);
     }
   };
+
+  const handsFreeKick = () => {
+    if (!continuousListeningRef.current || mutedRef.current) return;
+    if (
+      browserSttEnabled ||
+      handsFreeRecordingRef.current ||
+      isSpeakingRef.current
+    ) {
+      scheduleHandsFreeRestart(500);
+      return;
+    }
+    void startRecording(true);
+  };
+  handsFreeStartRef.current = handsFreeKick;
 
   const stopRecording = () => {
     if (recordingTimerRef.current) {
@@ -472,6 +708,7 @@ export function BottomDock({
   > | null>(null);
   const isSpeakingRef = useRef(false);
   const continuousStartRef = useRef<(() => void) | null>(null);
+  const continuousRetryDelayRef = useRef(250);
 
   useEffect(() => {
     if (!continuousListening || muted || !browserSttEnabled) {
@@ -492,9 +729,6 @@ export function BottomDock({
         continuousRestartTimerRef.current = null;
       }
       setMicListening(false);
-      if (continuousListening && !browserSttEnabled) {
-        setContinuousListening(false);
-      }
       return;
     }
 
@@ -541,6 +775,7 @@ export function BottomDock({
             }
           }
           if (finalChunk.trim()) {
+            continuousRetryDelayRef.current = 250;
             accumulatedRef.current += finalChunk;
             // Reset silence timer: send after 1.2s of no new finals.
             if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
@@ -579,7 +814,18 @@ export function BottomDock({
           const kind = ev?.error ?? "unknown";
           if (kind === "no-speech" || kind === "aborted") return;
           if (kind === "network") {
-            setBrowserSttEnabled(false);
+            // Transient (internet blip): back off and retry instead of
+            // permanently disabling hands-free.
+            continuousRetryDelayRef.current = Math.min(
+              continuousRetryDelayRef.current * 2,
+              8000,
+            );
+            setLastError({
+              code: "stt_network",
+              message:
+                "Browser voice recognition lost its connection. Retrying…",
+              recoverable: true,
+            });
             return;
           }
           setLastError({
@@ -591,11 +837,18 @@ export function BottomDock({
         rec.onend = () => {
           continuousRecRef.current = null;
           // Auto-restart unless muted-off or disabled.
-          if (continuousListening && !muted && !isSpeakingRef.current) {
+          if (
+            continuousListeningRef.current &&
+            !mutedRef.current &&
+            !isSpeakingRef.current
+          ) {
             if (continuousRestartTimerRef.current) {
               clearTimeout(continuousRestartTimerRef.current);
             }
-            continuousRestartTimerRef.current = setTimeout(startRec, 250);
+            continuousRestartTimerRef.current = setTimeout(
+              startRec,
+              continuousRetryDelayRef.current,
+            );
           }
         };
         // Open mic for level meter.
@@ -615,6 +868,14 @@ export function BottomDock({
         rec.start();
       } catch {
         continuousRecRef.current = null;
+        // "already started" / transient failures: retry instead of dying.
+        if (
+          continuousListeningRef.current &&
+          !mutedRef.current &&
+          !continuousRestartTimerRef.current
+        ) {
+          continuousRestartTimerRef.current = setTimeout(startRec, 1000);
+        }
       }
     };
 
@@ -634,31 +895,67 @@ export function BottomDock({
         clearTimeout(silenceTimerRef.current);
         silenceTimerRef.current = null;
       }
+      if (continuousRestartTimerRef.current) {
+        clearTimeout(continuousRestartTimerRef.current);
+        continuousRestartTimerRef.current = null;
+      }
       setMicListening(false);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [continuousListening, muted, browserSttEnabled]);
 
+  // Hands-free loop for the sidecar STT path (MediaRecorder → /v1/transcribe).
+  useEffect(() => {
+    if (!continuousListening || muted || browserSttEnabled) return;
+    handsFreeStartRef.current?.();
+    return () => {
+      if (handsFreeRestartTimerRef.current) {
+        clearTimeout(handsFreeRestartTimerRef.current);
+        handsFreeRestartTimerRef.current = null;
+      }
+      if (handsFreeRecordingRef.current) {
+        handsFreeDiscardRef.current = true;
+        if (mediaRecorderRef.current?.state === "recording") {
+          mediaRecorderRef.current.stop();
+        }
+      }
+      cleanupHandsFreeMonitor();
+      cleanupBargeIn();
+    };
+  }, [continuousListening, muted, browserSttEnabled]);
+
   // Pause/resume continuous listening around assistant speech.
   useEffect(() => {
-    if (!continuousListening) return;
     isSpeakingRef.current =
-      isSpeaking || state === "speaking" || state === "thinking";
-    if (isSpeakingRef.current && continuousRecRef.current) {
-      try {
-        continuousRecRef.current.stop?.();
-      } catch {
-        // ignore
+      isSpeaking ||
+      state === "speaking" ||
+      state === "thinking" ||
+      state === "transcribing";
+    if (!isSpeakingRef.current) cleanupBargeIn();
+    if (!continuousListening) return;
+    if (isSpeakingRef.current) {
+      if (continuousRecRef.current) {
+        try {
+          continuousRecRef.current.stop?.();
+        } catch {
+          // ignore
+        }
+        continuousRecRef.current = null;
       }
-      continuousRecRef.current = null;
-    } else if (!isSpeakingRef.current && !continuousRecRef.current) {
-      // restart after speech ends
-      const t = setTimeout(() => {
-        continuousStartRef.current?.();
-      }, 400);
-      return () => clearTimeout(t);
+    } else if (browserSttEnabled) {
+      if (!continuousRecRef.current) {
+        // restart after speech ends
+        const t = setTimeout(() => {
+          continuousStartRef.current?.();
+        }, 400);
+        return () => clearTimeout(t);
+      }
+    } else {
+      // Sidecar hands-free: resume listening once the answer is done.
+      scheduleHandsFreeRestart(400);
     }
-  }, [state, continuousListening, isSpeaking]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [state, continuousListening, isSpeaking, browserSttEnabled]);
 
   // Speak reply only if not muted.
   // (handled in handleSend's speak block — but handleSend is in App.
@@ -751,12 +1048,13 @@ export function BottomDock({
         <Button
           variant={continuousListening ? "primary" : "ghost"}
           size="sm"
-          disabled={!browserSttEnabled}
           onClick={() => setContinuousListening(!continuousListening)}
           title={
-            browserSttEnabled
-              ? "Toggle hands-free listening"
-              : "Hands-free needs browser STT (internet). Use push-to-talk (offline) instead."
+            continuousListening
+              ? "Stop hands-free listening"
+              : browserSttEnabled
+                ? "Start hands-free listening (browser STT)"
+                : "Start hands-free listening (offline STT via sidecar)"
           }
         >
           {continuousListening ? "HF on" : "HF off"}
