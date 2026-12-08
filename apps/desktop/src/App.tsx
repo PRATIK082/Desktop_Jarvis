@@ -139,11 +139,12 @@ export default function App() {
   // speak the final text as one utterance.
   const finishSpeechStream = useCallback(
     (fullText: string) => {
+      const streamed = ttsStreamedRef.current;
+      ttsStreamedRef.current = false;
       const tail = ttsBufferRef.current;
       ttsBufferRef.current = "";
       if (tail.trim()) enqueueSpeech(tail);
-      else if (!ttsStreamedRef.current) enqueueSpeech(fullText);
-      ttsStreamedRef.current = false;
+      else if (!streamed) enqueueSpeech(fullText);
     },
     [enqueueSpeech],
   );
@@ -168,6 +169,18 @@ export default function App() {
     finishSpeechStream,
     stopSpeech,
   };
+
+  // Speech was interrupted elsewhere (barge-in, mute, stop button): the
+  // utterance queue is already cancelled, so just drop our pending buffer.
+  useEffect(() => {
+    const onStopped = () => {
+      ttsBufferRef.current = "";
+      ttsStreamedRef.current = false;
+      setIsSpeaking(false);
+    };
+    window.addEventListener("jarvis:speech-stopped", onStopped);
+    return () => window.removeEventListener("jarvis:speech-stopped", onStopped);
+  }, [setIsSpeaking]);
 
   const connectWebSocket = useCallback(
     (url: string, token: string) => {

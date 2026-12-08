@@ -54,8 +54,8 @@ _SHORT_CLIP_SECONDS = 2.5
 # A phrase repeated at least this often is boilerplate, not speech.
 _REPEAT_MIN_SENTENCES = 3
 
-# Boilerplate Whisper invents on silence/noise. Rejected only on the lenient
-# fallback pass, where no VAD has already removed the silence.
+# Boilerplate Whisper invents on silence/noise. Rejected on the lenient
+# fallback pass and on short clips, where real speech cannot be that terse.
 _HALLUCINATION_PHRASES = frozenset(
     {
         "thank you",

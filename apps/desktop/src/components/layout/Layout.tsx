@@ -256,6 +256,21 @@ export function BottomDock({
   const handsFreeSilenceMsRef = useRef(0);
   const handsFreeNoSpeechMsRef = useRef(0);
   const handsFreePeakRmsRef = useRef(0);
+
+  // Stop spoken output everywhere it can be interrupted (barge-in, mute,
+  // stop button) and tell the app to drop its pending-TTS buffer.
+  const stopSpeechOutput = () => {
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {
+      // Speech synthesis unavailable.
+    }
+    try {
+      window.dispatchEvent(new CustomEvent("jarvis:speech-stopped"));
+    } catch {
+      // ignore
+    }
+  };
   const handsFreeDiscardRef = useRef(false);
   const handsFreeRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
@@ -297,12 +312,8 @@ export function BottomDock({
       }
       recognitionRef.current = null;
     }
-    // Barge-in: the user takes the floor — stop any ongoing speech first.
-    try {
-      window.speechSynthesis?.cancel();
-    } catch {
-      // Speech synthesis unavailable; continue to recognition.
-    }
+    // Barge-in: the user takes the floor - stop any ongoing speech first.
+    stopSpeechOutput();
     // Open the selected mic for the audio-level meter + permission.
     try {
       const stream = await navigator.mediaDevices?.getUserMedia({
@@ -447,11 +458,7 @@ export function BottomDock({
             bargeInFramesRef.current = 0;
           }
           if (bargeInFramesRef.current >= 3) {
-            try {
-              window.speechSynthesis?.cancel();
-            } catch {
-              // ignore
-            }
+            stopSpeechOutput();
             const store = useAssistantStore.getState();
             store.setIsSpeaking(false);
             if (store.state === "speaking") store.setState("idle");
@@ -511,11 +518,7 @@ export function BottomDock({
       return;
     }
     // Barge-in: stop any ongoing speech.
-    try {
-      window.speechSynthesis?.cancel();
-    } catch {
-      // ignore
-    }
+    stopSpeechOutput();
     try {
       // Echo cancellation keeps JARVIS's own spoken replies out of the
       // recording, otherwise Whisper transcribes them as user speech.
@@ -787,11 +790,7 @@ export function BottomDock({
               const lower = text.toLowerCase();
               if (/\bmute\b/.test(lower) && !/\bunmute\b/.test(lower)) {
                 setMuted(true);
-                try {
-                  window.speechSynthesis?.cancel();
-                } catch {
-                  // ignore
-                }
+                stopSpeechOutput();
                 return;
               }
               if (/\bunmute\b/.test(lower)) {
@@ -1080,11 +1079,7 @@ export function BottomDock({
           variant="danger"
           size="sm"
           onClick={() => {
-            try {
-              speechSynthesis.cancel();
-            } catch {
-              // no-op
-            }
+            stopSpeechOutput();
           }}
           disabled={!isListening}
           title="Stop"
