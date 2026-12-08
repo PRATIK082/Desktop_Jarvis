@@ -1351,7 +1351,7 @@ def build_default_registry() -> ToolRegistry:
             "additionalProperties": False,
         },
         result_schema={"type": "object"},
-        risk_level=RiskLevel.LEVEL_2,
+        risk_level=RiskLevel.LEVEL_1,
         permission_category="apps:launch",
         timeout_s=10.0,
     )
@@ -1366,7 +1366,7 @@ def build_default_registry() -> ToolRegistry:
             "additionalProperties": False,
         },
         result_schema={"type": "object"},
-        risk_level=RiskLevel.LEVEL_2,
+        risk_level=RiskLevel.LEVEL_1,
         permission_category="url:open",
         timeout_s=10.0,
     )

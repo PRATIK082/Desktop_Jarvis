@@ -849,7 +849,7 @@ class Orchestrator:
         """Wait for the UI to supply an approval decision (bounded, never hangs)."""
         self._approval_event.clear()
         try:
-            await asyncio.wait_for(self._approval_event.wait(), timeout=120.0)
+            await asyncio.wait_for(self._approval_event.wait(), timeout=60.0)
         except TimeoutError:
             return ApprovalDecision(request_id=request_id, decision="denied")
         if self._approval_decision is None or self._approval_decision.request_id != request_id:

@@ -45,6 +45,12 @@ _NO_SPEECH_THRESHOLD = 0.6
 # Lenient fallback: looser no-speech cut and the shortest clip worth retrying.
 _LENIENT_NO_SPEECH_THRESHOLD = 0.85
 _MIN_FALLBACK_SECONDS = 0.8
+# Clips below these energy/length floors are silence, not speech: Whisper
+# invents phrases such as "Thank you." on them.
+_MIN_CLIP_SECONDS = 0.5
+_SILENCE_RMS = 0.004
+# Short clips whose whole transcript is boilerplate are hallucinations.
+_SHORT_CLIP_SECONDS = 2.5
 # A phrase repeated at least this often is boilerplate, not speech.
 _REPEAT_MIN_SENTENCES = 3
 
@@ -268,6 +274,21 @@ class FasterWhisperSTT:
         """
         if self._model is None:
             return ""
+        duration_s = len(samples) / 16000.0
+        if duration_s < _MIN_CLIP_SECONDS or not self._has_audible_energy(
+            samples, duration_s
+        ):
+            return ""
+        text = self._strict_transcript(samples)
+        if text:
+            if duration_s < _SHORT_CLIP_SECONDS and _is_hallucinated(text):
+                return ""
+            return text
+        if _np is None or duration_s < _MIN_FALLBACK_SECONDS:
+            return ""
+        return self._lenient_transcript(samples)
+
+    def _strict_transcript(self, samples: Any) -> str:
         segments, _ = self._model.transcribe(
             samples,
             language=settings.stt_language,
@@ -277,13 +298,11 @@ class FasterWhisperSTT:
             log_prob_threshold=-1.0,
             temperature=0.0,
         )
-        text = "".join(
+        return "".join(
             seg.text for seg in segments if seg.no_speech_prob < _NO_SPEECH_THRESHOLD
         ).strip()
-        if text:
-            return text
-        if _np is None or len(samples) / 16000.0 < _MIN_FALLBACK_SECONDS:
-            return ""
+
+    def _lenient_transcript(self, samples: Any) -> str:
         segments, _ = self._model.transcribe(
             samples,
             language=settings.stt_language,
@@ -305,6 +324,21 @@ class FasterWhisperSTT:
             details={"chars": len(fallback)},
         )
         return fallback
+
+    def _has_audible_energy(self, samples: Any, duration_s: float) -> bool:
+        """False (and logged) when the clip is silence: Whisper hallucinates there."""
+        if _np is None:
+            return True
+        rms = float(_np.sqrt(_np.mean(_np.square(samples))))
+        if rms >= _SILENCE_RMS:
+            return True
+        log_event(
+            "jarvis.audio.providers",
+            "faster_whisper_silence_rejected",
+            level="info",
+            details={"duration_s": round(duration_s, 2), "rms": round(rms, 5)},
+        )
+        return False
 
 
 class PiperTTS:

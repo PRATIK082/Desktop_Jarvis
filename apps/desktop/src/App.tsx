@@ -72,19 +72,43 @@ export default function App() {
 
   const [inputValue, setInputValue] = useState("");
 
-  // Single place that speaks assistant replies (WS stream and REST fallback).
-  const speakReply = useCallback(
+  // Values used inside the websocket handlers. They change often, so they are
+  // read through refs: depending on them directly would close the socket
+  // mid-turn and drop the answer.
+  const selectedModelRef = useRef(selectedModel);
+  selectedModelRef.current = selectedModel;
+
+  // ── Speech output ─────────────────────────────────────────────
+  // Utterances are queued sentence by sentence so the answer is heard while
+  // it is still streaming, not after the whole reply finishes.
+  const ttsBufferRef = useRef("");
+  const ttsStreamedRef = useRef(false);
+
+  const stopSpeech = useCallback(() => {
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {
+      // ignore
+    }
+    ttsBufferRef.current = "";
+    ttsStreamedRef.current = false;
+    setIsSpeaking(false);
+  }, [setIsSpeaking]);
+
+  const enqueueSpeech = useCallback(
     (text: string) => {
+      const clean = text.trim();
+      if (!clean || !speechEnabled || muted || !("speechSynthesis" in window))
+        return;
       try {
-        if (!text || !speechEnabled || muted || !("speechSynthesis" in window)) {
-          setIsSpeaking(false);
-          return;
-        }
-        speechSynthesis.cancel();
         setIsSpeaking(true);
-        const utterance = new SpeechSynthesisUtterance(text);
-        utterance.onend = () => setIsSpeaking(false);
-        utterance.onerror = () => setIsSpeaking(false);
+        const utterance = new SpeechSynthesisUtterance(clean);
+        const settle = () => {
+          if (!speechSynthesis.speaking && !speechSynthesis.pending)
+            setIsSpeaking(false);
+        };
+        utterance.onend = settle;
+        utterance.onerror = settle;
         speechSynthesis.speak(utterance);
       } catch {
         setIsSpeaking(false);
@@ -93,13 +117,57 @@ export default function App() {
     [speechEnabled, muted, setIsSpeaking],
   );
 
-  // Values used inside the websocket handlers. They change often, so they are
-  // read through refs: depending on them directly would close the socket
-  // mid-turn and drop the answer.
-  const selectedModelRef = useRef(selectedModel);
-  selectedModelRef.current = selectedModel;
-  const speakReplyRef = useRef(speakReply);
-  speakReplyRef.current = speakReply;
+  // Feed streamed answer deltas: every completed sentence is spoken at once.
+  const feedSpeechStream = useCallback(
+    (delta: string) => {
+      ttsStreamedRef.current = true;
+      ttsBufferRef.current += delta;
+      const buf = ttsBufferRef.current;
+      const boundary = /[.!?](?=\s|$)|\n/g;
+      let lastEnd = -1;
+      let match: RegExpExecArray | null;
+      while ((match = boundary.exec(buf)) !== null) lastEnd = match.index + 1;
+      if (lastEnd > 0) {
+        ttsBufferRef.current = buf.slice(lastEnd);
+        enqueueSpeech(buf.slice(0, lastEnd));
+      }
+    },
+    [enqueueSpeech],
+  );
+
+  // Flush the last partial sentence; if nothing streamed (REST fallback),
+  // speak the final text as one utterance.
+  const finishSpeechStream = useCallback(
+    (fullText: string) => {
+      const tail = ttsBufferRef.current;
+      ttsBufferRef.current = "";
+      if (tail.trim()) enqueueSpeech(tail);
+      else if (!ttsStreamedRef.current) enqueueSpeech(fullText);
+      ttsStreamedRef.current = false;
+    },
+    [enqueueSpeech],
+  );
+
+  const speakReply = useCallback(
+    (text: string) => {
+      stopSpeech();
+      enqueueSpeech(text);
+    },
+    [stopSpeech, enqueueSpeech],
+  );
+
+  const speechRef = useRef({
+    speakReply,
+    feedSpeechStream,
+    finishSpeechStream,
+    stopSpeech,
+  });
+  speechRef.current = {
+    speakReply,
+    feedSpeechStream,
+    finishSpeechStream,
+    stopSpeech,
+  };
 
   const connectWebSocket = useCallback(
     (url: string, token: string) => {
@@ -197,14 +265,18 @@ export default function App() {
             : [payload as AssistantEvent];
           for (const ev of events) {
             processEvent(ev);
-            // Speak the final assistant reply as soon as it streams in.
+            // Speak as the answer streams: each completed sentence is queued
+            // immediately, so voice starts within a second of the first one.
+            if (ev.type === "stream_chunk" && ev.delta) {
+              speechRef.current.feedSpeechStream(ev.delta);
+            }
             if (
               ev.type === "transcript" &&
               ev.role === "assistant" &&
               ev.is_final &&
               ev.text
             ) {
-              speakReplyRef.current(ev.text);
+              speechRef.current.finishSpeechStream(ev.text);
             }
           }
         } catch (_) {
@@ -348,11 +420,7 @@ export default function App() {
       const text = (textOverride ?? inputValue).trim();
       if (!text) return;
       // Barge-in: stop any ongoing speech before sending.
-      try {
-        window.speechSynthesis?.cancel();
-      } catch {
-        // ignore
-      }
+      speechRef.current.stopSpeech();
       const turnId = crypto.randomUUID();
       setCurrentTurnId(turnId);
       setStreamingText("");
