@@ -915,7 +915,6 @@ export function BottomDock({
       // would capture our own reply and feed the self-talk loop.
       (isEchoUnsafe() ||
         isSpeakingRef.current ||
-        state === "thinking" ||
         state === "speaking")
     ) {
       scheduleHandsFreeRestart(500);
@@ -1391,11 +1390,10 @@ export function BottomDock({
 
   // Pause/resume continuous listening around assistant speech.
   useEffect(() => {
-    isSpeakingRef.current =
-      isSpeaking ||
-      state === "speaking" ||
-      state === "thinking" ||
-      state === "transcribing";
+    // Only block the mic for actual TTS output. During thinking/transcribing
+    // the user must still be able to speak (barge-in / interrupt), otherwise
+    // hands-free stays parked for the whole model inference (30-120s).
+    isSpeakingRef.current = isSpeaking || state === "speaking";
     if (!isSpeakingRef.current) cleanupBargeIn();
     if (!continuousListening) return;
     if (isSpeakingRef.current) {

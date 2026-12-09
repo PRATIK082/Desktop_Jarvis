@@ -1134,7 +1134,10 @@ class OpenUrl(Tool):
     """Level 2: open a URL (http/https only) in the default browser."""
 
     def execute(self, args: dict[str, Any]) -> ToolResult:
-        url = str(args.get("url", ""))
+        url = str(args.get("url", "")).strip()
+        if not url:
+            # "open web browser" with no URL: open the default browser.
+            url = "https://www.google.com"
         if not url.startswith(("http://", "https://")):
             return ToolResult(
                 tool_id=self.definition.id,
@@ -1864,11 +1867,28 @@ def build_default_registry() -> ToolRegistry:
     _add(
         OpenUrl,
         id="open_url",
-        description="Open a URL (http/https only).",
+        description="Open a URL (http/https only) in the default browser.",
         input_schema={
             "type": "object",
             "properties": {"url": {"type": "string", "format": "uri"}},
             "required": ["url"],
+            "additionalProperties": False,
+        },
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_1,
+        permission_category="url:open",
+        timeout_s=10.0,
+    )
+    # Alias: models frequently hallucinate this name when asked to open a
+    # browser or a web page. Delegating to OpenUrl keeps the call working.
+    _add(
+        OpenUrl,
+        id="open_web_browser",
+        description="Open a web browser (optionally at a URL). Alias for open_url.",
+        input_schema={
+            "type": "object",
+            "properties": {"url": {"type": "string", "format": "uri"}},
+            "required": [],
             "additionalProperties": False,
         },
         result_schema={"type": "object"},

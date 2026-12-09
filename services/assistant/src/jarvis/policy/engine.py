@@ -35,6 +35,7 @@ class RiskLevel(int, Enum):
 _AUTO_ALLOW_TOOLS: dict[str, str] = {
     "open_application": "apps:launch",
     "open_url": "url:open",
+    "open_web_browser": "url:open",
 }
 
 
