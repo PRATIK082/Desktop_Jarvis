@@ -15,10 +15,13 @@ Sidecar binds to 127.0.0.1 only; never exposes an unauthenticated network servic
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import secrets
 import threading
+from collections.abc import AsyncIterator, Awaitable, Callable
+from typing import Any, Generic, TypeVar
 
 from fastapi import (
     Depends,
@@ -45,7 +48,7 @@ from jarvis.config import settings
 from jarvis.engines import get_engine_status
 from jarvis.lifecycle import lifecycle
 from jarvis.orchestration import Orchestrator, event_to_dict
-from jarvis.orchestration.events import AssistantErrorEvent
+from jarvis.orchestration.events import AssistantErrorEvent, AssistantEvent
 from jarvis.policy.engine import PolicyEngine
 from jarvis.providers.manager import CloudProviderManager
 from jarvis.telemetry.logger import get_logger, log_event
@@ -275,17 +278,99 @@ def _configure_health(app: FastAPI) -> None:
         return summary
 
 
+_EventT = TypeVar("_EventT")
+
+
+class _TurnDispatcher(Generic[_EventT]):
+    """Run socket turns concurrently so one stalled turn cannot starve the next.
+
+    The newest user turn wins: a turn still in flight is cancelled. This is a
+    deliberate UX trade-off — a phantom/stalled turn must never block typed
+    input for minutes. Sends are serialised so frames never interleave.
+    """
+
+    def __init__(
+        self,
+        run_turn: Callable[..., AsyncIterator[_EventT]],
+        send: Callable[[_EventT], Awaitable[None]],
+    ) -> None:
+        self._run_turn = run_turn
+        self._send = send
+        self._send_lock = asyncio.Lock()
+        self.active: asyncio.Task[None] | None = None
+
+    async def submit(
+        self,
+        *,
+        user_input: str,
+        conversation_id: str,
+        request_id: str,
+        model: str | None,
+    ) -> None:
+        if self.active is not None and not self.active.done():
+            self.active.cancel()
+        self.active = asyncio.create_task(
+            self._drive(
+                user_input=user_input,
+                conversation_id=conversation_id,
+                request_id=request_id,
+                model=model,
+            )
+        )
+
+    async def _drive(
+        self,
+        *,
+        user_input: str,
+        conversation_id: str,
+        request_id: str,
+        model: str | None,
+    ) -> None:
+        try:
+            async for event in self._run_turn(
+                user_input=user_input,
+                conversation_id=conversation_id,
+                request_id=request_id,
+                model=model,
+            ):
+                async with self._send_lock:
+                    await self._send(event)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — per-turn safety net, logged below
+            logger.exception("ws_turn_failed")
+        finally:
+            if self.active is asyncio.current_task():
+                self.active = None
+
+    async def close(self) -> None:
+        """Cancel the in-flight turn and drain it on socket teardown."""
+        task = self.active
+        if task is None:
+            return
+        if not task.done():
+            task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+        self.active = None
+
+
 def _configure_events(app: FastAPI) -> None:
     @app.websocket("/events")
     async def events(websocket: WebSocket, token: str | None = None) -> None:
         _verify_token(token)
         await websocket.accept()
         orchestrator = _get_orchestrator()
+
+        async def send_event(event: AssistantEvent) -> None:
+            await websocket.send_text(json.dumps(event_to_dict(event)))
+
+        dispatcher = _TurnDispatcher(orchestrator.run_turn, send_event)
         try:
             while True:
                 raw = await websocket.receive_text()
                 try:
-                    msg = json.loads(raw)
+                    msg: Any = json.loads(raw)
                 except (ValueError, TypeError):
                     continue
                 if not isinstance(msg, dict):
@@ -297,17 +382,13 @@ def _configure_events(app: FastAPI) -> None:
                     request_id = str(msg.get("request_id", ""))
                     if not text.strip() or not request_id:
                         continue
-                    try:
-                        ws_model = msg.get("model")
-                        async for event in orchestrator.run_turn(
-                            user_input=text,
-                            conversation_id=conversation_id,
-                            request_id=request_id,
-                            model=str(ws_model) if ws_model else None,
-                        ):
-                            await websocket.send_text(json.dumps(event_to_dict(event)))
-                    except Exception:  # noqa: BLE001 — per-turn safety net, logged below
-                        logger.exception("ws_turn_failed")
+                    ws_model = msg.get("model")
+                    await dispatcher.submit(
+                        user_input=text,
+                        conversation_id=conversation_id,
+                        request_id=request_id,
+                        model=str(ws_model) if ws_model else None,
+                    )
                 elif mtype == "approval":
                     try:
                         orchestrator.set_approval(
@@ -318,6 +399,8 @@ def _configure_events(app: FastAPI) -> None:
                         continue
         except WebSocketDisconnect:
             return
+        finally:
+            await dispatcher.close()
 
 
 def _configure_chat(app: FastAPI) -> None:

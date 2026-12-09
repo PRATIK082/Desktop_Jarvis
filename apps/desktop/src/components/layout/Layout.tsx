@@ -142,10 +142,16 @@ export function isSpeechSynthesisBusy(): boolean {
  */
 // eslint-disable-next-line react-refresh/only-export-components
 export function isEchoUnsafe(nowMs: number = Date.now()): boolean {
-  const { speechSettledAt } = useAssistantStore.getState();
+  const { speechSettledAt, speechCancelled } = useAssistantStore.getState();
   const settledRecently =
     speechSettledAt > 0 && nowMs - speechSettledAt < SPEECH_SETTLE_COOLDOWN_MS;
-  return (isSpeechSynthesisBusy() && speechSettledAt === 0) || settledRecently;
+  // A busy synth is unsafe unless a cancel has already settled it. A fresh
+  // speech start resets the settle timestamp to 0, so it re-blocks even when
+  // the previous utterance had been cancelled.
+  return (
+    (isSpeechSynthesisBusy() && (speechSettledAt === 0 || !speechCancelled)) ||
+    settledRecently
+  );
 }
 
 /** Mutable state tracked across the 100ms VAD frames of one clip. */
@@ -1348,6 +1354,9 @@ export function BottomDock({
     if (!isSpeakingRef.current) cleanupBargeIn();
     if (!continuousListening) return;
     if (isSpeakingRef.current) {
+      // Barge-in must be armed as soon as the reply starts, not only when a
+      // queued restart poll happens to run.
+      startBargeInMonitor();
       if (continuousRecRef.current) {
         try {
           continuousRecRef.current.stop?.();

@@ -42,6 +42,7 @@ export default function App() {
     muted,
     setIsSpeaking,
     setSpeechSettledAt,
+    setSpeechCancelled,
     setMicPermissionGranted,
     setMicEnabled,
     setState,
@@ -94,24 +95,32 @@ export default function App() {
     null,
   );
 
+  // Single place that settles the speech state, so the staging timestamp,
+  // buffers and cancel flag stay consistent across every exit path.
+  const settleSpeech = useCallback(
+    (cancelled: boolean) => {
+      if (speechSafetyTimerRef.current) {
+        clearTimeout(speechSafetyTimerRef.current);
+        speechSafetyTimerRef.current = null;
+      }
+      ttsBufferRef.current = "";
+      ttsStreamedRef.current = false;
+      setIsSpeaking(false);
+      setSpeechSettledAt(Date.now());
+      setSpeechCancelled(cancelled);
+      useAssistantStore.getState().setAudioLevelAi(0);
+    },
+    [setIsSpeaking, setSpeechSettledAt, setSpeechCancelled],
+  );
+
   const stopSpeech = useCallback(() => {
     try {
       window.speechSynthesis?.cancel();
     } catch {
       // ignore
     }
-    if (speechSafetyTimerRef.current) {
-      clearTimeout(speechSafetyTimerRef.current);
-      speechSafetyTimerRef.current = null;
-    }
-    ttsBufferRef.current = "";
-    ttsStreamedRef.current = false;
-    setIsSpeaking(false);
-    // cancel() settles speech immediately (and Chrome can leave the
-    // speaking flag stuck true after it, so the timestamp is authoritative).
-    setSpeechSettledAt(Date.now());
-    useAssistantStore.getState().setAudioLevelAi(0);
-  }, [setIsSpeaking, setSpeechSettledAt]);
+    settleSpeech(true);
+  }, [settleSpeech]);
 
   const enqueueSpeech = useCallback(
     (text: string) => {
@@ -124,24 +133,23 @@ export default function App() {
       try {
         setIsSpeaking(true);
         setSpeechSettledAt(0);
+        setSpeechCancelled(false);
         const utterance = new SpeechSynthesisUtterance(clean);
         const settle = () => {
           // Only settle once every queued utterance is done; speaking or
           // pending stays true between sentences of one reply.
           if (!speechSynthesis.speaking && !speechSynthesis.pending) {
-            setIsSpeaking(false);
-            setSpeechSettledAt(Date.now());
+            settleSpeech(false);
           }
         };
         utterance.onend = settle;
         utterance.onerror = settle;
         speechSynthesis.speak(utterance);
       } catch {
-        setIsSpeaking(false);
-        setSpeechSettledAt(Date.now());
+        settleSpeech(true);
       }
     },
-    [speechEnabled, muted, setIsSpeaking, setSpeechSettledAt],
+    [speechEnabled, muted, setIsSpeaking, settleSpeech, setSpeechSettledAt, setSpeechCancelled],
   );
 
   // Safety net for stalls: 5s after the last speech activity, release the
@@ -155,22 +163,22 @@ export default function App() {
     speechSafetyTimerRef.current = setTimeout(() => {
       const synth = window.speechSynthesis;
       if (!synth || (!synth.speaking && !synth.pending)) {
-        speechSafetyTimerRef.current = null;
-        ttsBufferRef.current = "";
-        ttsStreamedRef.current = false;
-        setIsSpeaking(false);
-        setSpeechSettledAt(Date.now());
+        settleSpeech(false);
         return;
       }
       speechSafetyTimerRef.current = setTimeout(() => {
-        speechSafetyTimerRef.current = null;
-        ttsBufferRef.current = "";
-        ttsStreamedRef.current = false;
-        setIsSpeaking(false);
-        setSpeechSettledAt(Date.now());
+        // Never record over a live synthesizer: cancel the hung queue first,
+        // then settle and explicitly mark the cancel so the echo gate knows
+        // a stuck `speaking` flag is stale.
+        try {
+          synth.cancel();
+        } catch {
+          // ignore
+        }
+        settleSpeech(true);
       }, 10000);
     }, 5000);
-  }, [setIsSpeaking, setSpeechSettledAt]);
+  }, [settleSpeech]);
 
   // Feed streamed answer deltas: every completed sentence is spoken at once.
   const feedSpeechStream = useCallback(
@@ -243,15 +251,11 @@ export default function App() {
   // utterance queue is already cancelled, so just drop our pending buffer.
   useEffect(() => {
     const onStopped = () => {
-      ttsBufferRef.current = "";
-      ttsStreamedRef.current = false;
-      setIsSpeaking(false);
-      setSpeechSettledAt(Date.now());
-      useAssistantStore.getState().setAudioLevelAi(0);
+      settleSpeech(true);
     };
     window.addEventListener("jarvis:speech-stopped", onStopped);
     return () => window.removeEventListener("jarvis:speech-stopped", onStopped);
-  }, [setIsSpeaking, setSpeechSettledAt]);
+  }, [settleSpeech]);
 
   const connectWebSocket = useCallback(
     (url: string, token: string) => {

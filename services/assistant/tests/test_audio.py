@@ -25,20 +25,20 @@ from jarvis.providers.base import MockSTTProvider, MockTTSProvider
 
 # ── VAD tests ──────────────────────────────────────────────────────────
 
-def test_vad_detects_speech_above_threshold():
+def test_vad_detects_speech_above_threshold() -> None:
     vad = VoiceActivityDetector(threshold=0.01)
     # Loud 16-bit PCM chunk (near max amplitude)
     loud = b"\xff\x7f" * 100  # ~16384 amplitude
     assert vad.is_speech(loud) is True
 
 
-def test_vad_rejects_silence_below_threshold():
+def test_vad_rejects_silence_below_threshold() -> None:
     vad = VoiceActivityDetector(threshold=0.5)
     silent = b"\x00\x00" * 100
     assert vad.is_speech(silent) is False
 
 
-def test_vad_threshold_clamping():
+def test_vad_threshold_clamping() -> None:
     vad = VoiceActivityDetector(threshold=0.02)
     vad.set_threshold(2.0)  # above 1.0 → clamped
     assert vad.threshold_value == 1.0
@@ -68,13 +68,13 @@ async def test_buffer_close_unblocks_consumer():
 
 # ── Device tests ───────────────────────────────────────────────────────
 
-def test_audio_device_dataclass():
+def test_audio_device_dataclass() -> None:
     d = AudioDevice(id="0", name="Mic", is_input=True, sample_rate=16000, channels=1)
     assert d.id == "0"
     assert d.is_input is True
 
 
-def test_device_manager_no_backend(monkeypatch):
+def test_device_manager_no_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     # Force sounddevice to be unavailable
     monkeypatch.setattr(devmod, "_sd", None)
     mgr = AudioDeviceManager()
@@ -86,13 +86,13 @@ def test_device_manager_no_backend(monkeypatch):
 
 # ── Provider availability tests ────────────────────────────────────────
 
-def test_faster_whisper_available_flag():
+def test_faster_whisper_available_flag() -> None:
     stt = FasterWhisperSTT()
     # available is True/False depending on install; just check it's a bool
     assert isinstance(stt.available, bool)
 
 
-def test_piper_available_flag():
+def test_piper_available_flag() -> None:
     tts = PiperTTS()
     assert isinstance(tts.available, bool)
 
@@ -203,7 +203,7 @@ class _UnhealthyWakeWordProvider:
         return False
 
 
-def test_openwakeword_available_flag():
+def test_openwakeword_available_flag() -> None:
     ww = OpenWakeWordProvider()
     assert isinstance(ww.available, bool)
 
@@ -326,7 +326,7 @@ async def test_wake_word_disabled_uses_mock():
 
 # ── E2: lazy provider wiring tests ─────────────────────────────────────
 
-def test_e2_stt_lazy_init_never_downloads():
+def test_e2_stt_lazy_init_never_downloads() -> None:
     """Construction must not load models or require packages."""
     stt = FasterWhisperSTT()
     assert stt.model_name == settings.stt_model
@@ -375,7 +375,7 @@ async def test_e2_tts_synthesize_without_package_yields_nothing(monkeypatch):
     assert out == []
 
 
-def test_e2_audio_status_shape():
+def test_e2_audio_status_shape() -> None:
     """get_audio_status reports provider names + install flags, no secrets."""
     status = get_audio_status()
     assert set(status) == {
@@ -398,7 +398,7 @@ async def test_e2_pipeline_warm_up_never_raises():
     assert set(results) == {"stt", "tts"}
 
 
-def test_e2_pipeline_defaults_follow_settings():
+def test_e2_pipeline_defaults_follow_settings() -> None:
     """Default providers follow settings selection (E2: faster_whisper/piper)."""
     orig_stt = settings.stt_provider
     orig_tts = settings.tts_provider
@@ -416,7 +416,7 @@ def test_e2_pipeline_defaults_follow_settings():
 
 
 # ── STT evidence-gating tests ──────────────────────────────────────────
-def test_is_hallucinated_catches_phantom_phrases():
+def test_is_hallucinated_catches_phantom_phrases() -> None:
     phantoms = [
         "the",
         "So,",
@@ -430,12 +430,12 @@ def test_is_hallucinated_catches_phantom_phrases():
         assert provmod._is_hallucinated(phrase), phrase
 
 
-def test_is_hallucinated_keeps_real_speech():
+def test_is_hallucinated_keeps_real_speech() -> None:
     assert provmod._is_hallucinated("hello jarvis") is False
     assert provmod._is_hallucinated("what is the weather today") is False
 
 
-def test_transcribe_samples_without_model_returns_empty(monkeypatch):
+def test_transcribe_samples_without_model_returns_empty(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(provmod, "WhisperModel", None)
     stt = FasterWhisperSTT()
     assert stt._transcribe_samples([]) == ""
@@ -499,7 +499,25 @@ def _seg(
 _SAMPLES = [0.5] * 16000
 
 
-def test_confidence_gate_rejects_noise_like_segment(monkeypatch):
+def test_confident_named_phantom_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A confident decode of the known 'You and the journalist' loop must die."""
+    stt = _stt_with_stub(monkeypatch, [[_seg("You and the journalist", avg_logprob=-0.3)]])
+    assert stt._transcribe_samples(_SAMPLES) == ""
+
+
+def test_confident_in_sentence_repeat_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """'the end the end' repeats a phrase twice in one sentence → phantom."""
+    stt = _stt_with_stub(monkeypatch, [[_seg("the end the end", avg_logprob=-0.3)]])
+    assert stt._transcribe_samples(_SAMPLES) == ""
+
+
+def test_confident_repeated_char_gibberish_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """'AHHHHHHH' is a single word of repeated characters, never real speech."""
+    stt = _stt_with_stub(monkeypatch, [[_seg("AHHHHHHH", avg_logprob=-0.3)]])
+    assert stt._transcribe_samples(_SAMPLES) == ""
+
+
+def test_confidence_gate_rejects_noise_like_segment(monkeypatch: pytest.MonkeyPatch) -> None:
     """avg_logprob -1.2 with a healthy no_speech_prob is noise → dropped.
 
     This is the live phantom: "You and the journalist" sailed through every
@@ -509,13 +527,13 @@ def test_confidence_gate_rejects_noise_like_segment(monkeypatch):
     assert stt._transcribe_samples(_SAMPLES) == ""
 
 
-def test_confidence_gate_accepts_speech_like_segment(monkeypatch):
+def test_confidence_gate_accepts_speech_like_segment(monkeypatch: pytest.MonkeyPatch) -> None:
     """avg_logprob -0.3 is confident speech → transcript kept."""
     stt = _stt_with_stub(monkeypatch, [[_seg("hello jarvis what time is it", avg_logprob=-0.3)]])
     assert stt._transcribe_samples(_SAMPLES) == "hello jarvis what time is it"
 
 
-def test_confidence_gate_drops_only_noise_segments(monkeypatch):
+def test_confidence_gate_drops_only_noise_segments(monkeypatch: pytest.MonkeyPatch) -> None:
     """A hallucinated segment never leaks into an otherwise real clip."""
     stt = _stt_with_stub(
         monkeypatch,
@@ -529,13 +547,13 @@ def test_confidence_gate_drops_only_noise_segments(monkeypatch):
     assert stt._transcribe_samples(_SAMPLES) == "turn on the lights"
 
 
-def test_uncertain_short_transcript_rejected(monkeypatch):
+def test_uncertain_short_transcript_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     """No segment >= -0.5 and only two short words → treated as no-speech."""
     stt = _stt_with_stub(monkeypatch, [[_seg("okay bye", avg_logprob=-0.6)]])
     assert stt._transcribe_samples(_SAMPLES) == ""
 
 
-def test_uncertain_substantial_transcript_accepted(monkeypatch):
+def test_uncertain_substantial_transcript_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
     """An uncertain decode of clearly substantial speech is still accepted."""
     stt = _stt_with_stub(
         monkeypatch,
@@ -544,7 +562,7 @@ def test_uncertain_substantial_transcript_accepted(monkeypatch):
     assert stt._transcribe_samples(_SAMPLES) == "please turn the volume down"
 
 
-def test_lenient_fallback_applies_confidence_gate(monkeypatch):
+def test_lenient_fallback_applies_confidence_gate(monkeypatch: pytest.MonkeyPatch) -> None:
     """The lenient pass must reject noise too (same avg_logprob floor)."""
     # Bypass the numpy guard so the fallback path always runs.
     monkeypatch.setattr(provmod, "_np", object())
@@ -558,7 +576,7 @@ def test_lenient_fallback_applies_confidence_gate(monkeypatch):
     assert stt._transcribe_samples(_SAMPLES) == ""
 
 
-def test_lenient_fallback_accepts_confident_quiet_speech(monkeypatch):
+def test_lenient_fallback_accepts_confident_quiet_speech(monkeypatch: pytest.MonkeyPatch) -> None:
     """Quiet-but-real speech still gets through the lenient fallback."""
     monkeypatch.setattr(provmod, "_np", object())
     stt = _stt_with_stub(
@@ -576,7 +594,7 @@ def test_lenient_fallback_accepts_confident_quiet_speech(monkeypatch):
     assert out == "could you repeat that please"
 
 
-def test_lenient_fallback_uncertain_short_rejected(monkeypatch):
+def test_lenient_fallback_uncertain_short_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
     """Uncertain fallback text below the 10-char/3-word floor → dropped."""
     monkeypatch.setattr(provmod, "_np", object())
     stt = _stt_with_stub(
@@ -589,7 +607,7 @@ def test_lenient_fallback_uncertain_short_rejected(monkeypatch):
     assert stt._transcribe_samples(_SAMPLES) == ""
 
 
-def test_meets_uncertain_floor_thresholds():
+def test_meets_uncertain_floor_thresholds() -> None:
     assert provmod._meets_uncertain_floor("please turn it down") is True
     assert provmod._meets_uncertain_floor("okay bye") is False
     assert provmod._meets_uncertain_floor("ahhhhhhh") is False

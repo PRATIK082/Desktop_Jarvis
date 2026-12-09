@@ -12,7 +12,6 @@ from typing import Any
 import httpx
 import pytest
 
-import jarvis.api.ollama as ollama_module
 from jarvis.api.ollama import OllamaClient
 from jarvis.orchestration.events import LatencyMetricEvent
 from jarvis.orchestration.orchestrator import (
@@ -60,7 +59,8 @@ def captured_payloads(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]
         kwargs["transport"] = httpx.MockTransport(handler)
         return real_client(*args, **kwargs)
 
-    monkeypatch.setattr(ollama_module.httpx, "AsyncClient", client_factory)
+    # Patch the httpx module itself (same object ollama.py imported).
+    monkeypatch.setattr(httpx, "AsyncClient", client_factory)
     return payloads
 
 
@@ -124,6 +124,10 @@ def _orchestrator() -> Orchestrator:
         "focus notepad",
         "type hello",
         "search the web for python",
+        "now open Excel",
+        "first close notepad",
+        "just open the browser",
+        "then focus notepad",
     ],
 )
 def test_genuine_requests_classify_as_local_action(utterance: str) -> None:
@@ -139,6 +143,10 @@ def test_genuine_requests_classify_as_local_action(utterance: str) -> None:
         "this file is interesting",
         "tell me about open source",
         "hello there",
+        "write a poem about the sea",
+        "create a short story",
+        "copy this idea down",
+        "update me on the plan",
     ],
 )
 def test_chatter_does_not_enter_the_tool_loop(utterance: str) -> None:

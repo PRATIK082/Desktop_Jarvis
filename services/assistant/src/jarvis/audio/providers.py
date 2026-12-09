@@ -67,8 +67,13 @@ _UNCERTAIN_MIN_CHARS = 10
 _UNCERTAIN_MIN_WORDS = 3
 # Minimum number of words (or chars) for a transcript to be considered real speech.
 _MIN_TRANSCRIPT_WORDS = 2
-# A phrase repeated at least this often is boilerplate, not speech.
-_REPEAT_MIN_SENTENCES = 3
+# A phrase/sentence repeated at least this often is boilerplate, not speech.
+_REPEAT_MIN_SENTENCES = 2
+# A single word of repeated characters ("AHHHHHHH") is never speech.
+_GIBBERISH_MIN_CHARS = 3
+_GIBBERISH_MAX_DISTINCT_CHARS = 2
+# Phrase-repeat window (2..6 words) inside a single sentence.
+_REPEAT_PHRASE_MAX_WORDS = 6
 
 # Boilerplate Whisper invents on silence/noise. Rejected on the lenient
 # fallback pass and on short clips, where real speech cannot be that terse.
@@ -115,6 +120,7 @@ _HALLUCINATION_PHRASES = frozenset(
         "hello",
         "hi",
         "hey",
+        "you and the journalist",
     }
 )
 
@@ -130,11 +136,21 @@ def _is_hallucinated(text: str) -> bool:
         return True
     if norm.startswith(("internet for me", "ill see you next time", "see you next time")):
         return True
-    # Repeated identical sentence, e.g. "Thank you. Thank you. Thank you."
+    # Repeated identical sentence, e.g. "Thank you. Thank you."
     sentences = [s.strip() for s in re.split(r"[.!?]+", norm) if s.strip()]
     repeated = len(sentences) >= _REPEAT_MIN_SENTENCES and len(set(sentences)) == 1
-    # Length floor: require >=2 words OR >=6 chars before accepting.
+    # Repeat of a phrase inside one sentence: "the end the end".
     words = norm.split()
+    for n in range(2, min(_REPEAT_PHRASE_MAX_WORDS + 1, len(words) // 2 + 1)):
+        if words[:n] == words[n : n * 2]:
+            return True
+    if (
+        len(words) == 1
+        and len(words[0]) > _GIBBERISH_MIN_CHARS
+        and len(set(words[0])) <= _GIBBERISH_MAX_DISTINCT_CHARS
+    ):
+        return True
+    # Length floor: require >=2 words OR >=6 chars before accepting.
     floor_fail = not (len(words) >= _MIN_TRANSCRIPT_WORDS or len(norm) >= _MIN_TRANSCRIPT_CHARS)
     return repeated or floor_fail
 

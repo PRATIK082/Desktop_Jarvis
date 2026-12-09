@@ -139,8 +139,9 @@ _DOCUMENT_REQUEST = re.compile(
     r".*\b(?:documents?|files?|notes?)\b"
 )
 _ACTION_VERB_REQUEST = re.compile(
-    r"^(?:(?:can|could|would) you |please |will you )?"
-    r"(?:open|launch|start|create|write|update|copy|close|switch|focus|type|notify)\b"
+    r"^(?:(?:now|first|just|then) )?"
+    r"(?:(?:can|could|would) you |please |will you )?"
+    r"(?:open|launch|start|close|switch|focus|type|notify)\b"
 )
 
 

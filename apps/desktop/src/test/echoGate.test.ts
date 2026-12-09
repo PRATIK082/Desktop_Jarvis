@@ -54,18 +54,31 @@ describe("echo hard-gate", () => {
 
   it("trusts the settle timestamp over a stuck speaking flag after cancel", () => {
     // Chrome leaves speaking=true after cancel(); the timestamp is
-    // authoritative once speech has settled.
+    // authoritative once speech has settled and was explicitly cancelled.
     setSynth(true, false);
     useAssistantStore.setState({
       speechSettledAt: Date.now() - 5 * SPEECH_SETTLE_COOLDOWN_MS,
+      speechCancelled: true,
     });
     expect(isEchoUnsafe()).toBe(false);
+  });
+
+  it("blocks a busy synth even when a settle timestamp exists and no cancel happened", () => {
+    // The safety net used to stamp speechSettledAt after 10s while TTS was
+    // still live, opening the mic over JARVIS's own voice.
+    setSynth(true, false);
+    useAssistantStore.setState({
+      speechSettledAt: Date.now(),
+      speechCancelled: false,
+    });
+    expect(isEchoUnsafe()).toBe(true);
   });
 
   it("re-blocks the moment new speech starts (settledAt reset to 0)", () => {
     setSynth(true, false);
     useAssistantStore.setState({
       speechSettledAt: Date.now() - 5 * SPEECH_SETTLE_COOLDOWN_MS,
+      speechCancelled: true,
     });
     expect(isEchoUnsafe()).toBe(false);
     useAssistantStore.setState({ speechSettledAt: 0 });

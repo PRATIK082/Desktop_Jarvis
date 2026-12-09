@@ -104,6 +104,8 @@ interface AssistantStore {
    */
   speechSettledAt: number;
   setSpeechSettledAt: (at: number) => void;
+  speechCancelled: boolean;
+  setSpeechCancelled: (cancelled: boolean) => void;
   continuousListening: boolean;
   setContinuousListening: (enabled: boolean) => void;
   browserSttEnabled: boolean;
@@ -224,6 +226,8 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
   setIsSpeaking: (speaking) => set({ isSpeaking: speaking }),
   speechSettledAt: 0,
   setSpeechSettledAt: (at) => set({ speechSettledAt: at }),
+  speechCancelled: false,
+  setSpeechCancelled: (cancelled) => set({ speechCancelled: cancelled }),
   continuousListening: false,
   setContinuousListening: (enabled) => set({ continuousListening: enabled }),
   browserSttEnabled: ((): boolean => {
