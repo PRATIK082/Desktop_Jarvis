@@ -100,6 +100,7 @@ export default function App() {
     ttsBufferRef.current = "";
     ttsStreamedRef.current = false;
     setIsSpeaking(false);
+    useAssistantStore.getState().setAudioLevelAi(0);
   }, [setIsSpeaking]);
 
   const enqueueSpeech = useCallback(
@@ -207,6 +208,7 @@ export default function App() {
       ttsBufferRef.current = "";
       ttsStreamedRef.current = false;
       setIsSpeaking(false);
+      useAssistantStore.getState().setAudioLevelAi(0);
     };
     window.addEventListener("jarvis:speech-stopped", onStopped);
     return () => window.removeEventListener("jarvis:speech-stopped", onStopped);

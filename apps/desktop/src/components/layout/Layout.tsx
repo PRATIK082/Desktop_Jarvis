@@ -34,6 +34,71 @@ const NAV_ITEMS: { id: string; label: string; icon: string }[] = [
 
 import { useLayoutPrefs } from "../../hooks/useLayoutPrefs";
 
+// Whisper/browser STT boilerplate phrases that are almost never real user
+// speech. Mirrors services/assistant/src/jarvis/audio/providers.py.
+export const STT_HALLUCINATION_PHRASES: ReadonlySet<string> = new Set([
+  "thank you",
+  "thanks for watching",
+  "thank you for watching",
+  "ill see you in the next video",
+  "see you in the next video",
+  "thats what im talking about",
+  "where did the big house go",
+  "please subscribe",
+  "like and subscribe",
+  "subtitles by",
+  "bye",
+  "okay",
+  "you",
+  "the",
+  "so",
+  "i love you",
+  "sorry",
+  "oh",
+  "hmm",
+  "um",
+  "uh",
+  "yeah",
+  "yes",
+  "no",
+  "thanks",
+  "a",
+  "i",
+  "it",
+  "oh my god",
+  "im unable to plan that action right now",
+  "oh i cant believe it",
+  "i cant believe it",
+]);
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function normalizeSttTranscript(text: string): string {
+  return text.toLowerCase().replace(/[^a-z0-9 ]+/g, "").trim();
+}
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function isIgnorableTranscript(text: string): boolean {
+  const norm = normalizeSttTranscript(text);
+  if (norm.length < 3) return true;
+  if (STT_HALLUCINATION_PHRASES.has(norm)) return true;
+  const sentences = norm
+    .split(/[.!?]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (sentences.length >= 3 && new Set(sentences).size === 1) return true;
+  return false;
+}
+
+// Aliases for compatibility with backend naming / possible test imports.
+// eslint-disable-next-line react-refresh/only-export-components
+export const isHallucinated = isIgnorableTranscript;
+// eslint-disable-next-line react-refresh/only-export-components
+export const _is_hallucinated = isIgnorableTranscript;
+// eslint-disable-next-line react-refresh/only-export-components
+export const shouldIgnoreTranscript = isIgnorableTranscript;
+// eslint-disable-next-line react-refresh/only-export-components
+export const isSttNoise = isIgnorableTranscript;
+
 export function LeftNav() {
   const { activeScreen, setActiveScreen, ollamaHealthy, micEnabled } =
     useAssistantStore();
@@ -123,19 +188,23 @@ export function TelemetryHeader({
     selectedModel,
     micEnabled,
     micPermissionGranted,
-    audioLevel,
+    audioLevelUser,
+    audioLevelAi,
     inputDeviceId,
     setAudioLevel,
+    setAudioLevelUser,
     reducedMotion,
   } = useAssistantStore();
 
-  const level = Math.round(Math.min(1, Math.max(0, audioLevel)) * 100);
+  const levelUser = Math.round(Math.min(1, Math.max(0, audioLevelUser)) * 100);
+  const levelAi = Math.round(Math.min(1, Math.max(0, audioLevelAi)) * 100);
   const micReady = micPermissionGranted && micEnabled;
 
   // Real microphone level: AnalyserNode RMS pushed to store.audioLevel.
   useEffect(() => {
     if (!micPermissionGranted || !micEnabled) {
       setAudioLevel(0);
+      setAudioLevelUser(0);
       return;
     }
     let stopped = false;
@@ -167,6 +236,8 @@ export function TelemetryHeader({
         src.connect(analyser);
         const buf = new Uint8Array(analyser.fftSize);
         let smoothed = 0;
+        let peak = 0;
+        let peakHold = 0;
         const tick = () => {
           if (stopped) return;
           analyser.getByteTimeDomainData(buf);
@@ -175,16 +246,30 @@ export function TelemetryHeader({
             const v = (buf[i] - 128) / 128;
             sum += v * v;
           }
-          const rms = Math.min(1, Math.sqrt(sum / buf.length) * 2.2);
-          smoothed = smoothed * 0.65 + rms * 0.35;
+          const rawRms = Math.sqrt(sum / buf.length);
+          const rms = rawRms < 0.003 ? 0 : Math.min(1, rawRms * 2.2);
+          if (rms >= peak) {
+            peak = rms;
+            peakHold = 6;
+          } else if (peakHold > 0) {
+            peakHold -= 1;
+          } else {
+            peak = Math.max(rms, peak * 0.88);
+          }
+          const target = Math.max(rms, peak);
+          smoothed = smoothed * 0.6 + target * 0.4;
           setAudioLevel(Number(smoothed.toFixed(3)));
+          setAudioLevelUser(Number(smoothed.toFixed(3)));
           rafId = requestAnimationFrame(tick);
         };
         tick();
       })
-      .catch(() => setAudioLevel(0));
+      .catch(() => {
+        setAudioLevel(0);
+        setAudioLevelUser(0);
+      });
     return teardown;
-  }, [micPermissionGranted, micEnabled, inputDeviceId, setAudioLevel]);
+  }, [micPermissionGranted, micEnabled, inputDeviceId, setAudioLevel, setAudioLevelUser]);
 
   return (
     <header
@@ -196,34 +281,67 @@ export function TelemetryHeader({
           {title}
         </h1>
         <p className="text-xs text-surface-panel">{subtitle}</p>
-        <div className="mt-2 flex items-center gap-2" aria-label="Live voice">
-          <span
-            className="inline-block w-3 h-3 rounded-full bg-accent-cyan"
-            style={{
-              transform: `scale(${(1 + audioLevel * 0.8).toFixed(2)})`,
-              boxShadow: `0 0 ${Math.round(8 + audioLevel * 20)}px rgb(var(--accent) / ${(
-                0.3 +
-                audioLevel * 0.5
-              ).toFixed(2)})`,
-              animation: reducedMotion ? "none" : "pulse 1.2s ease-in-out infinite",
-            }}
-          />
-          <span className="text-[10px] text-surface-panel">
-            voice {Math.round(audioLevel * 100)}%
-          </span>
+        <div className="mt-2 flex items-center gap-4" aria-label="Live voice">
+          <div className="flex items-center gap-2" aria-label="User audio">
+            <span
+              className="inline-block w-3 h-3 rounded-full bg-accent-cyan"
+              style={{
+                transform: `scale(${(1 + audioLevelUser * 0.8).toFixed(2)})`,
+                boxShadow: `0 0 ${Math.round(8 + audioLevelUser * 20)}px rgb(var(--accent) / ${(
+                  0.3 +
+                  audioLevelUser * 0.5
+                ).toFixed(2)})`,
+                animation: reducedMotion ? "none" : "pulse 1.2s ease-in-out infinite",
+              }}
+            />
+            <span className="text-[10px] text-surface-panel">
+              you {Math.round(audioLevelUser * 100)}%
+            </span>
+          </div>
+          <div className="flex items-center gap-2" aria-label="AI audio">
+            <span
+              className="inline-block w-3 h-3 rounded-full bg-accent-blue"
+              style={{
+                transform: `scale(${(1 + audioLevelAi * 0.8).toFixed(2)})`,
+                boxShadow: `0 0 ${Math.round(8 + audioLevelAi * 20)}px rgb(var(--accent) / ${(
+                  0.3 +
+                  audioLevelAi * 0.5
+                ).toFixed(2)})`,
+                animation: reducedMotion ? "none" : "pulse 1.2s ease-in-out infinite",
+              }}
+            />
+            <span className="text-[10px] text-surface-panel">
+              ai {Math.round(audioLevelAi * 100)}%
+            </span>
+          </div>
         </div>
-        <div
-          className="mt-2 h-1 w-full max-w-xs overflow-hidden rounded bg-surface-deep"
-          role="meter"
-          aria-valuenow={level}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-label="Audio level"
-        >
+        <div className="mt-2 flex gap-2 w-full max-w-xs">
           <div
-            className="h-full bg-accent-cyan transition-[width] duration-100"
-            style={{ width: `${level}%` }}
-          />
+            className="h-1 flex-1 overflow-hidden rounded bg-surface-deep"
+            role="meter"
+            aria-valuenow={levelUser}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label="Audio level user"
+          >
+            <div
+              className="h-full bg-accent-cyan transition-[width] duration-100"
+              style={{ width: `${levelUser}%` }}
+            />
+          </div>
+          <div
+            className="h-1 flex-1 overflow-hidden rounded bg-surface-deep"
+            role="meter"
+            aria-valuenow={levelAi}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label="Audio level ai"
+          >
+            <div
+              className="h-full bg-accent-blue transition-[width] duration-100"
+              style={{ width: `${levelAi}%` }}
+            />
+          </div>
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -408,14 +526,8 @@ export function BottomDock({
       setIsListeningSTT(true);
       rec.onresult = (ev: SpeechRecognitionResultEvent) => {
         const transcript: string = ev?.results?.[0]?.[0]?.transcript ?? "";
-        if (transcript.trim()) {
-          if (dictationMode) {
-            onInputChange(transcript.trim());
-            setLiveTranscript(transcript.trim());
-          } else {
-            onSendMessage(transcript.trim());
-          }
-        } else {
+        const trimmed = transcript.trim();
+        if (!trimmed) {
           setLastError({
             code: "heard_nothing",
             message:
@@ -425,6 +537,17 @@ export function BottomDock({
           setTimeout(() => {
             useAssistantStore.getState().clearLastError();
           }, 3000);
+          return;
+        }
+        if (isIgnorableTranscript(trimmed)) {
+          // Ignore noise / phantom transcripts.
+          return;
+        }
+        if (dictationMode) {
+          onInputChange(trimmed);
+          setLiveTranscript(trimmed);
+        } else {
+          onSendMessage(trimmed);
         }
       };
       rec.onerror = (ev: { error?: string }) => {
@@ -662,7 +785,11 @@ export function BottomDock({
           if (!res.ok) throw new Error(`transcribe HTTP ${res.status}`);
           const data = await res.json();
           const text = typeof data.text === "string" ? data.text.trim() : "";
-          if (text && text.length >= 3) {
+          if (text && isIgnorableTranscript(text)) {
+            if (handsFree) scheduleHandsFreeRestart(600);
+            return;
+          }
+          if (text && !isIgnorableTranscript(text)) {
             // Hands-free always submits; dictation only applies to push-to-talk.
             if (dictationMode && !handsFree) {
               onInputChange(text);
@@ -877,7 +1004,7 @@ export function BottomDock({
               accumulatedRef.current = "";
               if (!text) return;
               // Ignore phantom short transcripts (noise, single chars).
-              if (text.length < 3) return;
+              if (isIgnorableTranscript(text)) return;
               // Voice commands.
               const lower = text.toLowerCase();
               if (/\bmute\b/.test(lower) && !/\bunmute\b/.test(lower)) {
@@ -1375,8 +1502,15 @@ export function RightPanel() {
 }
 
 export function HomeDashboard() {
-  const { state, ollamaHealthy, micEnabled, micPermissionGranted, audioLevel, reducedMotion } =
-    useAssistantStore();
+  const {
+    state,
+    ollamaHealthy,
+    micEnabled,
+    micPermissionGranted,
+    audioLevelUser,
+    audioLevelAi,
+    reducedMotion,
+  } = useAssistantStore();
 
   return (
     <div className="p-6 space-y-6">
@@ -1401,7 +1535,16 @@ export function HomeDashboard() {
         <div style={{ animation: reducedMotion ? "none" : "jarvis-voice-float 2.4s ease-in-out infinite" }}>
           <VoiceOrb />
         </div>
-        <LiveVoiceWave audioLevel={audioLevel} reducedMotion={reducedMotion} />
+        <div className="flex flex-col sm:flex-row items-center justify-center gap-6 w-full">
+          <div className="flex flex-col items-center gap-1">
+            <span className="text-xs text-surface-panel">You</span>
+            <LiveVoiceWave audioLevel={audioLevelUser} reducedMotion={reducedMotion} />
+          </div>
+          <div className="flex flex-col items-center gap-1">
+            <span className="text-xs text-surface-panel">JARVIS</span>
+            <LiveVoiceWave audioLevel={audioLevelAi} reducedMotion={reducedMotion} />
+          </div>
+        </div>
       </div>
 
       <Card padding="lg">

@@ -113,6 +113,10 @@ interface AssistantStore {
   setMicListening: (listening: boolean) => void;
   audioLevel: number;
   setAudioLevel: (level: number) => void;
+  audioLevelUser: number;
+  setAudioLevelUser: (level: number) => void;
+  audioLevelAi: number;
+  setAudioLevelAi: (level: number) => void;
   inputDeviceId: string | null;
   setInputDeviceId: (id: string | null) => void;
   outputDeviceId: string | null;
@@ -254,6 +258,12 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
   audioLevel: 0,
   setAudioLevel: (level) =>
     set({ audioLevel: Math.min(1, Math.max(0, level)) }),
+  audioLevelUser: 0,
+  setAudioLevelUser: (level) =>
+    set({ audioLevelUser: Math.min(1, Math.max(0, level)) }),
+  audioLevelAi: 0,
+  setAudioLevelAi: (level) =>
+    set({ audioLevelAi: Math.min(1, Math.max(0, level)) }),
   inputDeviceId: ((): string | null => {
     try {
       return window.localStorage.getItem("jarvis.inputDeviceId");
@@ -429,7 +439,10 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
         });
         break;
       case "audio_level":
-        set({ audioLevel: event.level });
+        set({
+          audioLevel: event.level,
+          audioLevelUser: event.level,
+        });
         break;
       case "latency_metric":
         set((prev) => ({
