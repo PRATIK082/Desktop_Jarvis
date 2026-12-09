@@ -11,6 +11,7 @@ import {
   HANDS_FREE_NO_SPEECH_MS,
   HANDS_FREE_QUIET_PEAK_RMS,
   HANDS_FREE_SILENCE_STOP_MS,
+  MIC_BARGE_IN_ENABLED,
   SPEECH_SETTLE_COOLDOWN_MS,
   handsFreeClipAccepted,
   handsFreeKickAction,
@@ -462,5 +463,13 @@ describe("hands-free never depends on browser speech recognition", () => {
     // entirely, so hands-free captured nothing and only showed
     // "browser voice recognition lost its connection" while offline.
     expect(BROWSER_STT_DRIVES_HANDS_FREE).toBe(false);
+  });
+});
+
+describe("the microphone may not cut a reply off", () => {
+  it("has mic barge-in disabled", () => {
+    // Speaker bleed crossed BARGE_IN_RMS for 8 frames and stopped the reply
+    // after 10-20 words. Interrupting is the Stop button's job.
+    expect(MIC_BARGE_IN_ENABLED).toBe(false);
   });
 });

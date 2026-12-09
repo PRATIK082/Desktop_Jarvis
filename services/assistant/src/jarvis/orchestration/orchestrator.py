@@ -1386,9 +1386,16 @@ class Orchestrator:
                 if cleaned:
                     released = True
                     yield StreamChunkEvent(delta=cleaned, turn_id=turn_id)
+                else:
+                    # The guard may only ever trim scratchpad, never swallow a
+                    # whole answer: the user asked a question and the model
+                    # replied with something, so speak it rather than apologise.
+                    released = True
+                    yield StreamChunkEvent(delta=held.strip(), turn_id=turn_id)
             if not released:
                 yield StreamChunkEvent(
-                    delta="Sorry, I could not answer that. Please rephrase.",
+                    delta="I did not get a reply from the language model. "
+                    "Please try that again.",
                     turn_id=turn_id,
                 )
         except TimeoutError:

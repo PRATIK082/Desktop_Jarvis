@@ -132,6 +132,13 @@ export const HANDS_FREE_MAX_PARK_RETRIES = 12;
 /** Barge-in needs sustained loud speech, not ambient TV noise. */
 export const BARGE_IN_RMS = 0.09;
 export const BARGE_IN_FRAMES = 8; // consecutive 100ms frames
+/**
+ * Mic-driven barge-in is off. WebView2's echo cancellation leaks the
+ * synthesiser's own voice into the microphone, so speaker bleed crossed the
+ * 0.09 threshold and cancelled replies after ten or twenty words. Interrupting
+ * a reply now uses the Stop button; the mic never cuts speech mid-sentence.
+ */
+export const MIC_BARGE_IN_ENABLED = false;
 /** Hands-free VAD thresholds (per 100ms frame).
  * Real mics (with echo cancellation + noise suppression) produce ~0.007-0.010
  * RMS for normal speech. The old 0.015 floor discarded every quiet clip
@@ -1090,6 +1097,7 @@ export function BottomDock({
             duckSpeechOutput(false);
           }
           if (
+            MIC_BARGE_IN_ENABLED &&
             bargeInFramesRef.current >= BARGE_IN_FRAMES &&
             useAssistantStore.getState().voiceState === "speaking"
           ) {
@@ -1445,7 +1453,11 @@ export function BottomDock({
               bargeInFramesRef.current = 0;
               duckSpeechOutput(false);
             }
-            if (speakingNow && bargeInFramesRef.current >= BARGE_IN_FRAMES) {
+            if (
+              MIC_BARGE_IN_ENABLED &&
+              speakingNow &&
+              bargeInFramesRef.current >= BARGE_IN_FRAMES
+            ) {
               voiceTrace("barge_in", `rms=${rms.toFixed(3)} monitor=clip`);
               stopSpeechOutput();
               duckSpeechOutput(false);
@@ -1461,7 +1473,10 @@ export function BottomDock({
             }
             // While TTS is live, only loud user speech counts; echo bleed is
             // ignored so a reply cannot keep a clip alive.
-            const vadRms = speakingNow && rms <= BARGE_IN_RMS ? 0 : rms;
+            const vadRms =
+              speakingNow && (!MIC_BARGE_IN_ENABLED || rms <= BARGE_IN_RMS)
+                ? 0
+                : rms;
             const frame = handsFreeVadFrame(handsFreeVadRef.current, vadRms);
             handsFreeVadRef.current = frame.state;
             if (frame.action === "discard") {
