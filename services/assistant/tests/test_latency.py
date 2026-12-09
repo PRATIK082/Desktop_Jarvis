@@ -142,6 +142,17 @@ def _orchestrator() -> Orchestrator:
         "connect to Airtel_chetak",
         "disconnect the wifi",
         "list wifi networks",
+        # Day-to-day desktop control: these must reach the tool catalog so
+        # windows_agent/open_application are even offered to the model.
+        "can you take control of my pc",
+        "take control of my computer",
+        "control my desktop",
+        "use my computer to do this",
+        "click the ok button",
+        "press enter",
+        "scroll down",
+        "maximize the window",
+        "type in the search box",
     ],
 )
 def test_genuine_requests_classify_as_local_action(utterance: str) -> None:
@@ -161,6 +172,11 @@ def test_genuine_requests_classify_as_local_action(utterance: str) -> None:
         "create a short story",
         "copy this idea down",
         "update me on the plan",
+        # Must not become desktop actions: no imperative, no computer object.
+        "I want to take control of my life",
+        "how do I control my weight",
+        "my computer is slow",
+        "clicking sounds are annoying",
     ],
 )
 def test_chatter_does_not_enter_the_tool_loop(utterance: str) -> None:

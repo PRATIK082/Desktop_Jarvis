@@ -271,6 +271,31 @@ _ACTION_VERB_REQUEST = re.compile(
     r"(?:(?:can|could|would) you |please |will you )?"
     r"(?:open|launch|start|close|switch|focus|type|notify)\b"
 )
+# Day-to-day desktop control. The narrow verb list above only covered
+# open/launch/close/switch/focus/type, so spoken requests to actually operate
+# the machine ("take control of my PC", "click OK", "press enter", "scroll
+# down") classified as plain chat: the tool catalog was never built, so
+# windows_agent was never even offered and JARVIS answered that it could not
+# help. Imperative lead-in required, so chatter about computers stays chat.
+_PC_CONTROL_REQUEST = re.compile(
+    r"^(?:(?:now|first|just|then|okay|ok) )?"
+    r"(?:(?:can|could|would|will) you |please |go ahead and )?"
+    r"(?:"
+    # Whole-machine delegation to the computer-use agent.
+    r"(?:take|gain|get) control (?:of|over) (?:my |the )?"
+    r"(?:pc|computer|desktop|laptop|machine|screen)\b"
+    r"|control (?:my |the )?(?:pc|computer|desktop|laptop|machine|screen)\b"
+    r"|(?:use|operate|drive|automate) (?:my |the )?(?:pc|computer|desktop|laptop)\b"
+    r"|(?:do|perform|handle) (?:it|this|that|the task) (?:on|with) (?:my |the )?"
+    r"(?:pc|computer|desktop)\b"
+    # Direct UI manipulation.
+    r"|(?:click|double[- ]?click|right[- ]?click|press|hit|tap)\b"
+    r"|scroll (?:up|down|left|right)\b"
+    r"|(?:drag|move) (?:it|this|that|the )?(?:mouse|cursor|window)\b"
+    r"|(?:maximize|minimize|restore|resize) (?:it|this|that|the )?"
+    r"(?:window|app|application)\b"
+    r")"
+)
 
 
 @dataclass
@@ -442,6 +467,8 @@ class Orchestrator:
             return CATEGORY_DOCUMENT
         if _ACTION_VERB_REQUEST.search(text):
             return CATEGORY_LOCAL_ACTION
+        if _PC_CONTROL_REQUEST.search(text):
+            return CATEGORY_LOCAL_ACTION
         # Checked last: an explicit news/headlines request still needs the news
         # tool even when it is phrased loosely ("share market news of today").
         if _NEWS_KEYWORD.search(text):
@@ -539,6 +566,11 @@ class Orchestrator:
                     "content": (
                         "Available tools (use only these exact ids):\n"
                         f"{catalog}\n"
+                        "For multi-step desktop work — clicking, typing inside an "
+                        "app, navigating a UI, or any task phrased as operating "
+                        "the computer — propose windows_agent with the user's "
+                        "request. Use open_application only to launch an app and "
+                        "focus_window to bring one forward. "
                         "Propose at most one tool call. If no tool is needed, answer "
                         "the user directly in plain text."
                     ),
