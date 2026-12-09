@@ -1,0 +1,217 @@
+import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { useAssistantStore } from "@/stores/assistant";
+import {
+  BARGE_IN_FRAMES,
+  BARGE_IN_RMS,
+  HANDS_FREE_MIN_VOICED_MS,
+  SPEECH_SETTLE_COOLDOWN_MS,
+  handsFreeClipAccepted,
+  handsFreeVadFrame,
+  initialHandsFreeVadState,
+  isEchoUnsafe,
+  isSpeechSynthesisBusy,
+} from "@/components/layout/Layout";
+
+// jsdom has no speechSynthesis: stub it per test.
+function setSynth(speaking: boolean, pending: boolean) {
+  (window as unknown as { speechSynthesis: unknown }).speechSynthesis = {
+    speaking,
+    pending,
+  };
+}
+
+describe("echo hard-gate", () => {
+  beforeEach(() => {
+    useAssistantStore.setState({ speechSettledAt: 0 });
+  });
+
+  afterEach(() => {
+    delete (window as unknown as { speechSynthesis?: unknown }).speechSynthesis;
+  });
+
+  it("is busy while the synthesizer speaks or has utterances pending", () => {
+    setSynth(true, false);
+    expect(isSpeechSynthesisBusy()).toBe(true);
+    expect(isEchoUnsafe()).toBe(true); // speaking, speech never settled
+
+    setSynth(false, true);
+    expect(isSpeechSynthesisBusy()).toBe(true);
+    expect(isEchoUnsafe()).toBe(true); // queued sentence between utterances
+  });
+
+  it("is safe when no speech was ever queued and the synth is idle", () => {
+    setSynth(false, false);
+    expect(isEchoUnsafe()).toBe(false);
+  });
+
+  it("blocks during the ~700ms cooldown after speech settles", () => {
+    setSynth(false, false);
+    const settledAt = Date.now();
+    useAssistantStore.setState({ speechSettledAt: settledAt });
+    expect(isEchoUnsafe(settledAt + SPEECH_SETTLE_COOLDOWN_MS - 1)).toBe(true);
+    expect(isEchoUnsafe(settledAt + SPEECH_SETTLE_COOLDOWN_MS)).toBe(false);
+  });
+
+  it("trusts the settle timestamp over a stuck speaking flag after cancel", () => {
+    // Chrome leaves speaking=true after cancel(); the timestamp is
+    // authoritative once speech has settled.
+    setSynth(true, false);
+    useAssistantStore.setState({
+      speechSettledAt: Date.now() - 5 * SPEECH_SETTLE_COOLDOWN_MS,
+    });
+    expect(isEchoUnsafe()).toBe(false);
+  });
+
+  it("re-blocks the moment new speech starts (settledAt reset to 0)", () => {
+    setSynth(true, false);
+    useAssistantStore.setState({
+      speechSettledAt: Date.now() - 5 * SPEECH_SETTLE_COOLDOWN_MS,
+    });
+    expect(isEchoUnsafe()).toBe(false);
+    useAssistantStore.setState({ speechSettledAt: 0 });
+    expect(isEchoUnsafe()).toBe(true);
+  });
+});
+
+describe("hands-free VAD frame rule", () => {
+  it("accumulates cumulative voiced milliseconds", () => {
+    let vad = initialHandsFreeVadState();
+    for (let i = 0; i < 8; i++) {
+      const out = handsFreeVadFrame(vad, 0.05);
+      expect(out.action).toBe("continue");
+      vad = out.state;
+    }
+    expect(vad.voicedMs).toBe(800);
+    expect(vad.heardSpeech).toBe(true);
+    expect(handsFreeClipAccepted(vad.voicedMs, true, false)).toBe(true);
+  });
+
+  it("a short blip never reaches the voiced minimum", () => {
+    let vad = initialHandsFreeVadState();
+    vad = handsFreeVadFrame(vad, 0.05).state; // 100ms of speech
+    for (let i = 0; i < 12; i++) {
+      // trailing silence stops the clip at ~1.2s
+      const out = handsFreeVadFrame(vad, 0);
+      if (out.action === "stop") {
+        vad = out.state;
+        break;
+      }
+      vad = out.state;
+    }
+    expect(vad.voicedMs).toBe(100);
+    expect(handsFreeClipAccepted(vad.voicedMs, true, false)).toBe(false);
+  });
+
+  it("stops after speech followed by 1.2s of silence", () => {
+    let vad = handsFreeVadFrame(initialHandsFreeVadState(), 0.05).state;
+    let action: "continue" | "stop" | "discard" = "continue";
+    for (let i = 0; i < 13 && action === "continue"; i++) {
+      const out = handsFreeVadFrame(vad, 0);
+      action = out.action;
+      vad = out.state;
+    }
+    expect(action).toBe("stop");
+    expect(vad.silenceMs).toBeGreaterThanOrEqual(1200);
+  });
+
+  it("discards a 10s window that was truly silent", () => {
+    let vad = initialHandsFreeVadState();
+    let action: "continue" | "stop" | "discard" = "continue";
+    for (let i = 0; i < 100 && action === "continue"; i++) {
+      const out = handsFreeVadFrame(vad, 0);
+      action = out.action;
+      vad = out.state;
+    }
+    expect(action).toBe("discard");
+    expect(vad.noSpeechMs).toBeGreaterThanOrEqual(10000);
+    expect(vad.peakRms).toBeLessThan(0.006);
+  });
+
+  it("keeps (stops, not discards) a quiet-mic window with some signal", () => {
+    let vad = handsFreeVadFrame(initialHandsFreeVadState(), 0.008).state;
+    let action: "continue" | "stop" | "discard" = "continue";
+    for (let i = 0; i < 100 && action === "continue"; i++) {
+      const out = handsFreeVadFrame(vad, 0);
+      action = out.action;
+      vad = out.state;
+    }
+    expect(action).toBe("stop");
+  });
+});
+
+describe("hands-free clip acceptance rule", () => {
+  it("requires >=800ms of cumulative voiced speech when the VAD ran", () => {
+    expect(handsFreeClipAccepted(0, true, false)).toBe(false);
+    expect(
+      handsFreeClipAccepted(HANDS_FREE_MIN_VOICED_MS - 100, true, false),
+    ).toBe(false);
+    expect(handsFreeClipAccepted(HANDS_FREE_MIN_VOICED_MS, true, false)).toBe(
+      true,
+    );
+    expect(handsFreeClipAccepted(2000, true, false)).toBe(true);
+  });
+
+  it("skips the voiced rule when the VAD could not run (legacy path)", () => {
+    expect(handsFreeClipAccepted(0, false, false)).toBe(true);
+  });
+
+  it("always rejects clips flagged as discard (echo overlap)", () => {
+    expect(handsFreeClipAccepted(2000, true, true)).toBe(false);
+    expect(handsFreeClipAccepted(0, false, true)).toBe(false);
+  });
+});
+
+describe("barge-in strictness", () => {
+  it("requires sustained loud energy, not ambient noise", () => {
+    expect(BARGE_IN_RMS).toBeGreaterThanOrEqual(0.09);
+    expect(BARGE_IN_FRAMES).toBeGreaterThanOrEqual(8); // >= 800ms sustained
+  });
+});
+
+describe("store: optimistic user echo dedupe", () => {
+  beforeEach(() => {
+    useAssistantStore.setState({ messages: [] });
+  });
+
+  it("skips the backend user transcript when the turn was echoed locally", () => {
+    const { addMessage, processEvent } = useAssistantStore.getState();
+    addMessage({
+      id: "local-t1",
+      role: "user",
+      text: "hello jarvis",
+      timestamp: new Date().toISOString(),
+      turn_id: "t1",
+      is_final: true,
+    });
+    processEvent({
+      type: "transcript",
+      role: "user",
+      text: "hello jarvis",
+      is_final: true,
+      turn_id: "t1",
+    });
+    const messages = useAssistantStore.getState().messages;
+    expect(messages.filter((m) => m.role === "user")).toHaveLength(1);
+  });
+
+  it("appends user transcripts for turns without a local echo", () => {
+    const { processEvent } = useAssistantStore.getState();
+    processEvent({
+      type: "transcript",
+      role: "user",
+      text: "wake word turn",
+      is_final: true,
+      turn_id: "t2",
+    });
+    const messages = useAssistantStore.getState().messages;
+    expect(messages.filter((m) => m.role === "user")).toHaveLength(1);
+    expect(messages[0].text).toBe("wake word turn");
+  });
+
+  it("setSpeechSettledAt records the settle timestamp", () => {
+    const { setSpeechSettledAt } = useAssistantStore.getState();
+    const at = Date.now();
+    setSpeechSettledAt(at);
+    expect(useAssistantStore.getState().speechSettledAt).toBe(at);
+  });
+});

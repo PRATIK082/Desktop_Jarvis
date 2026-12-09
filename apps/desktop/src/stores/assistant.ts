@@ -95,6 +95,15 @@ interface AssistantStore {
   setSpeechEnabled: (enabled: boolean) => void;
   isSpeaking: boolean;
   setIsSpeaking: (speaking: boolean) => void;
+  /**
+   * Epoch ms of the last moment speechSynthesis became fully quiet
+   * (speaking and pending both false). 0 = speech is live (or was never
+   * queued). Updated by the App speech pipeline; the hands-free echo gate
+   * reads it because the isSpeaking flag flickers between queued
+   * utterances.
+   */
+  speechSettledAt: number;
+  setSpeechSettledAt: (at: number) => void;
   continuousListening: boolean;
   setContinuousListening: (enabled: boolean) => void;
   browserSttEnabled: boolean;
@@ -213,6 +222,8 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
   setSpeechEnabled: (enabled) => set({ speechEnabled: enabled }),
   isSpeaking: false,
   setIsSpeaking: (speaking) => set({ isSpeaking: speaking }),
+  speechSettledAt: 0,
+  setSpeechSettledAt: (at) => set({ speechSettledAt: at }),
   continuousListening: false,
   setContinuousListening: (enabled) => set({ continuousListening: enabled }),
   browserSttEnabled: ((): boolean => {
@@ -335,19 +346,33 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
         break;
       case "transcript":
         if (event.role === "user" && event.is_final) {
+          // The frontend echoes the user's message locally at send time
+          // (turn_id = request_id) so typed input is visible immediately
+          // even when the backend's serial WS loop is busy; skip the
+          // duplicate here when the backend confirms the same turn.
+          const echoedTurnId = event.turn_id ?? "";
+          const alreadyEchoedLocally =
+            echoedTurnId !== "" &&
+            state.messages.some(
+              (m) => m.role === "user" && m.turn_id === echoedTurnId,
+            );
           set({
             liveTranscript: event.text,
-            messages: [
-              ...state.messages,
-              {
-                id: crypto.randomUUID(),
-                role: "user",
-                text: event.text,
-                timestamp: new Date().toISOString(),
-                turn_id: event.turn_id,
-                is_final: true,
-              },
-            ],
+            ...(alreadyEchoedLocally
+              ? {}
+              : {
+                  messages: [
+                    ...state.messages,
+                    {
+                      id: crypto.randomUUID(),
+                      role: "user",
+                      text: event.text,
+                      timestamp: new Date().toISOString(),
+                      turn_id: event.turn_id,
+                      is_final: true,
+                    },
+                  ],
+                }),
             streamingText: "",
           });
         } else if (event.role === "assistant" && event.is_final) {

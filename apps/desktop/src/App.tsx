@@ -41,6 +41,7 @@ export default function App() {
     speechEnabled,
     muted,
     setIsSpeaking,
+    setSpeechSettledAt,
     setMicPermissionGranted,
     setMicEnabled,
     setState,
@@ -51,6 +52,7 @@ export default function App() {
     setStreamingText,
     setLiveTranscript,
     setCurrentTurnId,
+    addMessage,
     activeScreen,
     pendingApproval,
     setPendingApproval,
@@ -83,9 +85,14 @@ export default function App() {
   // ── Speech output ─────────────────────────────────────────────
   // Utterances are queued sentence by sentence so the answer is heard while
   // it is still streaming, not after the whole reply finishes.
+  // Every transition is mirrored into store.speechSettledAt (epoch ms when
+  // the synthesizer went fully quiet; 0 while speech is live) so the
+  // hands-free echo gate in Layout never opens the mic over our own TTS.
   const ttsBufferRef = useRef("");
   const ttsStreamedRef = useRef(false);
-  const speechSafetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const speechSafetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
 
   const stopSpeech = useCallback(() => {
     try {
@@ -100,8 +107,11 @@ export default function App() {
     ttsBufferRef.current = "";
     ttsStreamedRef.current = false;
     setIsSpeaking(false);
+    // cancel() settles speech immediately (and Chrome can leave the
+    // speaking flag stuck true after it, so the timestamp is authoritative).
+    setSpeechSettledAt(Date.now());
     useAssistantStore.getState().setAudioLevelAi(0);
-  }, [setIsSpeaking]);
+  }, [setIsSpeaking, setSpeechSettledAt]);
 
   const enqueueSpeech = useCallback(
     (text: string) => {
@@ -113,20 +123,54 @@ export default function App() {
         return;
       try {
         setIsSpeaking(true);
+        setSpeechSettledAt(0);
         const utterance = new SpeechSynthesisUtterance(clean);
         const settle = () => {
-          if (!speechSynthesis.speaking && !speechSynthesis.pending)
+          // Only settle once every queued utterance is done; speaking or
+          // pending stays true between sentences of one reply.
+          if (!speechSynthesis.speaking && !speechSynthesis.pending) {
             setIsSpeaking(false);
+            setSpeechSettledAt(Date.now());
+          }
         };
         utterance.onend = settle;
         utterance.onerror = settle;
         speechSynthesis.speak(utterance);
       } catch {
         setIsSpeaking(false);
+        setSpeechSettledAt(Date.now());
       }
     },
-    [speechEnabled, muted, setIsSpeaking],
+    [speechEnabled, muted, setIsSpeaking, setSpeechSettledAt],
   );
+
+  // Safety net for stalls: 5s after the last speech activity, release the
+  // speaking flag only if the synthesizer is actually quiet; if the flags
+  // claim busy for another 10s assume the synth hung (Chrome bug on long
+  // utterances) and force-release so hands-free listening can resume.
+  const armSpeechSafety = useCallback(() => {
+    if (speechSafetyTimerRef.current) {
+      clearTimeout(speechSafetyTimerRef.current);
+    }
+    speechSafetyTimerRef.current = setTimeout(() => {
+      const synth = window.speechSynthesis;
+      if (!synth || (!synth.speaking && !synth.pending)) {
+        speechSafetyTimerRef.current = null;
+        ttsBufferRef.current = "";
+        ttsStreamedRef.current = false;
+        setIsSpeaking(false);
+        setSpeechSettledAt(Date.now());
+        return;
+      }
+      speechSafetyTimerRef.current = setTimeout(() => {
+        speechSafetyTimerRef.current = null;
+        ttsBufferRef.current = "";
+        ttsStreamedRef.current = false;
+        setIsSpeaking(false);
+        setSpeechSettledAt(Date.now());
+      }, 10000);
+    }, 5000);
+  }, [setIsSpeaking, setSpeechSettledAt]);
 
   // Feed streamed answer deltas: every completed sentence is spoken at once.
   const feedSpeechStream = useCallback(
@@ -146,17 +190,9 @@ export default function App() {
         ttsBufferRef.current = buf.slice(lastEnd);
         enqueueSpeech(buf.slice(0, lastEnd));
       }
-      if (speechSafetyTimerRef.current) {
-        clearTimeout(speechSafetyTimerRef.current);
-      }
-      speechSafetyTimerRef.current = setTimeout(() => {
-        ttsBufferRef.current = "";
-        ttsStreamedRef.current = false;
-        setIsSpeaking(false);
-        speechSafetyTimerRef.current = null;
-      }, 5000);
+      armSpeechSafety();
     },
-    [enqueueSpeech, setIsSpeaking],
+    [enqueueSpeech, armSpeechSafety],
   );
 
   // Flush the last partial sentence; if nothing streamed (REST fallback),
@@ -176,8 +212,10 @@ export default function App() {
         .replace(/<\/?think>/gi, "");
       if (tail.trim()) enqueueSpeech(tail);
       else if (!streamed) enqueueSpeech(cleanFull);
+      // The tail utterance still needs its own stall safety net.
+      armSpeechSafety();
     },
-    [enqueueSpeech],
+    [enqueueSpeech, armSpeechSafety],
   );
 
   const speakReply = useCallback(
@@ -208,11 +246,12 @@ export default function App() {
       ttsBufferRef.current = "";
       ttsStreamedRef.current = false;
       setIsSpeaking(false);
+      setSpeechSettledAt(Date.now());
       useAssistantStore.getState().setAudioLevelAi(0);
     };
     window.addEventListener("jarvis:speech-stopped", onStopped);
     return () => window.removeEventListener("jarvis:speech-stopped", onStopped);
-  }, [setIsSpeaking]);
+  }, [setIsSpeaking, setSpeechSettledAt]);
 
   const connectWebSocket = useCallback(
     (url: string, token: string) => {
@@ -470,6 +509,19 @@ export default function App() {
       setCurrentTurnId(turnId);
       setStreamingText("");
       setLiveTranscript(text);
+      // Echo the user's message locally right away. The sidecar processes
+      // WS turns serially, so the backend confirmation (transcript event
+      // with turn_id === turnId) can lag behind in-flight turns; the store
+      // dedupes it against this optimistic copy. Without this, typed
+      // input looked like it was "not taken" while the queue drained.
+      addMessage({
+        id: `local-${turnId}`,
+        role: "user",
+        text,
+        timestamp: new Date().toISOString(),
+        turn_id: turnId,
+        is_final: true,
+      });
       if (textOverride === undefined) setInputValue("");
       // Prefer the streaming WebSocket path: exactly one turn, events arrive
       // live. The REST call below is only a fallback when the socket is down.
@@ -562,6 +614,7 @@ export default function App() {
       setCurrentTurnId,
       setStreamingText,
       setLiveTranscript,
+      addMessage,
       processEvent,
       setLastError,
       setIsSpeaking,
@@ -1519,6 +1572,8 @@ function SettingsScreen() {
                   });
                   stream.getTracks().forEach((t) => t.stop());
                   setMicPermissionGranted(true);
+                  // Capture works, so the mic status indicator must say so.
+                  setMicEnabled(true);
                 } catch {
                   setMicPermissionGranted(false);
                 }
