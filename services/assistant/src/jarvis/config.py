@@ -30,7 +30,14 @@ class Settings(BaseSettings):
 
     # Ollama
     ollama_base_url: str = Field("http://127.0.0.1:11434", description="Ollama base URL")
-    ollama_chat_model: str = Field("", description="User-selected chat model")
+    ollama_chat_model: str = Field(
+        "lfm3-audio:latest",
+        description=(
+            "Chat model used when the user has not selected one. "
+            "Override with JARVIS_OLLAMA_CHAT_MODEL or the Models screen; "
+            "an explicit empty value falls back to the first installed model."
+        ),
+    )
     ollama_embedding_model: str = Field("", description="User-selected embedding model")
     ollama_timeout_s: float = Field(120.0, description="Ollama request timeout (seconds)")
 

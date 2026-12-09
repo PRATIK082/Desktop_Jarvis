@@ -30,6 +30,9 @@ HTTP_BAD_REQUEST = 400
 # includes the original attempt, so max_attempts=3 => 1 initial + 2 retries.
 MAX_RETRY_ATTEMPTS = 3
 BACKOFF_BASE_S = 0.5
+# Keep models resident between voice turns; a cold reload stalls the first
+# token for tens of seconds.
+DEFAULT_KEEP_ALIVE = "30m"
 
 
 def _partial_tag_suffix(text: str, tag: str) -> int:
@@ -39,6 +42,17 @@ def _partial_tag_suffix(text: str, tag: str) -> int:
         if text.endswith(tag[:i]):
             return i
     return 0
+
+
+def _entry_matches_model(entry: object, name: str) -> bool:
+    """True when an ``/api/ps`` entry refers to ``name`` (tags optional)."""
+    if not isinstance(entry, dict):
+        return False
+    loaded = str(entry.get("name") or entry.get("model") or "")
+    if not loaded:
+        return False
+    base = name.split(":", maxsplit=1)[0]
+    return loaded == name or loaded.split(":", maxsplit=1)[0] == base
 
 
 class OllamaError(LLMProviderError):
@@ -167,6 +181,57 @@ class OllamaClient:
             raise OllamaMalformedOutputError(_non_object)
         return data
 
+    async def is_model_loaded(self, model: str | None = None) -> bool:
+        """True when Ollama reports the model already resident (``/api/ps``).
+
+        Used only as a cheap metric hint (cold vs. warm first token); any
+        failure is reported as not-loaded instead of raising.
+        """
+        name = model or settings.ollama_chat_model
+        if not name:
+            return False
+        try:
+            resp = await self._client.get("/api/ps", timeout=2.0)
+        except httpx.HTTPError:
+            return False
+        if resp.status_code != HTTP_OK:
+            return False
+        try:
+            data: dict[str, object] = resp.json()
+        except ValueError:
+            return False
+        models = data.get("models", [])
+        if not isinstance(models, list):
+            return False
+        return any(_entry_matches_model(entry, name) for entry in models)
+
+    async def warm_up(
+        self,
+        model: str | None = None,
+        keep_alive: str = DEFAULT_KEEP_ALIVE,
+    ) -> bool:
+        """Load a model into memory now so the first turn is not cold.
+
+        Sends a one-token chat request with ``keep_alive``. Best-effort:
+        returns False instead of raising when Ollama is down or rejects it.
+        """
+        name = model or settings.ollama_chat_model
+        if not name:
+            return False
+        payload: dict[str, object] = {
+            "model": name,
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": False,
+            "think": False,
+            "keep_alive": keep_alive,
+            "options": {"temperature": 0.0, "num_predict": 1, "think": False},
+        }
+        try:
+            resp = await self._client.post("/api/chat", json=payload)
+        except httpx.HTTPError:
+            return False
+        return resp.status_code == HTTP_OK
+
     # ── chat -------------------------------------------------------------
 
     async def chat_stream(  # noqa: PLR0915
@@ -190,7 +255,7 @@ class OllamaClient:
                 "think": False,
                 # Keep the model resident between voice turns; a cold reload
                 # stalls first token for tens of seconds.
-                "keep_alive": "30m",
+                "keep_alive": DEFAULT_KEEP_ALIVE,
                 "options": {
                     "temperature": temperature,
                     "num_predict": 512,
@@ -291,7 +356,7 @@ class OllamaClient:
                 "format": schema,
                 "think": False,
                 # Same warm-model guarantee for tool-proposal generations.
-                "keep_alive": "30m",
+                "keep_alive": DEFAULT_KEEP_ALIVE,
                 "options": {
                     "temperature": temperature,
                     "num_predict": 512,

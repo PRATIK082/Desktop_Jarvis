@@ -19,7 +19,7 @@ import contextlib
 import json
 import os
 import secrets
-import threading
+import time
 from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
@@ -63,6 +63,137 @@ _policy: PolicyEngine | None = None  # noqa: PLW0603 — module-level singleton
 _orchestrator: Orchestrator | None = None  # noqa: PLW0603 — module-level singleton
 _stt_provider: object | None = None  # noqa: PLW0603 — module-level singleton
 _cloud_provider_manager: CloudProviderManager | None = None  # noqa: PLW0603 — module-level singleton
+
+# Startup warm-up: load chat/STT models before the first turn so the cold-load
+# cost never lands on a live request. Bounded so a wedged server cannot keep
+# the daemon task alive forever.
+WARMUP_KEEP_ALIVE = "30m"
+WARMUP_TIMEOUT_S = 90.0
+
+
+async def _warm_once(
+    name: str,
+    model: str,
+    call: Callable[[], Awaitable[object]],
+) -> bool:
+    """Run one warm-up call, log elapsed ms, and never raise."""
+    started = time.monotonic()
+    try:
+        ready = bool(await asyncio.wait_for(call(), timeout=WARMUP_TIMEOUT_S))
+    except Exception as exc:  # noqa: BLE001 — warm-up is best-effort
+        log_event(
+            "jarvis.api",
+            "warmup_failed",
+            level="warning",
+            duration_ms=(time.monotonic() - started) * 1000.0,
+            details={"provider": name, "model": model, "error": str(exc)},
+        )
+        return False
+    log_event(
+        "jarvis.api",
+        "warmup_complete" if ready else "warmup_failed",
+        level="info" if ready else "warning",
+        duration_ms=(time.monotonic() - started) * 1000.0,
+        details={"provider": name, "model": model},
+    )
+    return ready
+
+
+def _chat_warmup_call(ollama: object, model: str) -> Callable[[], Awaitable[object]]:
+    warm = getattr(ollama, "warm_up", None)
+    if not callable(warm):
+        async def _unsupported() -> object:
+            _msg = "chat provider does not support warm-up"
+            raise RuntimeError(_msg)
+
+        return _unsupported
+
+    async def _call() -> object:
+        return await warm(model, keep_alive=WARMUP_KEEP_ALIVE)
+
+    return _call
+
+
+def _stt_warmup_call(stt: object | None) -> Callable[[], Awaitable[object]] | None:
+    if stt is None:
+        return None
+    warm = getattr(stt, "warm_up", None)
+    if not callable(warm):
+        return None
+
+    async def _call() -> object:
+        return await warm()
+
+    return _call
+
+
+async def preload_models(ollama: object, stt: object | None) -> dict[str, bool]:
+    """Warm the chat and STT models off the request path. Never raises.
+
+    Each provider is attempted exactly once (concurrently); failures are
+    logged and reported as ``False`` so a missing Ollama server cannot break
+    startup.
+    """
+    model = settings.ollama_chat_model.strip() or settings.ollama_audio_model
+    jobs: list[tuple[str, str, Callable[[], Awaitable[object]]]] = [
+        ("chat", model, _chat_warmup_call(ollama, model)),
+    ]
+    stt_call = _stt_warmup_call(stt)
+    if stt_call is not None:
+        jobs.append(("stt", settings.ollama_audio_model, stt_call))
+    outcomes = await asyncio.gather(*(_warm_once(name, m, call) for name, m, call in jobs))
+    results = {
+        name: ok
+        for (name, _model, _call), ok in zip(jobs, outcomes, strict=True)
+    }
+    results.setdefault("stt", False)
+    return results
+
+
+async def _warm_tts() -> None:
+    """Preserve the previous voice-pipeline TTS warm-up (best-effort)."""
+    if settings.tts_provider != "piper":
+        return
+    from jarvis.audio.providers import PiperTTS  # noqa: PLC0415
+
+    await PiperTTS(model_path=settings.tts_voice).warm_up()
+
+
+async def _startup_warmup() -> None:
+    try:
+        await preload_models(_get_ollama(), _get_stt())
+    except Exception as exc:  # noqa: BLE001 — startup must never fail on warm-up
+        log_event(
+            "jarvis.api",
+            "warmup_failed",
+            level="warning",
+            details={"error": str(exc)},
+        )
+    try:
+        await _warm_tts()
+    except Exception as exc:  # noqa: BLE001 — TTS warm-up is best-effort
+        log_event(
+            "jarvis.api",
+            "audio_warmup_skipped",
+            level="debug",
+            details={"error": str(exc)},
+        )
+
+
+def _schedule_startup_warmup(app: FastAPI) -> None:
+    """Start warm-up once per app instance without blocking startup."""
+    if getattr(app.state, "warmup_started", False):
+        return
+    app.state.warmup_started = True
+    app.state.warmup_task = asyncio.create_task(_startup_warmup())
+
+
+async def _cancel_startup_warmup(app: FastAPI) -> None:
+    task = getattr(app.state, "warmup_task", None)
+    if isinstance(task, asyncio.Task) and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 class ChatRequest(BaseModel):
@@ -240,21 +371,13 @@ def _configure_startup(app: FastAPI) -> None:
                 details={"to": result.to_state, "error": result.error_code},
             )
 
-        # Warm up STT/TTS providers off the request path (first-use latency).
-        def _warm_up() -> None:
-            try:
-                from jarvis.audio.pipeline import VoicePipeline  # noqa: PLC0415
+        # Preload chat/STT/TTS models in the background so startup never waits
+        # on a cold model (and never fails when Ollama is down).
+        _schedule_startup_warmup(app)
 
-                asyncio.run(VoicePipeline(_get_orchestrator()).warm_up_providers())
-            except Exception as exc:  # noqa: BLE001 — warm-up is best-effort
-                log_event(
-                    "jarvis.api",
-                    "audio_warmup_skipped",
-                    level="debug",
-                    details={"error": str(exc)},
-                )
-
-        threading.Thread(target=_warm_up, daemon=True).start()
+    @app.on_event("shutdown")
+    async def _shutdown_warmup() -> None:
+        await _cancel_startup_warmup(app)
 
 
 def _configure_health(app: FastAPI) -> None:

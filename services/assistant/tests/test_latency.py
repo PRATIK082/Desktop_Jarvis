@@ -208,3 +208,164 @@ async def test_proposal_timeout_cancels_generation(
     proposal = await orch._request_tool_proposal([], "r1")  # noqa: SLF001
     assert proposal == {"tool_calls": [], "text": ""}
     assert llm.cancelled == 1, "GPU generation was left running after timeout"
+
+
+@pytest.mark.asyncio
+async def test_warm_up_sends_keep_alive(
+    captured_payloads: list[dict[str, object]],
+) -> None:
+    """Startup warm-up must also pin the model with keep_alive."""
+    client = OllamaClient("http://127.0.0.1:11434")
+    try:
+        assert await client.warm_up(model="lfm3-audio:latest") is True
+    finally:
+        await client.close()
+    assert len(captured_payloads) == 1
+    assert captured_payloads[0]["keep_alive"] == "30m"
+    assert captured_payloads[0]["stream"] is False
+
+
+@pytest.mark.asyncio
+async def test_first_token_timeout_cancels_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A model that never starts streaming is cancelled with a clear error."""
+
+    class _StallingStream:
+        def __init__(self) -> None:
+            self.cancelled = 0
+
+        async def chat_stream(self, **kwargs: Any) -> Any:
+            await asyncio.sleep(0.5)
+            yield "too late"
+
+        async def cancel_generation(self) -> None:
+            self.cancelled += 1
+
+    monkeypatch.setattr(orchestrator_module, "FIRST_TOKEN_TIMEOUT_S", 0.01)
+    llm = _StallingStream()
+    orch = Orchestrator(
+        ollama=cast(Any, llm), registry=ToolRegistry(), policy=PolicyEngine()
+    )
+    events = [
+        event
+        async for event in orch._stream_conversational(  # noqa: SLF001
+            [{"role": "user", "content": "hi"}], "r1", model="m"
+        )
+    ]
+    errors = [e for e in events if e.type == "assistant_error"]
+    assert len(errors) == 1
+    assert errors[0].code == "first_token_timeout"
+    assert llm.cancelled == 1
+    assert not [e for e in events if e.type == "stream_chunk"]
+
+
+@pytest.mark.asyncio
+async def test_first_token_guard_only_applies_to_first_token(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A gap between later tokens uses TOKEN_TIMEOUT_S, not the first-token bound."""
+
+    class _SlowAfterFirst:
+        async def chat_stream(self, **kwargs: Any) -> Any:
+            yield "a"
+            await asyncio.sleep(0.05)
+            yield "b"
+
+        async def cancel_generation(self) -> None:
+            return None
+
+    monkeypatch.setattr(orchestrator_module, "FIRST_TOKEN_TIMEOUT_S", 0.01)
+    monkeypatch.setattr(orchestrator_module, "TOKEN_TIMEOUT_S", 5.0)
+    orch = Orchestrator(
+        ollama=cast(Any, _SlowAfterFirst()),
+        registry=ToolRegistry(),
+        policy=PolicyEngine(),
+    )
+    events = [
+        event
+        async for event in orch._stream_conversational(  # noqa: SLF001
+            [{"role": "user", "content": "hi"}], "r1", model="m"
+        )
+    ]
+    assert "".join(e.delta for e in events if e.type == "stream_chunk") == "ab"
+    assert not [e for e in events if e.type == "assistant_error"]
+
+
+@pytest.mark.asyncio
+async def test_first_token_metric_logs_warm_hint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """warm=True is logged when the provider can cheaply report residency."""
+
+    class _RecordingLogger:
+        def __init__(self) -> None:
+            self.records: list[tuple[str, dict[str, object] | None]] = []
+
+        def info(self, event: str, extra: dict[str, object] | None = None) -> None:
+            self.records.append((event, extra))
+
+        def warning(self, event: str, extra: dict[str, object] | None = None) -> None:
+            self.records.append((event, extra))
+
+    class _WarmLLM:
+        async def is_model_loaded(self, model: str | None) -> bool:
+            return True
+
+        async def chat_stream(self, **kwargs: Any) -> Any:
+            yield "hello"
+
+    rec_logger = _RecordingLogger()
+    monkeypatch.setattr(orchestrator_module, "logger", rec_logger)
+    orch = Orchestrator(
+        ollama=cast(Any, _WarmLLM()), registry=ToolRegistry(), policy=PolicyEngine()
+    )
+    events = [
+        event
+        async for event in orch._stream_conversational(  # noqa: SLF001
+            [{"role": "user", "content": "hi"}], "r1", model="m"
+        )
+    ]
+    assert "".join(e.delta for e in events if e.type == "stream_chunk") == "hello"
+    first = [extra for event, extra in rec_logger.records if event == "first_token_latency_ms"]
+    assert first
+    assert first[0] is not None
+    assert first[0]["warm"] is True
+
+
+@pytest.mark.asyncio
+async def test_first_stream_chunk_emitted_before_reply_completes() -> None:
+    """Tokens are yielded as they arrive, not buffered until the reply ends."""
+
+    class _SlowProvider:
+        def __init__(self) -> None:
+            self.stream_finished = False
+
+        async def chat_stream(self, **kwargs: Any) -> Any:
+            yield "Hello"
+            await asyncio.sleep(0.05)
+            yield " world"
+            await asyncio.sleep(0.05)
+            self.stream_finished = True
+            yield "!"
+
+    provider = _SlowProvider()
+    orch = Orchestrator(
+        ollama=cast(Any, provider),
+        registry=ToolRegistry(),
+        policy=PolicyEngine(),
+    )
+    deltas: list[str] = []
+    first_chunk_before_completion = False
+    async for event in orch.run_turn(
+        user_input="hello",
+        conversation_id="stream-conv",
+        request_id="stream-req",
+        model="m",
+    ):
+        if event.type == "stream_chunk":
+            deltas.append(event.delta)
+            if len(deltas) == 1:
+                first_chunk_before_completion = not provider.stream_finished
+    assert first_chunk_before_completion, "first chunk was buffered until completion"
+    assert deltas == ["Hello", " world", "!"]

@@ -26,7 +26,7 @@ from starlette import status as http_status
 import jarvis.api.app as app_module
 from jarvis.api.app import ChatRequest, create_app
 from jarvis.api.ollama import OllamaConnectionError
-from jarvis.config import settings
+from jarvis.config import Settings, settings
 from jarvis.orchestration.events import TranscriptEvent
 from jarvis.orchestration.orchestrator import Orchestrator
 from jarvis.policy.engine import PolicyEngine
@@ -167,6 +167,24 @@ def test_chat_request_carries_optional_model() -> None:
     body = ChatRequest(user_input="hi", conversation_id="c", request_id="r", model="m")
     assert body.model == "m"
     assert ChatRequest(user_input="hi", conversation_id="c", request_id="r").model is None
+
+
+def test_default_chat_model_is_concrete() -> None:
+    """A fresh install must resolve to a chat-capable model, not an empty string."""
+    default = Settings.model_fields["ollama_chat_model"].default
+    assert isinstance(default, str)
+    assert default.strip() == "lfm3-audio:latest"
+
+
+async def test_unset_settings_model_resolves_to_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    default = Settings.model_fields["ollama_chat_model"].default
+    assert isinstance(default, str) and default.strip()
+    monkeypatch.setattr(settings, "ollama_chat_model", default)
+    resolved = await _orchestrator(MockOllama(models=[default]))._resolve_model(None)
+    assert resolved == default
+    assert resolved
 
 
 class _RecordingEndpointOrchestrator:

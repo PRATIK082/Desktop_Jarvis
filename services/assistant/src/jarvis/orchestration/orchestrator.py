@@ -113,9 +113,11 @@ CATEGORY_UNSUPPORTED = "unsupported_or_unsafe"
 DEFAULT_MAX_TOOL_ITERATIONS = 3
 # Bounds keep a stalled local model from tying up the next voice turn.
 TOOL_PROPOSAL_TIMEOUT_S = 15.0
-# Generous first-token window: large local models can take 60-120s to emit
-# the first token. A 30s window cancelled every turn before a reply arrived,
-# which is why the UI showed "no response" even though transcription worked.
+# Bound the wait for the *first* token separately: the startup warm-up makes a
+# cold 60-120 s load a startup concern, so a live turn that has emitted nothing
+# after 20 s is treated as stalled and cancelled with a clear error.
+FIRST_TOKEN_TIMEOUT_S = 20.0
+# Once tokens are flowing, allow a generous per-token window for slower models.
 TOKEN_TIMEOUT_S = 120.0
 
 # Recognize only genuine requests, not bare keywords in chatter: "next time",
@@ -829,6 +831,21 @@ class Orchestrator:
         except Exception:  # noqa: BLE001 — degrade to conversation
             return {"tool_calls": [], "text": ""}
 
+    async def _model_is_loaded(self, model: str | None) -> bool | None:
+        """Return whether the model is already resident, or None if unknown.
+
+        Only used as a log hint for the first-token metric; providers that do
+        not expose ``is_model_loaded`` yield None rather than a guessed value.
+        """
+        checker = getattr(self.llm, "is_model_loaded", None)
+        if not callable(checker):
+            return None
+        try:
+            loaded = await checker(model)
+        except Exception:  # noqa: BLE001 — metric hint only
+            return None
+        return bool(loaded)
+
     async def _stream_conversational(
         self,
         messages: list[dict[str, Any]],
@@ -842,6 +859,7 @@ class Orchestrator:
         AssistantErrorEvent only — never speakable text — so error details
         cannot be read aloud as if they were the reply.
         """
+        warm = await self._model_is_loaded(model)
         started = time.monotonic()
         first_token = True
         try:
@@ -850,8 +868,10 @@ class Orchestrator:
             ).__aiter__()
             while True:
                 try:
-                    # Per-token bound: a stalled provider can never hang a turn.
-                    delta = await asyncio.wait_for(stream.__anext__(), timeout=TOKEN_TIMEOUT_S)
+                    # The wait for the first token is bounded separately from
+                    # later tokens so a cold/stalled model fails fast.
+                    timeout = FIRST_TOKEN_TIMEOUT_S if first_token else TOKEN_TIMEOUT_S
+                    delta = await asyncio.wait_for(stream.__anext__(), timeout=timeout)
                 except StopAsyncIteration:
                     break
                 # Strip any <think> blocks defensively (backend already does).
@@ -861,19 +881,28 @@ class Orchestrator:
                     continue
                 if first_token:
                     first_token = False
-                    logger.info(
-                        "first_token_latency_ms",
-                        extra={"duration_ms": (time.monotonic() - started) * 1000.0},
-                    )
+                    extra: dict[str, object] = {
+                        "duration_ms": (time.monotonic() - started) * 1000.0
+                    }
+                    if warm is not None:
+                        extra["warm"] = warm
+                    logger.info("first_token_latency_ms", extra=extra)
                 yield StreamChunkEvent(delta=delta, turn_id=turn_id)
         except TimeoutError:
             await self._cancel_generation()
-            code = "provider_timeout"
+            if first_token:
+                yield AssistantErrorEvent(
+                    code="first_token_timeout",
+                    message="The language model took too long to start responding. "
+                    "Please try again.",
+                    recoverable=True,
+                    retry_available=True,
+                    request_id=request_id,
+                )
+                return
             yield AssistantErrorEvent(
-                code=code,
-                message="I couldn't reach the language model. "
-                "Check that the selected language-model provider is available "
-                "and a model is selected.",
+                code="provider_timeout",
+                message="The language model stopped responding. Please try again.",
                 recoverable=True,
                 retry_available=True,
                 request_id=request_id,
