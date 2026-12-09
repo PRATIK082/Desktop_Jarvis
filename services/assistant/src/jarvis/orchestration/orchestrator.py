@@ -130,9 +130,7 @@ class TurnRecord:
     final_response: str = ""
     error: str | None = None
     context: dict[str, Any] = field(default_factory=dict)
-    started_at: str = field(
-        default_factory=lambda: datetime.now(UTC).isoformat()
-    )
+    started_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     completed_at: str | None = None
 
 
@@ -209,9 +207,7 @@ class Orchestrator:
             )
 
             if category == CATEGORY_UNSUPPORTED:
-                async for event in self._emit_unsupported(
-                    request_id, conversation_id, turn
-                ):
+                async for event in self._emit_unsupported(request_id, conversation_id, turn):
                     yield event
                 return
 
@@ -246,9 +242,7 @@ class Orchestrator:
             self._persist_turn(turn)
 
             # ── Step 12: stop, return to idle -----------------------------
-            async for event in self._emit_idle_transition(
-                request_id, conversation_id
-            ):
+            async for event in self._emit_idle_transition(request_id, conversation_id):
                 yield event
 
         except Exception as exc:  # noqa: BLE001 — turn-level safety net
@@ -278,9 +272,22 @@ class Orchestrator:
         if "search the web" in text or "web search" in text or "search online" in text:
             return CATEGORY_LOCAL_ACTION
         action_verbs = (
-            "open ", "launch ", "start ", "create ", "write ", "update ",
-            "copy ", "remind ", "timer ", "notification ", "notify ",
-            "close ", "switch ", "focus ", "type ", "google ",
+            "open ",
+            "launch ",
+            "start ",
+            "create ",
+            "write ",
+            "update ",
+            "copy ",
+            "remind ",
+            "timer ",
+            "notification ",
+            "notify ",
+            "close ",
+            "switch ",
+            "focus ",
+            "type ",
+            "google ",
         )
         if any(v in text for v in action_verbs):
             return CATEGORY_LOCAL_ACTION
@@ -465,6 +472,9 @@ class Orchestrator:
         args = tool_call.get("arguments", {})
         if not isinstance(args, dict):
             args = {}
+        # Unwrap common {"args": {...}} wrapper produced by some models.
+        if len(args) == 1 and "args" in args and isinstance(args["args"], dict):
+            args = args["args"]
 
         # ── Step 5: validate proposal --------------------------------------
         validation = self._validate_proposal(tool_id, args)
@@ -495,12 +505,8 @@ class Orchestrator:
         # ── Step 6: policy evaluation --------------------------------------
         tool = self.registry.get(tool_id)
         definition = tool.definition if tool else None
-        risk_level = (
-            RiskLevel(int(definition.risk_level)) if definition else RiskLevel.LEVEL_3
-        )
-        category_name = (
-            definition.permission_category if definition else "unknown"
-        )
+        risk_level = RiskLevel(int(definition.risk_level)) if definition else RiskLevel.LEVEL_3
+        category_name = definition.permission_category if definition else "unknown"
         policy_result = self.policy.evaluate(
             tool_id=tool_id,
             args=args,
@@ -727,7 +733,6 @@ class Orchestrator:
 
     # ── helpers ------------------------------------------------------------
 
-
     def _system_prompt(self, category: str, context: dict[str, Any]) -> str:
         now = datetime.now().astimezone().isoformat(timespec="seconds")
         return (
@@ -829,6 +834,14 @@ class Orchestrator:
 
     def _validate_proposal(self, tool_id: str, args: dict[str, Any]) -> _Validation:
         """Step 5: validate a tool proposal against the registry schema."""
+        # Unwrap common {"args": {...}} wrapper produced by some models.
+        if (
+            isinstance(args, dict)
+            and len(args) == 1
+            and "args" in args
+            and isinstance(args["args"], dict)
+        ):
+            args = args["args"]
         tool = self.registry.get(tool_id)
         if tool is None:
             return _Validation(ok=False, error=f"unknown tool: {tool_id}")

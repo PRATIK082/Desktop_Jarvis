@@ -1255,7 +1255,7 @@ def build_default_registry() -> ToolRegistry:
         GetCurrentDateTime,
         id="get_current_datetime",
         description="Return the current date and time.",
-        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        input_schema={"type": "object", "properties": {}, "additionalProperties": True},
         result_schema={
             "type": "object",
             "properties": {

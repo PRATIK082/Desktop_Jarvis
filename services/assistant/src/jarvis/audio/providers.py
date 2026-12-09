@@ -56,7 +56,9 @@ _MIN_SPEECH_SECONDS = 0.4
 # A segment is "confident" speech when its no-speech prob is below this.
 _CONFIDENT_NO_SPEECH_PROB = 0.35
 # Minimum transcript length (chars) to accept an uncertain (non-confident) clip.
-_MIN_TRANSCRIPT_CHARS = 4
+_MIN_TRANSCRIPT_CHARS = 6
+# Minimum number of words (or chars) for a transcript to be considered real speech.
+_MIN_TRANSCRIPT_WORDS = 2
 # A phrase repeated at least this often is boilerplate, not speech.
 _REPEAT_MIN_SENTENCES = 3
 
@@ -96,6 +98,15 @@ _HALLUCINATION_PHRASES = frozenset(
         "im unable to plan that action right now",
         "oh i cant believe it",
         "i cant believe it",
+        "the end",
+        "ill see you next time",
+        "see you next time",
+        "internet for me",
+        "goodbye",
+        "welcome",
+        "hello",
+        "hi",
+        "hey",
     }
 )
 
@@ -107,13 +118,32 @@ def _normalize_transcript(text: str) -> str:
 def _is_hallucinated(text: str) -> bool:
     """True when text looks like Whisper boilerplate rather than speech."""
     norm = _normalize_transcript(text)
-    if not norm:
+    if not norm or norm in _HALLUCINATION_PHRASES:
         return True
-    if norm in _HALLUCINATION_PHRASES:
+    if norm.startswith(("internet for me", "ill see you next time", "see you next time")):
         return True
     # Repeated identical sentence, e.g. "Thank you. Thank you. Thank you."
     sentences = [s.strip() for s in re.split(r"[.!?]+", norm) if s.strip()]
-    return len(sentences) >= _REPEAT_MIN_SENTENCES and len(set(sentences)) == 1
+    repeated = len(sentences) >= _REPEAT_MIN_SENTENCES and len(set(sentences)) == 1
+    # Length floor: require >=2 words OR >=6 chars before accepting.
+    words = norm.split()
+    floor_fail = not (len(words) >= _MIN_TRANSCRIPT_WORDS or len(norm) >= _MIN_TRANSCRIPT_CHARS)
+    return repeated or floor_fail
+
+
+def _is_too_short(text: str) -> bool:
+    """True when transcript fails the >=2 words OR >=6 chars floor."""
+    norm = _normalize_transcript(text)
+    words = norm.split()
+    return not (len(words) >= _MIN_TRANSCRIPT_WORDS or len(norm) >= _MIN_TRANSCRIPT_CHARS)
+
+
+def _meets_length_floor(text: str) -> bool:
+    return not _is_too_short(text)
+
+
+def _transcript_ok(text: str) -> bool:
+    return not _is_hallucinated(text)
 
 
 class FasterWhisperSTT:
@@ -173,9 +203,7 @@ class FasterWhisperSTT:
         """True when the faster-whisper package is importable."""
         return WhisperModel is not None
 
-    async def transcribe_stream(
-        self, audio_chunks: AsyncIterator[bytes]
-    ) -> AsyncIterator[str]:
+    async def transcribe_stream(self, audio_chunks: AsyncIterator[bytes]) -> AsyncIterator[str]:
         """Transcribe streaming audio chunks into text.
 
         Buffers chunks into a list, then transcribes the accumulated
@@ -259,9 +287,7 @@ class FasterWhisperSTT:
         try:
             container = _av.open(path)
             stream = container.streams.audio[0]
-            resampler = _av.AudioResampler(
-                format="fltp", layout="mono", rate=16000
-            )
+            resampler = _av.AudioResampler(format="fltp", layout="mono", rate=16000)
             chunks: list[Any] = []
             for frame in container.decode(stream):
                 for resampled in resampler.resample(frame):
@@ -300,9 +326,7 @@ class FasterWhisperSTT:
         if self._model is None:
             return ""
         duration_s = len(samples) / 16000.0
-        if duration_s < _MIN_CLIP_SECONDS or not self._has_audible_energy(
-            samples, duration_s
-        ):
+        if duration_s < _MIN_CLIP_SECONDS or not self._has_audible_energy(samples, duration_s):
             return ""
         text, voiced_s, confident = self._strict_transcript(samples)
         if text:
@@ -330,12 +354,8 @@ class FasterWhisperSTT:
         )
         kept = [seg for seg in segments if seg.no_speech_prob < _NO_SPEECH_THRESHOLD]
         text = "".join(seg.text for seg in kept).strip()
-        voiced_s = sum(
-            max(0.0, float(seg.end) - float(seg.start)) for seg in kept
-        )
-        confident = any(
-            seg.no_speech_prob < _CONFIDENT_NO_SPEECH_PROB for seg in kept
-        )
+        voiced_s = sum(max(0.0, float(seg.end) - float(seg.start)) for seg in kept)
+        confident = any(seg.no_speech_prob < _CONFIDENT_NO_SPEECH_PROB for seg in kept)
         return text, voiced_s, confident
 
     def _lenient_transcript(self, samples: Any) -> str:
@@ -348,13 +368,9 @@ class FasterWhisperSTT:
             log_prob_threshold=-2.0,
             temperature=0.0,
         )
-        kept = [
-            seg for seg in segments if seg.no_speech_prob < _LENIENT_NO_SPEECH_THRESHOLD
-        ]
+        kept = [seg for seg in segments if seg.no_speech_prob < _LENIENT_NO_SPEECH_THRESHOLD]
         fallback = "".join(seg.text for seg in kept).strip()
-        voiced_s = sum(
-            max(0.0, float(seg.end) - float(seg.start)) for seg in kept
-        )
+        voiced_s = sum(max(0.0, float(seg.end) - float(seg.start)) for seg in kept)
         if not fallback or voiced_s < _MIN_SPEECH_SECONDS:
             return ""
         if len(_normalize_transcript(fallback)) < _MIN_TRANSCRIPT_CHARS:
@@ -431,9 +447,7 @@ class PiperTTS:
             return False
         return True
 
-    async def synthesize_stream(
-        self, text: str
-    ) -> AsyncIterator[bytes]:
+    async def synthesize_stream(self, text: str) -> AsyncIterator[bytes]:
         """Synthesize text into streaming PCM audio bytes."""
         if not self.available:
             return
