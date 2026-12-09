@@ -812,10 +812,29 @@ class CloseApplication(Tool):
                 error_code="not_running",
                 message=detail or f"{name} is not running",
             )
+        # taskkill without /F only signals the close: an app with unsaved work
+        # may stay alive behind a save prompt. Verify exit before claiming done.
+        deadline = time.monotonic() + 2.0
+        still_running = True
+        while time.monotonic() < deadline:
+            try:
+                still_running = any(
+                    (proc.info.get("name") or "").lower() == image.lower()
+                    for proc in psutil.process_iter(["name"])
+                )
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                still_running = False
+            if not still_running:
+                break
+            time.sleep(0.25)
         return ToolResult(
             tool_id=self.definition.id,
             ok=True,
-            result={"name": name, "process": image, "closed": True},
+            result={"name": name, "process": image, "closed": not still_running},
+            message=None
+            if not still_running
+            else "close requested; process is still running (it may be waiting on a save prompt)",
+            verdict="unverified" if still_running else "done",
         )
 
 
