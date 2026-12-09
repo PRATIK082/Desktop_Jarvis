@@ -120,6 +120,18 @@ FIRST_TOKEN_TIMEOUT_S = 20.0
 # Once tokens are flowing, allow a generous per-token window for slower models.
 TOKEN_TIMEOUT_S = 120.0
 
+# Model families that cannot hold a plain text conversation. Embeddings are
+# obvious; audio/omni/vision models (lfm3-audio, lfm3-omni, *-vl) answer with
+# scratchpad text or garbage, so they must never be auto-picked for chat.
+# They remain usable for STT (settings.ollama_audio_model).
+_NON_CHAT_MODEL_HINTS = ("embed", "bge", "audio", "omni", "vl-", "-vl")
+
+
+def is_chat_capable_model(name: str) -> bool:
+    """True when a model name looks like a text chat model, not audio/vision."""
+    lowered = name.lower()
+    return not any(hint in lowered for hint in _NON_CHAT_MODEL_HINTS)
+
 # Recognize only genuine requests, not bare keywords in chatter: "next time",
 # "open source" and "this file" used to start a silent multi-round tool chain.
 _DATETIME_REQUEST = re.compile(
@@ -348,7 +360,9 @@ class Orchestrator:
     async def _resolve_model(self, requested: str | None) -> str | None:
         """Resolve which model to use: explicit request, config, then first installed.
 
-        Skips embedding-style models for chat. Returns None when no model is
+        Auto-picking skips models that cannot hold a text conversation:
+        embeddings, and audio/omni/vision models that emit scratchpad text or
+        garbage when asked a plain question. Returns None when no model is
         available (caller emits a model_missing error, never a spoken error).
         """
         if requested:
@@ -360,7 +374,7 @@ class Orchestrator:
         except Exception:  # noqa: BLE001 — best-effort fallback
             return None
         for name in installed:
-            if "embed" not in name.lower():
+            if is_chat_capable_model(name):
                 return name
         return installed[0] if installed else None
 

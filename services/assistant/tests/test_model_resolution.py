@@ -28,7 +28,7 @@ from jarvis.api.app import ChatRequest, create_app
 from jarvis.api.ollama import OllamaConnectionError
 from jarvis.config import Settings, settings
 from jarvis.orchestration.events import TranscriptEvent
-from jarvis.orchestration.orchestrator import Orchestrator
+from jarvis.orchestration.orchestrator import Orchestrator, is_chat_capable_model
 from jarvis.policy.engine import PolicyEngine
 from jarvis.providers.base import MockOllamaProvider as MockOllama
 from jarvis.tools.registry import ToolRegistry
@@ -173,7 +173,34 @@ def test_default_chat_model_is_concrete() -> None:
     """A fresh install must resolve to a chat-capable model, not an empty string."""
     default = Settings.model_fields["ollama_chat_model"].default
     assert isinstance(default, str)
-    assert default.strip() == "lfm3-audio:latest"
+    assert default.strip() == "qwen2.5:3b"
+
+
+def test_default_chat_model_is_not_an_audio_or_vision_model() -> None:
+    """An audio model as chat leaks scratchpad text and repeats itself."""
+    default = Settings.model_fields["ollama_chat_model"].default
+    assert isinstance(default, str)
+    assert is_chat_capable_model(default)
+
+
+def test_auto_pick_skips_audio_vision_and_embedding_models() -> None:
+    assert is_chat_capable_model("qwen2.5:3b")
+    assert is_chat_capable_model("lfm3:latest")
+    assert not is_chat_capable_model("lfm3-audio:latest")
+    assert not is_chat_capable_model("lfm3-omni:latest")
+    assert not is_chat_capable_model("qwen3-vl:8b")
+    assert not is_chat_capable_model("nomic-embed-text:latest")
+    assert not is_chat_capable_model("bge-m3:latest")
+
+
+async def test_unset_settings_model_prefers_a_chat_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(settings, "ollama_chat_model", "")
+    orchestrator = _orchestrator(
+        MockOllama(models=["lfm3-audio:latest", "nomic-embed-text", "qwen2.5:3b"])
+    )
+    assert await orchestrator._resolve_model(None) == "qwen2.5:3b"
 
 
 async def test_unset_settings_model_resolves_to_default(

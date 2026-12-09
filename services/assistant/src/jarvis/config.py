@@ -31,11 +31,12 @@ class Settings(BaseSettings):
     # Ollama
     ollama_base_url: str = Field("http://127.0.0.1:11434", description="Ollama base URL")
     ollama_chat_model: str = Field(
-        "lfm3-audio:latest",
+        "qwen2.5:3b",
         description=(
-            "Chat model used when the user has not selected one. "
-            "Override with JARVIS_OLLAMA_CHAT_MODEL or the Models screen; "
-            "an explicit empty value falls back to the first installed model."
+            "Chat model used when the user has not selected one. A small text "
+            "model answers far faster and more coherently than an audio model. "
+            "Override with JARVIS_OLLAMA_CHAT_MODEL or the Models screen; an "
+            "explicit empty value auto-picks the first installed chat model."
         ),
     )
     ollama_embedding_model: str = Field("", description="User-selected embedding model")
