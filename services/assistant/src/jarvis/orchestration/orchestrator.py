@@ -126,6 +126,19 @@ _WEB_SEARCH_REQUEST = re.compile(
     r"^(?:(?:can|could|would) you |please )?"
     r"(?:search (?:the web|online)|web search|google)\b"
 )
+# Opt-in news tool: only explicit "top/latest news" requests enter the tool loop.
+_NEWS_REQUEST = re.compile(
+    r"^(?:(?:can|could|would) you |please |give me |show me |get me )?"
+    r"(?:the )?top(?: [a-z]+)? news\b"
+    r"|^(?:what(?:'s| is) )?(?:the )?(?:latest|top) news\b"
+)
+# Wi-Fi/network tools: explicit status/list/connect/disconnect requests.
+_NETWORK_REQUEST = re.compile(
+    r"^(?:(?:can|could|would) you |please |what(?:'s| is) (?:my |the )?|my )?"
+    r"(?:wifi|wi-fi|network)\b"
+    r"|^(?:connect|disconnect|list|show)\b.*\b(?:wifi|wi-fi|network)\b"
+    r"|^connect(?: to)? \S"
+)
 _MEMORY_REQUEST = re.compile(
     r"^(?:(?:can|could|would) you |please )?(?:remember|memorize|memorise)\b"
 )
@@ -299,7 +312,12 @@ class Orchestrator:
         ordinary chatter must not start a tool-proposal chain.
         """
         text = user_input.lower().strip()
-        if _DATETIME_REQUEST.search(text) or _WEB_SEARCH_REQUEST.search(text):
+        if (
+            _DATETIME_REQUEST.search(text)
+            or _WEB_SEARCH_REQUEST.search(text)
+            or _NEWS_REQUEST.search(text)
+            or _NETWORK_REQUEST.search(text)
+        ):
             return CATEGORY_LOCAL_ACTION
         if _MEMORY_REQUEST.search(text):
             return CATEGORY_MEMORY

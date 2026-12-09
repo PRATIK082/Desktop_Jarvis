@@ -130,6 +130,12 @@ def _orchestrator() -> Orchestrator:
         "first close notepad",
         "just open the browser",
         "then focus notepad",
+        "give me the top news",
+        "show me top technology news",
+        "what is my network status",
+        "connect to Airtel_chetak",
+        "disconnect the wifi",
+        "list wifi networks",
     ],
 )
 def test_genuine_requests_classify_as_local_action(utterance: str) -> None:
