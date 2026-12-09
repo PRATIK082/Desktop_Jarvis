@@ -115,12 +115,16 @@ export const SPEECH_SETTLE_COOLDOWN_MS = 700;
 /** Barge-in needs sustained loud speech, not ambient TV noise. */
 export const BARGE_IN_RMS = 0.09;
 export const BARGE_IN_FRAMES = 8; // consecutive 100ms frames
-/** Hands-free VAD thresholds (per 100ms frame). */
-export const HANDS_FREE_VOICED_RMS = 0.015;
+/** Hands-free VAD thresholds (per 100ms frame).
+ * Real mics (with echo cancellation + noise suppression) produce ~0.007-0.010
+ * RMS for normal speech. The old 0.015 floor discarded every quiet clip
+ * client-side as "heard nothing", so it is set just above the digital-silence
+ * floor (0.0005) and well below measured speech. */
+export const HANDS_FREE_VOICED_RMS = 0.004;
 export const HANDS_FREE_MIN_VOICED_MS = 800;
 export const HANDS_FREE_SILENCE_STOP_MS = 1200;
 export const HANDS_FREE_NO_SPEECH_MS = 10000;
-export const HANDS_FREE_QUIET_PEAK_RMS = 0.006;
+export const HANDS_FREE_QUIET_PEAK_RMS = 0.002;
 
 /** True while the browser synthesizer is speaking or has utterances queued. */
 // eslint-disable-next-line react-refresh/only-export-components
@@ -227,6 +231,25 @@ export function handsFreeClipAccepted(
   if (discard) return false;
   if (vadRan && voicedMs < HANDS_FREE_MIN_VOICED_MS) return false;
   return true;
+}
+
+/**
+ * Steady "listening" state for the left mic button. In continuous mode the
+ * per-clip record/stop cycle is an internal detail: tying the indicator to
+ * `isRecording` made it blink on every rejected clip and immediate restart.
+ * While the hands-free loop is armed the button stays lit across restarts.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function micButtonListening(args: {
+  isListeningSTT: boolean;
+  isRecording: boolean;
+  continuousListening: boolean;
+  muted: boolean;
+  micPermissionGranted: boolean;
+}): boolean {
+  if (args.muted) return false;
+  if (args.isListeningSTT || args.isRecording) return true;
+  return args.continuousListening && args.micPermissionGranted;
 }
 
 export function LeftNav() {
@@ -1429,7 +1452,13 @@ export function BottomDock({
             else void startRecording();
           }}
           disabled={muted || isListeningSTT}
-          listening={isListeningSTT || isRecording}
+          listening={micButtonListening({
+            isListeningSTT,
+            isRecording,
+            continuousListening,
+            muted,
+            micPermissionGranted,
+          })}
         />
       </div>
 

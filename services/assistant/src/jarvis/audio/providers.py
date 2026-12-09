@@ -48,7 +48,11 @@ _MIN_FALLBACK_SECONDS = 0.8
 # Clips below these energy/length floors are silence, not speech: Whisper
 # invents phrases such as "Thank you." on them.
 _MIN_CLIP_SECONDS = 0.5
-_SILENCE_RMS = 0.012
+# Real mics (echo-cancelled, noise-suppressed) measure ~0.007-0.010 RMS for
+# normal quiet speech. A 0.012 floor rejected every such clip as silence.
+# Keep it just above the digital-silence floor; confidence gating below is the
+# primary defence against Whisper hallucinations on near-silent audio.
+_SILENCE_RMS = 0.004
 # Short clips whose whole transcript is boilerplate are hallucinations.
 _SHORT_CLIP_SECONDS = 2.5
 # Minimum total voiced (VAD) duration to accept a transcript as speech.

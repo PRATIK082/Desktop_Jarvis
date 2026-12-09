@@ -10,6 +10,7 @@ import {
   initialHandsFreeVadState,
   isEchoUnsafe,
   isSpeechSynthesisBusy,
+  micButtonListening,
 } from "@/components/layout/Layout";
 
 // jsdom has no speechSynthesis: stub it per test.
@@ -226,5 +227,65 @@ describe("store: optimistic user echo dedupe", () => {
     const at = Date.now();
     setSpeechSettledAt(at);
     expect(useAssistantStore.getState().speechSettledAt).toBe(at);
+  });
+});
+
+describe("quiet real speech is heard", () => {
+  it("counts RMS 0.009 frames as voiced and accepts the clip", () => {
+    // Real mic clips of normal speech measured 0.007-0.010 RMS in the logs.
+    // The old 0.015 VAD floor discarded every one of them as "heard nothing".
+    let state = initialHandsFreeVadState();
+    for (let i = 0; i < HANDS_FREE_MIN_VOICED_MS / 100; i += 1) {
+      state = handsFreeVadFrame(state, 0.009).state;
+    }
+    expect(state.voicedMs).toBeGreaterThanOrEqual(HANDS_FREE_MIN_VOICED_MS);
+    expect(handsFreeClipAccepted(state.voicedMs, true, false)).toBe(true);
+  });
+
+  it("still ignores digital silence at RMS 0.0005", () => {
+    let state = initialHandsFreeVadState();
+    for (let i = 0; i < 10; i += 1) {
+      state = handsFreeVadFrame(state, 0.0005).state;
+    }
+    expect(state.voicedMs).toBe(0);
+    expect(handsFreeClipAccepted(state.voicedMs, true, false)).toBe(false);
+  });
+});
+
+describe("mic button stays steady in continuous mode", () => {
+  const armed = {
+    isListeningSTT: false,
+    continuousListening: true,
+    muted: false,
+    micPermissionGranted: true,
+  };
+
+  it("does not blink across the per-clip record/stop/restart cycle", () => {
+    expect(micButtonListening({ ...armed, isRecording: true })).toBe(true);
+    // Clip rejected -> onstop clears isRecording -> 300ms restart.
+    expect(micButtonListening({ ...armed, isRecording: false })).toBe(true);
+    expect(micButtonListening({ ...armed, isRecording: true })).toBe(true);
+  });
+
+  it("goes dark when muted or before permission is granted", () => {
+    expect(micButtonListening({ ...armed, isRecording: false, muted: true })).toBe(
+      false,
+    );
+    expect(
+      micButtonListening({
+        ...armed,
+        isRecording: false,
+        micPermissionGranted: false,
+      }),
+    ).toBe(false);
+  });
+
+  it("follows real recording state in push-to-talk mode", () => {
+    const ptt = { ...armed, continuousListening: false };
+    expect(micButtonListening({ ...ptt, isRecording: false })).toBe(false);
+    expect(micButtonListening({ ...ptt, isRecording: true })).toBe(true);
+    expect(
+      micButtonListening({ ...ptt, isRecording: false, isListeningSTT: true }),
+    ).toBe(true);
   });
 });

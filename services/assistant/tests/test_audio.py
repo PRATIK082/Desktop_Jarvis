@@ -611,3 +611,12 @@ def test_meets_uncertain_floor_thresholds() -> None:
     assert provmod._meets_uncertain_floor("please turn it down") is True
     assert provmod._meets_uncertain_floor("okay bye") is False
     assert provmod._meets_uncertain_floor("ahhhhhhh") is False
+
+
+def test_quiet_real_speech_passes_audible_energy_gate() -> None:
+    """Normal speech measured ~0.007-0.010 RMS on the real mic; must not be rejected."""
+    stt = FasterWhisperSTT.__new__(FasterWhisperSTT)
+    quiet_speech = [0.009] * 1600  # ~0.1s at 16 kHz
+    assert stt._has_audible_energy(quiet_speech, duration_s=0.1) is True
+    digital_silence = [0.0005] * 1600
+    assert stt._has_audible_energy(digital_silence, duration_s=0.1) is False
