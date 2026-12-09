@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { useAssistantStore } from "./stores/assistant";
+import type { TurnMode } from "./stores/assistant";
 import {
   LeftNav,
   BottomDock,
@@ -512,7 +513,7 @@ export default function App() {
   };
 
   const handleSend = useCallback(
-    async (textOverride?: string) => {
+    async (textOverride?: string, opts?: { mode?: TurnMode }) => {
       const text = (textOverride ?? inputValueRef.current).trim();
       if (!text) return;
       // Barge-in: stop any ongoing speech before sending.
@@ -546,7 +547,10 @@ export default function App() {
               conversation_id: "web-turn",
               request_id: turnId,
               model: selectedModel ?? undefined,
-              mode: turnMode,
+              // Hands-free auto-submits pass mode "queued" so a VAD blip
+              // never cancels the reply being generated; user-initiated
+              // sends (typed, push-to-talk) use the Settings turnMode.
+              mode: opts?.mode ?? turnMode,
             }),
           );
           return;

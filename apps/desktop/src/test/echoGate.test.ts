@@ -7,6 +7,7 @@ import {
   SPEECH_SETTLE_COOLDOWN_MS,
   handsFreeClipAccepted,
   handsFreeVadFrame,
+  HANDS_FREE_AUTO_SUBMIT_MODE,
   initialHandsFreeVadState,
   isEchoUnsafe,
   isSpeechSynthesisBusy,
@@ -333,5 +334,14 @@ describe("mic button stays steady in continuous mode", () => {
     expect(
       micButtonListening({ ...ptt, isRecording: false, isListeningSTT: true }),
     ).toBe(true);
+  });
+});
+
+describe("hands-free auto-submit never cancels the in-flight turn", () => {
+  it("queues behind the running turn instead of interrupting it", () => {
+    // Regression guard: an earlier build submitted every hands-free clip
+    // in interrupt mode, so each VAD blip silently cancelled the reply
+    // being generated ("sent but no response").
+    expect(HANDS_FREE_AUTO_SUBMIT_MODE).toBe("queued");
   });
 });

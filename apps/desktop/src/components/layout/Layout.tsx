@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useAssistantStore } from "../../stores/assistant";
+import type { TurnMode } from "../../stores/assistant";
 import { VoiceOrb } from "../voice/VoiceOrb";
 
 // Minimal Web Speech API shapes (not in this project's TS DOM lib).
@@ -551,8 +552,17 @@ function isListeningState(state: string): boolean {
   );
 }
 
+/**
+ * Hands-free auto-submits must never cancel the in-flight turn: each VAD
+ * blip submitting in interrupt mode silently killed the reply being
+ * generated ("sent but no response"). Queued mode keeps turns strictly
+ * sequential; only a real barge-in (loud sustained speech over TTS) may
+ * interrupt. Push-to-talk and typed sends keep the user's turnMode.
+ */
+export const HANDS_FREE_AUTO_SUBMIT_MODE: TurnMode = "queued";
+
 interface BottomDockProps {
-  onSendMessage: (text?: string) => void;
+  onSendMessage: (text?: string, opts?: { mode?: TurnMode }) => void;
   inputValue: string;
   onInputChange: (value: string) => void;
 }
@@ -629,6 +639,9 @@ export function BottomDock({
   const handsFreeVadRef = useRef<HandsFreeVadState>(initialHandsFreeVadState());
   // True when the per-clip RMS monitor actually ran (analyser available).
   const handsFreeVadRanRef = useRef(false);
+  // True when this clip started from a barge-in (user talked over TTS):
+  // that clip alone may interrupt the in-flight turn, the rest queue.
+  const handsFreeBargeInRef = useRef(false);
 
   // Stop spoken output everywhere it can be interrupted (barge-in, mute,
   // stop button) and tell the app to drop its pending-TTS buffer.
@@ -857,6 +870,9 @@ export function BottomDock({
             if (store.state === "speaking") store.setState("idle");
             isSpeakingRef.current = false;
             cleanupBargeIn();
+            // This restart came from a real barge-in: the next clip carries
+            // the user's interruption and may cancel the stale turn.
+            handsFreeBargeInRef.current = true;
             scheduleHandsFreeRestart(50);
           }
         }, 100);
@@ -1021,7 +1037,17 @@ export function BottomDock({
               onInputChange(text);
               setLiveTranscript(text);
             } else {
-              onSendMessage(text);
+              // Hands-free clips queue behind the in-flight turn so a VAD
+              // blip can never silently cancel the reply being generated.
+              // A barge-in clip (user talked over TTS) interrupts instead.
+              const bargeIn = handsFree && handsFreeBargeInRef.current;
+              handsFreeBargeInRef.current = false;
+              onSendMessage(
+                text,
+                handsFree
+                  ? { mode: bargeIn ? "interrupt" : HANDS_FREE_AUTO_SUBMIT_MODE }
+                  : undefined,
+              );
               if (handsFree) scheduleHandsFreeRestart(800);
             }
           } else {
@@ -1264,7 +1290,9 @@ export function BottomDock({
                 setContinuousListening(true);
                 return;
               }
-              onSendMessage(text);
+              // Browser hands-free auto-submit: queue behind the in-flight
+              // turn, same as the sidecar path (see HANDS_FREE_AUTO_SUBMIT_MODE).
+              onSendMessage(text, { mode: HANDS_FREE_AUTO_SUBMIT_MODE });
             }, 1200);
           }
         };
