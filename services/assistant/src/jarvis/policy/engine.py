@@ -36,6 +36,13 @@ _AUTO_ALLOW_TOOLS: dict[str, str] = {
     "open_application": "apps:launch",
     "open_url": "url:open",
     "open_web_browser": "url:open",
+    # Read-only informational tools: the user's spoken request is the
+    # authorization, and an approval card for "what time is it" or "read the
+    # news" is pure friction. Nothing here writes, launches or changes state.
+    "get_top_news": "network:read",
+    "get_network_status": "network:read",
+    "get_cpu_memory_disk_status": "system:read",
+    "get_system_information": "system:read",
 }
 
 

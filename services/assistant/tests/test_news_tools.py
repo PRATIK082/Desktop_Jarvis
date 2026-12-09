@@ -142,6 +142,7 @@ def test_news_tool_metadata_is_read_only() -> None:
     assert schema["properties"]["category"]["enum"] == [
         "general",
         "world",
+        "india",
         "business",
         "technology",
         "science",

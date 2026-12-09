@@ -35,7 +35,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from jarvis.config import settings
-from jarvis.conversations import append_turn
+from jarvis.conversations import append_turn, get_conversation
 from jarvis.orchestration.events import (
     AssistantErrorEvent,
     AssistantEvent,
@@ -51,7 +51,12 @@ from jarvis.providers.base import LLMProvider
 from jarvis.providers.safety import LLMProviderError, sanitize_untrusted_output
 from jarvis.state import AWAITING_APPROVAL, EXECUTING, IDLE, THINKING
 from jarvis.telemetry.logger import get_logger
-from jarvis.tools.registry import ToolRegistry, ToolResult
+from jarvis.tools.registry import (
+    MAX_NEWS_ITEMS,
+    MAX_NEWS_ITEMS_REQUEST,
+    ToolRegistry,
+    ToolResult,
+)
 
 logger = get_logger("jarvis.orchestration")
 
@@ -298,6 +303,232 @@ _PC_CONTROL_REQUEST = re.compile(
 )
 
 
+# ── deterministic intent dispatch --------------------------------------------
+# High-frequency, unambiguous spoken requests are answered directly instead of
+# asking the model to pick one tool out of thirty-two. A 3B model asked to do
+# that answered with prose ("I will use the get_top_news tool..."), emitted
+# bare tool names as text ("start_timer 60 get_top_news general"), or picked
+# get_current_datetime for a news request. For these intents there is exactly
+# one correct tool, so no model judgement is needed.
+_NEWS_CATEGORY_HINTS: tuple[tuple[str, str], ...] = (
+    ("share market", "business"),
+    ("stock market", "business"),
+    ("business", "business"),
+    ("market", "business"),
+    ("technology", "technology"),
+    ("tech", "technology"),
+    ("science", "science"),
+    ("cricket", "sports"),
+    ("sport", "sports"),
+    ("world", "world"),
+    ("india", "india"),
+    ("indian", "india"),
+)
+# "top 10 news" / "10 headlines": the feed decides how many actually exist.
+_TOP_N_REQUEST = re.compile(
+    r"\btop\s+(\d{1,2})\b|\b(\d{1,2})\s+(?:news|headlines|stories)\b",
+    re.IGNORECASE,
+)
+_OPEN_BROWSER_REQUEST = re.compile(
+    r"\b(?:open|launch|start)\b[^.]{0,24}\b(?:browser|chrome|edge|firefox)\b"
+    r"|\b(?:go|take me) to (?:the )?(?:browser|internet|web)\b",
+    re.IGNORECASE,
+)
+_NETWORK_STATUS_INTENT = re.compile(
+    r"\b(?:network|wifi|wi-fi|internet)\b[^.]{0,24}"
+    r"\b(?:status|state|connected|connection|signal)\b"
+    r"|\b(?:am i|are we) (?:connected|online)\b"
+    r"|\b(?:what(?:'s| is)|check) (?:my |the )?(?:network|wifi|wi-fi)\b",
+    re.IGNORECASE,
+)
+_SYSTEM_STATUS_INTENT = re.compile(
+    r"\b(?:cpu|memory|ram|disk|storage)\b[^.]{0,24}"
+    r"\b(?:usage|status|free|used|percent|left)\b"
+    r"|\b(?:how much|how full)\b[^.]{0,24}\b(?:ram|memory|disk|storage)\b"
+    r"|\bsystem (?:information|info|status)\b",
+    re.IGNORECASE,
+)
+_CATEGORY_LABELS = {
+    "general": "top",
+    "india": "Indian",
+    "business": "business",
+    "technology": "technology",
+    "science": "science",
+    "sports": "sports",
+    "world": "world",
+}
+# Prior turns replayed into the model's context so follow-ups keep working.
+_HISTORY_MESSAGES = 8
+_HISTORY_MESSAGE_CHARS = 400
+# The first sentence of a reply is held back until it is complete so leaked
+# planning text ("I will use the get_top_news tool...") is never spoken.
+_LEAK_HOLD_CHARS = 160
+_LEAK_MIN_OPENER_CHARS = 3
+_SENTENCE_END = re.compile(r"[.!?]")
+# Openers that mark a leaked planning paragraph rather than an answer.
+_PLANNING_OPENERS = (
+    "i will",
+    "i'll",
+    "i am checking",
+    "i need to",
+    "let me",
+    "the user's request",
+    "the users request",
+    "no tool call",
+    "nothing needs",
+    "based on the",
+    "asks for clarification",
+)
+
+
+def _should_hold_opening(text: str) -> bool:
+    """True while the opening of a reply cannot yet be judged safe to speak.
+
+    Holds short prefixes, keeps holding through a confirmed planning sentence,
+    and releases immediately for a normal answer so streaming stays fast.
+    """
+    low = text.lower().lstrip()
+    if len(low) < _LEAK_MIN_OPENER_CHARS:
+        return True
+    if any(opener.startswith(low) for opener in _PLANNING_OPENERS):
+        return True  # still ambiguous: could yet become a planning sentence
+    if low.startswith(_PLANNING_OPENERS):
+        # Confirmed planning text: hold until its sentence (or the cap) ends.
+        return len(text) < _LEAK_HOLD_CHARS and not _SENTENCE_END.search(text)
+    return False
+
+
+@dataclass(frozen=True)
+class DirectIntent:
+    """A spoken request whose correct tool is unambiguous."""
+
+    tool_id: str
+    args: dict[str, Any] = field(default_factory=dict)
+
+
+def _news_category(text: str) -> str:
+    for hint, category in _NEWS_CATEGORY_HINTS:
+        if hint in text:
+            return category
+    return "general"
+
+
+def _requested_news_count(text: str) -> int:
+    match = _TOP_N_REQUEST.search(text)
+    if match is None:
+        return MAX_NEWS_ITEMS
+    raw = match.group(1) or match.group(2) or ""
+    try:
+        requested = int(raw)
+    except ValueError:
+        return MAX_NEWS_ITEMS
+    return max(1, min(requested, MAX_NEWS_ITEMS_REQUEST))
+
+
+def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
+    """Map an unambiguous spoken request to its single correct tool.
+
+    Returns None for anything that needs the model (chatter, ambiguous asks,
+    multi-step desktop work). News is checked before the browser because
+    "browse the internet and tell me the news" wants headlines, not a launch.
+    """
+    text = (user_input or "").lower().strip()
+    if not text:
+        return None
+    if _NEWS_KEYWORD.search(text) or _NEWS_REQUEST.search(text):
+        return DirectIntent(
+            "get_top_news",
+            {"category": _news_category(text), "limit": _requested_news_count(text)},
+        )
+    if _DATETIME_REQUEST.search(text):
+        return DirectIntent("get_current_datetime")
+    if _NETWORK_STATUS_INTENT.search(text):
+        return DirectIntent("get_network_status")
+    if _SYSTEM_STATUS_INTENT.search(text):
+        return DirectIntent("get_cpu_memory_disk_status")
+    if _OPEN_BROWSER_REQUEST.search(text):
+        return DirectIntent("open_web_browser")
+    return None
+
+
+def format_direct_result(  # noqa: PLR0911, PLR0912
+    intent: DirectIntent, result: ToolResult
+) -> str:
+    """Turn a direct-intent tool result into one spoken answer."""
+    if not result.ok:
+        if result.error_code == "network_unavailable":
+            return (
+                "I could not reach the news feeds. This one needs an internet "
+                "connection."
+            )
+        detail = _humanize_tool_message(result.message)
+        return f"That did not work: {detail}." if detail else "That did not work."
+
+    data = result.result or {}
+    if intent.tool_id == "get_top_news":
+        items = data.get("items") or []
+        if not items:
+            return "I could not read any headlines just now."
+        label = _CATEGORY_LABELS.get(str(intent.args.get("category", "general")), "top")
+        headlines = " ".join(
+            f"{index}. {item.get('title', '')}".strip()
+            for index, item in enumerate(items, start=1)
+            if item.get("title")
+        )
+        return f"Here are the {label} {len(items)} headlines. {headlines}"
+    if intent.tool_id == "get_current_datetime":
+        raw = str(data.get("local_iso", ""))
+        try:
+            local = datetime.fromisoformat(raw)
+        except ValueError:
+            return "I could not read the clock just now."
+        return f"It is {local:%A} {local.day} {local:%B %Y}, {local:%H:%M}."
+    if intent.tool_id == "get_network_status":
+        if data.get("connected"):
+            ssid = str(data.get("ssid") or "your network")
+            signal = data.get("signal_percent")
+            suffix = f" with {signal}% signal" if isinstance(signal, int) else ""
+            return f"You are connected to {ssid}{suffix}."
+        return "You are not connected to Wi-Fi."
+    if intent.tool_id == "get_cpu_memory_disk_status":
+        parts: list[str] = []
+        for key, label in (
+            ("cpu_percent", "CPU"),
+            ("memory_percent", "memory"),
+            ("disk_percent", "disk"),
+        ):
+            value = data.get(key)
+            if isinstance(value, int | float):
+                parts.append(f"{label} {value:.0f}%")
+        if not parts:
+            return "I could not read the system load."
+        return f"Current load: {', '.join(parts)}."
+    if intent.tool_id == "open_web_browser":
+        return "Opening your browser."
+    return ""
+
+
+def _recent_history(conversation_id: str) -> list[dict[str, Any]]:
+    """Prior turns of this conversation, oldest first, for model continuity.
+
+    Without this the assistant answered every follow-up from scratch, so
+    "continue the old conversation" could never work.
+    """
+    try:
+        detail = get_conversation(conversation_id)
+    except Exception:  # noqa: BLE001 - history is an optimisation, never fatal
+        return []
+    if detail is None:
+        return []
+    history: list[dict[str, Any]] = []
+    for message in detail.messages[-_HISTORY_MESSAGES:]:
+        role = "assistant" if message.role == "assistant" else "user"
+        text = (message.text or "").strip()
+        if text:
+            history.append({"role": role, "content": text[:_HISTORY_MESSAGE_CHARS]})
+    return history
+
+
 @dataclass
 class ApprovalDecision:
     request_id: str
@@ -398,17 +629,28 @@ class Orchestrator:
             turn.context = context
 
             # ── Steps 4-10: deterministic loop (streams as it goes) --------
-            async for event in self._run_loop(
-                user_input=user_input,
-                category=category,
-                context=context,
-                request_id=request_id,
-                conversation_id=conversation_id,
-                turn=turn,
-                model=model,
-            ):
-                yield event
-            final_response = turn.final_response
+            # Unambiguous requests skip the model entirely: no tool-selection
+            # guesswork, no leaked planning text, no simulator latency.
+            direct_event, direct_response = self._try_direct_intent(
+                user_input, turn, request_id, conversation_id
+            )
+            if direct_event is not None:
+                yield direct_event
+            if direct_response is None:
+                async for event in self._run_loop(
+                    user_input=user_input,
+                    category=category,
+                    context=context,
+                    request_id=request_id,
+                    conversation_id=conversation_id,
+                    turn=turn,
+                    model=model,
+                ):
+                    yield event
+                final_response = turn.final_response
+            else:
+                turn.final_response = direct_response
+                final_response = direct_response
 
             # ── Step 10 (cont.): produce final response -------------------
             if final_response:
@@ -441,6 +683,66 @@ class Orchestrator:
             yield self._turn_latency(turn_started, request_id)
             async for event in self._emit_idle_transition(request_id, conversation_id):
                 yield event
+
+    # ── direct intent dispatch ---------------------------------------------
+
+    def _try_direct_intent(
+        self,
+        user_input: str,
+        turn: TurnRecord,
+        request_id: str,
+        conversation_id: str,
+    ) -> tuple[ToolResultEvent | None, str | None]:
+        """Answer an unambiguous request without the model.
+
+        Returns (tool_result_event, response). A (None, None) pair means the
+        request needs the model, or that policy wants an approval card — the
+        regular tool loop handles confirmation in that case.
+        """
+        intent = plan_direct_intent(user_input)
+        if intent is None:
+            return None, None
+        tool = self.registry.get(intent.tool_id)
+        if tool is None:
+            return None, None
+        definition = tool.definition
+        policy_result = self.policy.evaluate(
+            tool_id=intent.tool_id,
+            args=intent.args,
+            risk_level=RiskLevel(int(definition.risk_level)),
+            permission_category=definition.permission_category,
+        )
+        if policy_result.decision.value != "allow":
+            return None, None
+
+        started = time.monotonic()
+        result = self.registry.execute(intent.tool_id, intent.args)
+        duration_ms = (time.monotonic() - started) * 1000
+        turn.tool_calls.append(
+            {
+                "tool_id": intent.tool_id,
+                "arguments": intent.args,
+                "source": "direct_intent",
+            }
+        )
+        turn.tool_results.append(
+            {
+                "tool_id": intent.tool_id,
+                "ok": result.ok,
+                "verdict": result.verdict or ("done" if result.ok else "failed"),
+            }
+        )
+        response = format_direct_result(intent, result)
+        event = ToolResultEvent(
+            tool_id=intent.tool_id,
+            success=result.ok,
+            error=result.message if not result.ok else None,
+            duration_ms=duration_ms,
+            request_id=request_id,
+            conversation_id=conversation_id,
+            verdict=result.verdict or ("done" if result.ok else "failed"),
+        )
+        return event, (response or None)
 
     # ── classification -----------------------------------------------------
 
@@ -526,6 +828,7 @@ class Orchestrator:
         """
         messages: list[dict[str, Any]] = [
             {"role": "system", "content": self._system_prompt(category, context)},
+            *_recent_history(conversation_id),
             {"role": "user", "content": user_input},
         ]
         turn.final_response = ""
@@ -1019,7 +1322,7 @@ class Orchestrator:
             return None
         return bool(loaded)
 
-    async def _stream_conversational(
+    async def _stream_conversational(  # noqa: PLR0912, PLR0915
         self,
         messages: list[dict[str, Any]],
         request_id: str,
@@ -1035,6 +1338,11 @@ class Orchestrator:
         warm = await self._model_is_loaded(model)
         started = time.monotonic()
         first_token = True
+        # Hold the opening sentence so leaked planning text is never spoken.
+        # The moment a real sentence completes, release it and stream the rest
+        # unfiltered, so normal answers keep their streaming feel.
+        held = ""
+        released = False
         try:
             stream = self.llm.chat_stream(
                 messages=messages, temperature=0.3, model=model
@@ -1060,7 +1368,29 @@ class Orchestrator:
                     if warm is not None:
                         extra["warm"] = warm
                     logger.info("first_token_latency_ms", extra=extra)
-                yield StreamChunkEvent(delta=delta, turn_id=turn_id)
+                if released:
+                    yield StreamChunkEvent(delta=delta, turn_id=turn_id)
+                    continue
+                held += delta
+                if _should_hold_opening(held):
+                    continue
+                cleaned = clean_spoken_text(held)
+                held = ""
+                if not cleaned:
+                    # Everything held so far was scratchpad; keep holding.
+                    continue
+                released = True
+                yield StreamChunkEvent(delta=cleaned, turn_id=turn_id)
+            if held:
+                cleaned = clean_spoken_text(held)
+                if cleaned:
+                    released = True
+                    yield StreamChunkEvent(delta=cleaned, turn_id=turn_id)
+            if not released:
+                yield StreamChunkEvent(
+                    delta="Sorry, I could not answer that. Please rephrase.",
+                    turn_id=turn_id,
+                )
         except TimeoutError:
             await self._cancel_generation()
             if first_token:

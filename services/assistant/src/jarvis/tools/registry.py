@@ -97,12 +97,16 @@ _SSID_ALLOWED = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
 NEWS_FEEDS: dict[str, str] = {
     "general": "https://feeds.bbci.co.uk/news/rss.xml",
     "world": "https://feeds.bbci.co.uk/news/world/rss.xml",
+    "india": "https://feeds.bbci.co.uk/news/world/asia/india/rss.xml",
     "business": "https://feeds.bbci.co.uk/news/business/rss.xml",
     "technology": "https://feeds.bbci.co.uk/news/technology/rss.xml",
     "science": "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml",
     "sports": "https://feeds.bbci.co.uk/sport/rss.xml",
 }
 MAX_NEWS_ITEMS = 8
+# Callers may ask for a specific count ("top 10 news"); the feed decides how
+# many actually exist, so this is an upper bound, not a guarantee.
+MAX_NEWS_ITEMS_REQUEST = 10
 NEWS_FETCH_TIMEOUT_S = 5.0
 
 
@@ -1609,6 +1613,12 @@ class GetTopNews(Tool):
                 message=f"category must be one of: {', '.join(NEWS_FEEDS)}",
                 verdict="failed",
             )
+        limit = args.get("limit", MAX_NEWS_ITEMS)
+        try:
+            limit = int(limit)
+        except (TypeError, ValueError):
+            limit = MAX_NEWS_ITEMS
+        limit = max(1, min(limit, MAX_NEWS_ITEMS_REQUEST))
         request = urllib.request.Request(  # noqa: S310 - fixed https allowlist
             feed_url,
             headers={"User-Agent": "JARVIS-Desktop/0.1 (RSS reader)"},
@@ -1652,7 +1662,7 @@ class GetTopNews(Tool):
                     "published": _xml_child_text(element, "pubDate")[:64],
                 }
             )
-            if len(items) >= MAX_NEWS_ITEMS:
+            if len(items) >= limit:
                 break
         return ToolResult(
             tool_id=self.definition.id,
@@ -2220,7 +2230,13 @@ def build_default_registry() -> ToolRegistry:
                     "type": "string",
                     "enum": list(NEWS_FEEDS),
                     "description": "Fixed feed category; arbitrary URLs are not accepted",
-                }
+                },
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_NEWS_ITEMS_REQUEST,
+                    "description": "How many headlines to return (default 8, max 10)",
+                },
             },
             "additionalProperties": False,
         },
