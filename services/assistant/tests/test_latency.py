@@ -6,12 +6,14 @@ orchestrator uses the in-memory mock provider. No live model or UI is needed.
 
 from __future__ import annotations
 
+import asyncio
 import json
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
 
+import jarvis.orchestration.orchestrator as orchestrator_module
 from jarvis.api.ollama import OllamaClient
 from jarvis.orchestration.events import LatencyMetricEvent
 from jarvis.orchestration.orchestrator import (
@@ -173,3 +175,30 @@ async def test_total_turn_metric_is_measured() -> None:
     metrics = [e for e in events if isinstance(e, LatencyMetricEvent) and e.name == "total_turn"]
     assert len(metrics) == 1
     assert metrics[0].duration_ms > 0.0
+
+
+@pytest.mark.asyncio
+async def test_proposal_timeout_cancels_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A timed-out proposal must cancel GPU work instead of leaving it queued."""
+
+    class _StallingLLM:
+        def __init__(self) -> None:
+            self.cancelled = 0
+
+        async def chat_structured(self, **kwargs: Any) -> dict[str, Any]:
+            await asyncio.sleep(0.5)
+            return {"tool_calls": [], "text": ""}
+
+        async def cancel_generation(self) -> None:
+            self.cancelled += 1
+
+    monkeypatch.setattr(orchestrator_module, "TOOL_PROPOSAL_TIMEOUT_S", 0.01)
+    llm = _StallingLLM()
+    orch = Orchestrator(
+        ollama=cast(Any, llm), registry=ToolRegistry(), policy=PolicyEngine()
+    )
+    proposal = await orch._request_tool_proposal([], "r1")  # noqa: SLF001
+    assert proposal == {"tool_calls": [], "text": ""}
+    assert llm.cancelled == 1, "GPU generation was left running after timeout"

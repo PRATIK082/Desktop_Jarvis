@@ -800,6 +800,9 @@ class Orchestrator:
             logger.warning(
                 "tool_proposal_timeout", extra={"timeout_s": TOOL_PROPOSAL_TIMEOUT_S}
             )
+            # A client-side cancel leaves Ollama generating in the background;
+            # tell it to stop so later turns are not queued behind a ghost.
+            await self._cancel_generation()
             # Fall through to a streamed conversational answer.
             return {"tool_calls": [], "text": ""}
         except Exception:  # noqa: BLE001 — degrade to conversation
@@ -842,6 +845,18 @@ class Orchestrator:
                         extra={"duration_ms": (time.monotonic() - started) * 1000.0},
                     )
                 yield StreamChunkEvent(delta=delta, turn_id=turn_id)
+        except TimeoutError:
+            await self._cancel_generation()
+            code = "provider_timeout"
+            yield AssistantErrorEvent(
+                code=code,
+                message="I couldn't reach the language model. "
+                "Check that the selected language-model provider is available "
+                "and a model is selected.",
+                recoverable=True,
+                retry_available=True,
+                request_id=request_id,
+            )
         except Exception as exc:  # noqa: BLE001 — degrade gracefully
             code = exc.error_code if isinstance(exc, LLMProviderError) else "internal_error"
             yield AssistantErrorEvent(
@@ -853,6 +868,13 @@ class Orchestrator:
                 retry_available=True,
                 request_id=request_id,
             )
+
+    async def _cancel_generation(self) -> None:
+        """Best-effort cancel of a stalled provider generation."""
+        try:
+            await self.llm.cancel_generation()
+        except Exception:  # noqa: BLE001 — cancellation is fire-and-forget
+            logger.warning("generation_cancel_failed")
 
     def _validate_proposal(self, tool_id: str, args: dict[str, Any]) -> _Validation:
         """Step 5: validate a tool proposal against the registry schema."""
