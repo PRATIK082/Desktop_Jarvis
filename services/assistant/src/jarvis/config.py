@@ -106,6 +106,12 @@ class Settings(BaseSettings):
     vad_enabled: bool = Field(True, description="Enable voice activity detection")
     vad_threshold: float = Field(0.02, description="VAD energy threshold (0.0-1.0)")
 
+    # Conversation history (one JSONL file of completed turns per session)
+    conversations_dir: str = Field(
+        "~/.jarvis/conversations",
+        description="Directory for per-conversation JSONL turn history",
+    )
+
     # Memory / RAG
     memory_db_path: str = Field(
         ".jarvis/jarvis_memory.db", description="Path to SQLite memory database"

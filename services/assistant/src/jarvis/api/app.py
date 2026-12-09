@@ -4,6 +4,8 @@ Exposes:
 - GET /health            (authenticated) — sidecar + Ollama health, uptime
 - WebSocket /events      (authenticated) — streamed assistant events to UI
 - POST /v1/chat          (authenticated) — typed chat entry point (Phase 3)
+- GET /v1/conversations  (authenticated) — persisted conversation sessions
+- GET /v1/conversations/{id} (authenticated) — ordered messages for one session
 - POST /v1/shutdown      (authenticated) — graceful shutdown
 - POST /v1/restart       (authenticated) — restart sidecar + re-check deps
 - GET /v1/logs           (authenticated) — recent sanitized logs
@@ -46,6 +48,7 @@ from jarvis.api.security import (
 )
 from jarvis.audio.providers import get_audio_status
 from jarvis.config import settings
+from jarvis.conversations import get_conversation, list_conversations
 from jarvis.engines import get_engine_status
 from jarvis.lifecycle import lifecycle
 from jarvis.orchestration import Orchestrator, event_to_dict
@@ -319,6 +322,7 @@ def create_app() -> FastAPI:
     _configure_health(app)
     _configure_events(app)
     _configure_chat(app)
+    _configure_conversations(app)
     _configure_models(app)
     _configure_internal_cloud_provider(app)
     app.state.cloud_provider_manager = _get_cloud_provider_manager()
@@ -623,6 +627,57 @@ def _configure_chat(app: FastAPI) -> None:
             "request_id": body.request_id,
             "events": events,
             "count": len(events),
+        }
+
+
+def _configure_conversations(app: FastAPI) -> None:
+    """Expose the persisted JSONL turn history so the UI can resume sessions."""
+
+    @app.get("/v1/conversations")
+    async def conversations(
+        token: str | None = Depends(_auth_token),
+    ) -> dict[str, object]:
+        _verify_token(token)
+        summaries = list_conversations()
+        return {
+            "conversations": [
+                {
+                    "id": summary.id,
+                    "title": summary.title,
+                    "updated_at": summary.updated_at,
+                    "message_count": summary.message_count,
+                }
+                for summary in summaries
+            ],
+            "count": len(summaries),
+        }
+
+    @app.get("/v1/conversations/{conversation_id}")
+    async def conversation(
+        conversation_id: str,
+        token: str | None = Depends(_auth_token),
+    ) -> dict[str, object]:
+        _verify_token(token)
+        detail = get_conversation(conversation_id)
+        if detail is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="conversation not found",
+            )
+        return {
+            "conversation_id": detail.id,
+            "title": detail.title,
+            "updated_at": detail.updated_at,
+            "messages": [
+                {
+                    "id": message.id,
+                    "role": message.role,
+                    "text": message.text,
+                    "timestamp": message.timestamp,
+                }
+                for message in detail.messages
+            ],
+            "count": len(detail.messages),
         }
 
 

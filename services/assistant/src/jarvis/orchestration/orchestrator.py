@@ -26,7 +26,6 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
-import os
 import re
 import time
 from collections import deque
@@ -36,6 +35,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 from jarvis.config import settings
+from jarvis.conversations import append_turn
 from jarvis.orchestration.events import (
     AssistantErrorEvent,
     AssistantEvent,
@@ -1009,9 +1009,6 @@ class Orchestrator:
 
     def _persist_turn(self, turn: TurnRecord) -> None:
         """Append the turn as a JSONL record (local conversation history)."""
-        store_dir = os.path.join(os.path.expanduser("~"), ".jarvis", "conversations")
-        os.makedirs(store_dir, exist_ok=True)
-        path = os.path.join(store_dir, f"{turn.conversation_id}.jsonl")
         record = {
             "request_id": turn.request_id,
             "conversation_id": turn.conversation_id,
@@ -1024,8 +1021,7 @@ class Orchestrator:
             "started_at": turn.started_at,
             "completed_at": turn.completed_at,
         }
-        with open(path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(record) + "\n")
+        append_turn(record)
 
     def get_turn(self, request_id: str) -> TurnRecord | None:
         return self._turn_store.get(request_id)

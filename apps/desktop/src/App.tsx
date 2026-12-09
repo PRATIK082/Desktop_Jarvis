@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useAssistantStore } from "./stores/assistant";
+import { useAssistantStore, buildUserInputPayload } from "./stores/assistant";
 import type { TurnMode } from "./stores/assistant";
 import {
   LeftNav,
@@ -408,6 +408,9 @@ export default function App() {
               ev.text
             ) {
               speechRef.current.finishSpeechStream(ev.text);
+              // A turn just completed: refresh the saved-session list so the
+              // Conversations screen reflects the new message count.
+              void useAssistantStore.getState().loadConversationSessions();
             }
           }
         } catch (_) {
@@ -591,17 +594,18 @@ export default function App() {
       if (wsRef.current?.readyState === WebSocket.OPEN) {
         try {
           wsRef.current.send(
-            JSON.stringify({
-              type: "user_input",
-              text,
-              conversation_id: "web-turn",
-              request_id: turnId,
-              model: selectedModel ?? undefined,
-              // Hands-free auto-submits pass mode "queued" so a VAD blip
-              // never cancels the reply being generated; user-initiated
-              // sends (typed, push-to-talk) use the Settings turnMode.
-              mode: opts?.mode ?? turnMode,
-            }),
+            JSON.stringify(
+              buildUserInputPayload(
+                text,
+                useAssistantStore.getState().activeConversationId,
+                turnId,
+                selectedModel,
+                // Hands-free auto-submits pass mode "queued" so a VAD blip
+                // never cancels the reply being generated; user-initiated
+                // sends (typed, push-to-talk) use the Settings turnMode.
+                opts?.mode ?? turnMode,
+              ),
+            ),
           );
           trace("ws_sent", `turn=${turnId.slice(0, 8)}`);
           return;
@@ -632,7 +636,8 @@ export default function App() {
             },
             body: JSON.stringify({
               user_input: text,
-              conversation_id: "web-turn",
+              conversation_id:
+                useAssistantStore.getState().activeConversationId,
               request_id: turnId,
               model: selectedModel ?? undefined,
             }),
@@ -663,6 +668,7 @@ export default function App() {
         const events = Array.isArray(data.events) ? data.events : [];
         trace("rest_ok", `events=${events.length}`);
         for (const ev of events) processEvent(ev as AssistantEvent);
+        void useAssistantStore.getState().loadConversationSessions();
         // Iron-Man touch: speak the assistant's final reply out loud.
         const reply = [...events]
           .reverse()
@@ -868,59 +874,136 @@ export default function App() {
 }
 
 /* ---- Screen placeholders ---- */
+function relativeTime(iso: string): string {
+  const then = Date.parse(iso);
+  if (Number.isNaN(then)) return "";
+  const diffMs = Date.now() - then;
+  if (diffMs < 60_000) return "just now";
+  const minutes = Math.floor(diffMs / 60_000);
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days}d ago`;
+  return new Date(then).toLocaleDateString();
+}
+
 function ConversationsScreen() {
   const messages = useAssistantStore((s) => s.messages);
   const streamingText = useAssistantStore((s) => s.streamingText);
   const liveTranscript = useAssistantStore((s) => s.liveTranscript);
+  const activeConversationId = useAssistantStore(
+    (s) => s.activeConversationId,
+  );
+  const conversationSessions = useAssistantStore((s) => s.conversationSessions);
+  const conversationsError = useAssistantStore((s) => s.conversationsError);
+  const loadConversationSessions = useAssistantStore(
+    (s) => s.loadConversationSessions,
+  );
+  const loadConversation = useAssistantStore((s) => s.loadConversation);
+  const startNewSession = useAssistantStore((s) => s.startNewSession);
+
+  useEffect(() => {
+    void loadConversationSessions();
+  }, [loadConversationSessions]);
+
   return (
     <Card>
       <CardHeader title="Conversations" subtitle="Your conversation history" />
-      <div className="p-4 space-y-2 text-sm max-h-[60vh] overflow-y-auto">
-        {messages.length === 0 && !streamingText && !liveTranscript ? (
-          <p className="text-surface-panel">
-            No messages yet. Type below or use push-to-talk.
-          </p>
-        ) : (
-          messages.map((m) => (
-            <div
-              key={m.id}
-              className={m.role === "user" ? "text-right" : "text-left"}
-            >
-              <span
-                className={
-                  m.role === "user"
-                    ? "inline-block bg-accent-blue/20 rounded-lg px-3 py-1.5 text-light"
-                    : "inline-block bg-surface-deep border border-surface-panel rounded-lg px-3 py-1.5 text-light"
-                }
+      <div className="p-4 grid gap-4 md:grid-cols-[16rem_1fr]">
+        {/* Saved sessions — persisted by the sidecar, reopenable after restart. */}
+        <div className="space-y-2">
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            className="w-full"
+            onClick={startNewSession}
+          >
+            New session
+          </Button>
+          {conversationsError ? (
+            <p className="text-xs text-status-error" role="status">
+              {conversationsError}
+            </p>
+          ) : null}
+          <ul className="space-y-1 max-h-[60vh] overflow-y-auto">
+            {conversationSessions.length === 0 && !conversationsError ? (
+              <li className="text-xs text-surface-panel">
+                No saved sessions yet.
+              </li>
+            ) : null}
+            {conversationSessions.map((session) => (
+              <li key={session.id}>
+                <button
+                  type="button"
+                  onClick={() => void loadConversation(session.id)}
+                  className={`w-full rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                    session.id === activeConversationId
+                      ? "bg-accent-blue/20 text-light"
+                      : "text-light hover:bg-surface-panel hover:text-accent-cyan"
+                  }`}
+                  title={session.title}
+                >
+                  <span className="block truncate">{session.title}</span>
+                  <span className="block text-[11px] text-surface-panel">
+                    {relativeTime(session.updatedAt)}
+                    {session.messageCount > 0
+                      ? ` · ${session.messageCount} messages`
+                      : ""}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+        <div className="p-4 space-y-2 text-sm max-h-[60vh] overflow-y-auto">
+          {messages.length === 0 && !streamingText && !liveTranscript ? (
+            <p className="text-surface-panel">
+              No messages yet. Type below or use push-to-talk.
+            </p>
+          ) : (
+            messages.map((m) => (
+              <div
+                key={m.id}
+                className={m.role === "user" ? "text-right" : "text-left"}
               >
-                {m.text}
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  try {
-                    navigator.clipboard?.writeText(m.text);
-                  } catch {
-                    // ignore
+                <span
+                  className={
+                    m.role === "user"
+                      ? "inline-block bg-accent-blue/20 rounded-lg px-3 py-1.5 text-light"
+                      : "inline-block bg-surface-deep border border-surface-panel rounded-lg px-3 py-1.5 text-light"
                   }
-                }}
-                className="ml-2 text-xs text-surface-panel hover:text-accent-cyan"
-                title="Copy"
-                aria-label="Copy message text"
-              >
-                ⎘
-              </button>
+                >
+                  {m.text}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    try {
+                      navigator.clipboard?.writeText(m.text);
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  className="ml-2 text-xs text-surface-panel hover:text-accent-cyan"
+                  title="Copy"
+                  aria-label="Copy message text"
+                >
+                  ⎘
+                </button>
+              </div>
+            ))
+          )}
+          {streamingText ? (
+            <div className="text-left">
+              <span className="inline-block bg-surface-deep border border-surface-panel rounded-lg px-3 py-1.5 text-light opacity-80">
+                {streamingText}
+                <span className="typing-cursor" aria-hidden="true" />
+              </span>
             </div>
-          ))
-        )}
-        {streamingText ? (
-          <div className="text-left">
-            <span className="inline-block bg-surface-deep border border-surface-panel rounded-lg px-3 py-1.5 text-light opacity-80">
-              {streamingText}
-              <span className="typing-cursor" aria-hidden="true" />
-            </span>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
       </div>
     </Card>
   );

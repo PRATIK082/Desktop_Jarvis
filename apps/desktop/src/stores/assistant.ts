@@ -8,6 +8,64 @@ import type {
 /** "interrupt" cancels the running turn; "queued" waits for it to finish. */
 export type TurnMode = "interrupt" | "queued";
 
+/** localStorage key holding the conversation the next turn belongs to. */
+export const SESSION_STORAGE_KEY = "jarvis.sessionId";
+
+/** One row in the Conversations screen, served by GET /v1/conversations. */
+export interface ConversationSession {
+  id: string;
+  title: string;
+  updatedAt: string;
+  messageCount: number;
+}
+
+/**
+ * Read the persisted conversation id, creating and storing one on first run.
+ * A session id must survive a full app restart, so it lives in localStorage
+ * next to `jarvis.turnMode` rather than only in memory.
+ */
+export function loadOrCreateSessionId(): string {
+  try {
+    const existing = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    if (existing) return existing;
+    const created = crypto.randomUUID();
+    window.localStorage.setItem(SESSION_STORAGE_KEY, created);
+    return created;
+  } catch {
+    // Private mode / blocked storage: still give this run a usable session.
+    return crypto.randomUUID();
+  }
+}
+
+/** WebSocket `user_input` frame; exported so the payload is unit-testable. */
+export interface UserInputPayload {
+  type: "user_input";
+  text: string;
+  conversation_id: string;
+  request_id: string;
+  model?: string;
+  mode: TurnMode;
+}
+
+/** Build the WS turn frame, always scoped to the active conversation id. */
+export function buildUserInputPayload(
+  text: string,
+  conversationId: string,
+  requestId: string,
+  model: string | null | undefined,
+  mode: TurnMode,
+): UserInputPayload {
+  return {
+    type: "user_input",
+    text,
+    conversation_id: conversationId,
+    request_id: requestId,
+    ...(model ? { model } : {}),
+    mode,
+  };
+}
+
+
 /**
  * Authoritative voice-pipeline state. Exactly one value describes what the
  * voice stack is doing; the orb, mic button and audio meter read this instead
@@ -350,6 +408,20 @@ interface AssistantStore {
   setStreamingText: (text: string) => void;
   appendStreamingText: (delta: string) => void;
 
+  // Persisted conversation sessions (Phase 5)
+  activeConversationId: string;
+  setActiveConversationId: (id: string) => void;
+  conversationSessions: ConversationSession[];
+  setConversationSessions: (sessions: ConversationSession[]) => void;
+  /** Inline error for the Conversations screen; never thrown at the UI. */
+  conversationsError: string | null;
+  /** Start a brand-new persisted session (new id, empty transcript). */
+  startNewSession: () => void;
+  /** Refresh the session list from GET /v1/conversations. */
+  loadConversationSessions: () => Promise<void>;
+  /** Resume a session: replace messages with its persisted history. */
+  loadConversation: (id: string) => Promise<void>;
+
   // Transcript (live)
   liveTranscript: string;
   setLiveTranscript: (text: string) => void;
@@ -395,6 +467,48 @@ interface AssistantStore {
 
   // Event processing
   processEvent: (event: AssistantEvent) => void;
+}
+
+function parseConversationSession(value: unknown): ConversationSession | null {
+  if (!value || typeof value !== "object") return null;
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== "string" || row.id === "") return null;
+  return {
+    id: row.id,
+    title:
+      typeof row.title === "string" && row.title.trim()
+        ? row.title
+        : "Untitled conversation",
+    updatedAt: typeof row.updated_at === "string" ? row.updated_at : "",
+    messageCount:
+      typeof row.message_count === "number" ? row.message_count : 0,
+  };
+}
+
+function parseConversationMessage(value: unknown): Message | null {
+  if (!value || typeof value !== "object") return null;
+  const row = value as Record<string, unknown>;
+  if (
+    row.role !== "user" &&
+    row.role !== "assistant" &&
+    row.role !== "system"
+  ) {
+    return null;
+  }
+  if (typeof row.text !== "string" || row.text === "") return null;
+  return {
+    id:
+      typeof row.id === "string" && row.id !== ""
+        ? row.id
+        : crypto.randomUUID(),
+    role: row.role,
+    text: row.text,
+    timestamp:
+      typeof row.timestamp === "string"
+        ? row.timestamp
+        : new Date().toISOString(),
+    is_final: true,
+  };
 }
 
 export const useAssistantStore = create<AssistantStore>((set, get) => ({
@@ -568,6 +682,111 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
   setStreamingText: (text) => set({ streamingText: text }),
   appendStreamingText: (delta) =>
     set((prev) => ({ streamingText: prev.streamingText + delta })),
+
+  // Persisted conversation sessions (Phase 5)
+  activeConversationId: loadOrCreateSessionId(),
+  setActiveConversationId: (id) => {
+    set({ activeConversationId: id });
+    try {
+      window.localStorage.setItem(SESSION_STORAGE_KEY, id);
+    } catch {
+      // ignore
+    }
+  },
+  conversationSessions: [],
+  setConversationSessions: (sessions) =>
+    set({ conversationSessions: sessions }),
+  conversationsError: null,
+  startNewSession: () => {
+    const id = crypto.randomUUID();
+    set({
+      activeConversationId: id,
+      messages: [],
+      streamingText: "",
+      liveTranscript: "",
+      conversationsError: null,
+    });
+    try {
+      window.localStorage.setItem(SESSION_STORAGE_KEY, id);
+    } catch {
+      // ignore
+    }
+  },
+  loadConversationSessions: async () => {
+    const { sidecarUrl, authToken } = get();
+    if (!sidecarUrl || !authToken) {
+      set({
+        conversationsError:
+          "Sidecar is not connected, so saved conversations cannot load.",
+      });
+      return;
+    }
+    try {
+      const res = await fetch(`${sidecarUrl}/v1/conversations`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!res.ok) throw new Error(`history HTTP ${res.status}`);
+      const data: unknown = await res.json();
+      const rows =
+        data && typeof data === "object" && "conversations" in data
+          ? (data as { conversations?: unknown }).conversations
+          : [];
+      const sessions: ConversationSession[] = Array.isArray(rows)
+        ? rows.flatMap((row) => {
+            const session = parseConversationSession(row);
+            return session ? [session] : [];
+          })
+        : [];
+      set({ conversationSessions: sessions, conversationsError: null });
+    } catch (err) {
+      set({
+        conversationsError: `Could not load saved conversations: ${String(err)}`,
+      });
+    }
+  },
+  loadConversation: async (id) => {
+    const { sidecarUrl, authToken } = get();
+    if (!sidecarUrl || !authToken) {
+      set({
+        conversationsError:
+          "Sidecar is not connected, so this conversation cannot load.",
+      });
+      return;
+    }
+    try {
+      const res = await fetch(
+        `${sidecarUrl}/v1/conversations/${encodeURIComponent(id)}`,
+        { headers: { Authorization: `Bearer ${authToken}` } },
+      );
+      if (!res.ok) throw new Error(`history HTTP ${res.status}`);
+      const data: unknown = await res.json();
+      const rows =
+        data && typeof data === "object" && "messages" in data
+          ? (data as { messages?: unknown }).messages
+          : [];
+      const messages: Message[] = Array.isArray(rows)
+        ? rows.flatMap((row) => {
+            const message = parseConversationMessage(row);
+            return message ? [message] : [];
+          })
+        : [];
+      set({
+        messages,
+        streamingText: "",
+        activeConversationId: id,
+        conversationsError: null,
+      });
+      try {
+        window.localStorage.setItem(SESSION_STORAGE_KEY, id);
+      } catch {
+        // ignore
+      }
+    } catch (err) {
+      set({
+        conversationsError: `Could not load this conversation: ${String(err)}`,
+      });
+    }
+  },
 
   // Transcript
   liveTranscript: "",
