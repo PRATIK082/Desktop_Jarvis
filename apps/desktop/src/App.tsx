@@ -77,6 +77,13 @@ export default function App() {
   const [inputValue, setInputValue] = useState("");
   const inputValueRef = useRef(inputValue);
   inputValueRef.current = inputValue;
+  // Keep the ref in lock-step with the setter. Dictation inserts a transcript
+  // and the user may hit Enter before React re-renders; without this the send
+  // handler reads a stale ref and transmits the previous (often empty) text.
+  const onInputChange = useCallback((value: string) => {
+    inputValueRef.current = value;
+    setInputValue(value);
+  }, []);
 
   // Values used inside the websocket handlers. They change often, so they are
   // read through refs: depending on them directly would close the socket
@@ -741,7 +748,7 @@ export default function App() {
       <BottomDock
         onSendMessage={handleSend}
         inputValue={inputValue}
-        onInputChange={setInputValue}
+        onInputChange={onInputChange}
       />
     </div>
   );

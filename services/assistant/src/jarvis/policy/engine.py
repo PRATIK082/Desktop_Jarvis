@@ -30,6 +30,14 @@ class RiskLevel(int, Enum):
     LEVEL_3 = 3  # destructive/security/financial/credential/privacy; deny by default
 
 
+# These tools are constrained at the registry layer to fixed allowlists
+# (application names / URL schemes), so they need no interactive approval.
+_AUTO_ALLOW_TOOLS: dict[str, str] = {
+    "open_application": "apps:launch",
+    "open_url": "url:open",
+}
+
+
 class PolicyDecision(StrEnum):
     ALLOW = "allow"          # execute without further user interaction
     DENY = "deny"            # reject; do not execute
@@ -81,7 +89,7 @@ class PolicyEngine:
 
     # ── public API -------------------------------------------------------
 
-    def evaluate(
+    def evaluate(  # noqa: PLR0911 - explicit verdict branches stay readable
         self,
         tool_id: str,
         args: dict[str, Any],
@@ -119,6 +127,20 @@ class PolicyEngine:
                 decision=PolicyDecision.ALLOW,
                 risk_level=risk_level,
                 reason="level 0 read-only action; no approval required",
+            )
+            self._record(tool_id, args, risk_level, result)
+            return result
+
+        # Narrow auto-allow: the registry restricts these two tools to fixed
+        # allowlists, so there is nothing dangerous left to approve.
+        if (
+            risk_level == RiskLevel.LEVEL_1
+            and _AUTO_ALLOW_TOOLS.get(tool_id) == permission_category
+        ):
+            result = PolicyResult(
+                decision=PolicyDecision.ALLOW,
+                risk_level=risk_level,
+                reason="allowlisted local launch/open tool; no approval required",
             )
             self._record(tool_id, args, risk_level, result)
             return result

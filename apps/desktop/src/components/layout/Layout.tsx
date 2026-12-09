@@ -1351,7 +1351,23 @@ export function BottomDock({
   useEffect(() => {
     if (!continuousListening || muted || browserSttEnabled) return;
     handsFreeStartRef.current?.();
+    // Self-healing watchdog: state-transition effects can leave the mic
+    // parked forever if a backend state never returns to idle. Re-kick only
+    // when the echo gate says it is safe and nothing is recording, so this
+    // cannot capture our own TTS or open a second MediaRecorder.
+    const watchdog = setInterval(() => {
+      if (!continuousListeningRef.current || mutedRef.current) return;
+      if (
+        !handsFreeRecordingRef.current &&
+        mediaRecorderRef.current?.state !== "recording" &&
+        !isSpeakingRef.current &&
+        !isEchoUnsafe()
+      ) {
+        handsFreeStartRef.current?.();
+      }
+    }, 1500);
     return () => {
+      clearInterval(watchdog);
       if (handsFreeRestartTimerRef.current) {
         clearTimeout(handsFreeRestartTimerRef.current);
         handsFreeRestartTimerRef.current = null;

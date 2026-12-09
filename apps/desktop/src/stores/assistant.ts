@@ -364,6 +364,10 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
   // Event processing
   processEvent: (event: AssistantEvent) => {
     const state = get();
+    // Voice turns can arrive with a backend turn_id that differs from the
+    // optimistic local one. Fall back to text+time dedupe so the same spoken
+    // sentence is not rendered twice. Short window keeps genuine repeats.
+    const TRANSCRIPT_DEDUPE_WINDOW_MS = 8000;
     switch (event.type) {
       case "state_transition":
         set({
@@ -378,11 +382,20 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
           // even when the backend's serial WS loop is busy; skip the
           // duplicate here when the backend confirms the same turn.
           const echoedTurnId = event.turn_id ?? "";
+          const normalizedText = event.text.trim().toLowerCase();
+          const now = Date.now();
           const alreadyEchoedLocally =
-            echoedTurnId !== "" &&
-            state.messages.some(
-              (m) => m.role === "user" && m.turn_id === echoedTurnId,
-            );
+            (echoedTurnId !== "" &&
+              state.messages.some(
+                (m) => m.role === "user" && m.turn_id === echoedTurnId,
+              )) ||
+            (normalizedText !== "" &&
+              state.messages.some(
+                (m) =>
+                  m.role === "user" &&
+                  m.text.trim().toLowerCase() === normalizedText &&
+                  now - Date.parse(m.timestamp) < TRANSCRIPT_DEDUPE_WINDOW_MS,
+              ));
           set({
             liveTranscript: event.text,
             ...(alreadyEchoedLocally

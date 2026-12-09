@@ -228,6 +228,52 @@ describe("store: optimistic user echo dedupe", () => {
     setSpeechSettledAt(at);
     expect(useAssistantStore.getState().speechSettledAt).toBe(at);
   });
+
+  it("does not duplicate a transcript that was already echoed with a different turn_id", () => {
+    const { addMessage, processEvent } = useAssistantStore.getState();
+    addMessage({
+      id: "voice-local",
+      role: "user",
+      text: "Hello, can you hear me?",
+      timestamp: new Date().toISOString(),
+      turn_id: "local-voice-turn",
+      is_final: true,
+    });
+    processEvent({
+      type: "transcript",
+      role: "user",
+      text: "Hello, can you hear me?",
+      is_final: true,
+      turn_id: "backend-different-turn",
+    });
+    const userMessages = useAssistantStore
+      .getState()
+      .messages.filter((m) => m.role === "user");
+    expect(userMessages).toHaveLength(1);
+  });
+
+  it("still appends a genuinely new message with different text", () => {
+    const { addMessage, processEvent } = useAssistantStore.getState();
+    addMessage({
+      id: "first",
+      role: "user",
+      text: "first question",
+      timestamp: new Date().toISOString(),
+      turn_id: "t-first",
+      is_final: true,
+    });
+    processEvent({
+      type: "transcript",
+      role: "user",
+      text: "a completely different question",
+      is_final: true,
+      turn_id: "t-second",
+    });
+    const userMessages = useAssistantStore
+      .getState()
+      .messages.filter((m) => m.role === "user");
+    expect(userMessages).toHaveLength(2);
+  });
 });
 
 describe("quiet real speech is heard", () => {
