@@ -139,7 +139,12 @@ export const BARGE_IN_FRAMES = 8; // consecutive 100ms frames
  * floor (0.0005) and well below measured speech. */
 export const HANDS_FREE_VOICED_RMS = 0.004;
 export const HANDS_FREE_MIN_VOICED_MS = 800;
-export const HANDS_FREE_SILENCE_STOP_MS = 1200;
+/** Silence that ends a clip. Must exceed a natural mid-sentence pause:
+ * at 1200ms the loop cut users off mid-question and answered half of it. */
+export const HANDS_FREE_SILENCE_STOP_MS = 2200;
+/** Hard bound for a clip that never reached the voiced minimum: keep waiting
+ * for the user to finish, but do not stall the loop forever on a blip. */
+export const HANDS_FREE_ABANDON_MS = 6000;
 export const HANDS_FREE_NO_SPEECH_MS = 10000;
 export const HANDS_FREE_QUIET_PEAK_RMS = 0.002;
 
@@ -299,7 +304,17 @@ export function handsFreeVadFrame(
   }
   if (state.heardSpeech) {
     next.silenceMs = state.silenceMs + 100;
-    if (next.silenceMs >= HANDS_FREE_SILENCE_STOP_MS) {
+    // Never end a clip that is still below the voiced minimum: the
+    // acceptance rule would throw it away and the turn would be lost
+    // silently. Keep listening so the user can finish their sentence.
+    if (
+      next.silenceMs >= HANDS_FREE_SILENCE_STOP_MS &&
+      state.voicedMs >= HANDS_FREE_MIN_VOICED_MS
+    ) {
+      return { state: next, action: "stop" };
+    }
+    // Abandoned clip: never enough speech, and the user has gone quiet.
+    if (next.silenceMs >= HANDS_FREE_ABANDON_MS) {
       return { state: next, action: "stop" };
     }
     return { state: next, action: "continue" };

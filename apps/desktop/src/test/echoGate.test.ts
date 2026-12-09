@@ -8,6 +8,7 @@ import {
   HANDS_FREE_AUTO_SUBMIT_MODE,
   HANDS_FREE_MAX_PARK_RETRIES,
   HANDS_FREE_MIN_VOICED_MS,
+  HANDS_FREE_SILENCE_STOP_MS,
   SPEECH_SETTLE_COOLDOWN_MS,
   handsFreeClipAccepted,
   handsFreeKickAction,
@@ -123,16 +124,54 @@ describe("hands-free VAD frame rule", () => {
     expect(handsFreeClipAccepted(vad.voicedMs, true, false)).toBe(false);
   });
 
-  it("stops after speech followed by 1.2s of silence", () => {
-    let vad = handsFreeVadFrame(initialHandsFreeVadState(), 0.05).state;
+  it("stops after speech followed by a full pause", () => {
+    let vad = initialHandsFreeVadState();
+    for (let i = 0; i < 8; i += 1) {
+      vad = handsFreeVadFrame(vad, 0.05).state;
+    }
     let action: "continue" | "stop" | "discard" = "continue";
-    for (let i = 0; i < 13 && action === "continue"; i++) {
+    for (let i = 0; i < 30 && action === "continue"; i++) {
       const out = handsFreeVadFrame(vad, 0);
       action = out.action;
       vad = out.state;
     }
     expect(action).toBe("stop");
-    expect(vad.silenceMs).toBeGreaterThanOrEqual(1200);
+    expect(vad.silenceMs).toBeGreaterThanOrEqual(HANDS_FREE_SILENCE_STOP_MS);
+  });
+
+  it("does not cut the user off during a natural mid-sentence pause", () => {
+    // Speaking pauses of 1.2-1.5s are normal; the old 1200ms stop fired
+    // mid-sentence and answered a half-finished question.
+    let vad = initialHandsFreeVadState();
+    for (let i = 0; i < 10; i += 1) {
+      vad = handsFreeVadFrame(vad, 0.05).state;
+    }
+    let action: "continue" | "stop" | "discard" = "continue";
+    for (let i = 0; i < 15 && action === "continue"; i++) {
+      const out = handsFreeVadFrame(vad, 0);
+      action = out.action;
+      vad = out.state;
+    }
+    expect(action).toBe("continue"); // 1.5s of silence must not end the clip
+    // Resuming speech continues the same clip.
+    const resumed = handsFreeVadFrame(vad, 0.05);
+    expect(resumed.action).toBe("continue");
+    expect(resumed.state.voicedMs).toBe(1100);
+    expect(resumed.state.silenceMs).toBe(0);
+  });
+
+  it("keeps listening instead of ending a clip too short to accept", () => {
+    // Ending here would produce a clip below the voiced minimum, which the
+    // acceptance rule throws away — guaranteeing a lost turn.
+    let vad = handsFreeVadFrame(initialHandsFreeVadState(), 0.05).state; // 100ms
+    let action: "continue" | "stop" | "discard" = "continue";
+    for (let i = 0; i < 25 && action === "continue"; i++) {
+      const out = handsFreeVadFrame(vad, 0);
+      action = out.action;
+      vad = out.state;
+    }
+    expect(vad.voicedMs).toBeLessThan(HANDS_FREE_MIN_VOICED_MS);
+    expect(action).toBe("continue");
   });
 
   it("discards a 10s window that was truly silent", () => {
