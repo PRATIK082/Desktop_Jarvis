@@ -30,6 +30,7 @@ export function useAudioLevel() {
   const inputDeviceId = useAssistantStore((s) => s.inputDeviceId);
   const micListening = useAssistantStore((s) => s.micListening);
   const isSpeaking = useAssistantStore((s) => s.isSpeaking);
+  const voiceState = useAssistantStore((s) => s.voiceState);
 
   useEffect(() => {
     const { setAudioLevel, setAudioLevelUser, setAudioLevelAi } =
@@ -53,8 +54,18 @@ export function useAudioLevel() {
       ctx = null;
     };
 
-    const listening = LISTENING_STATES.has(state) || micListening;
-    const talking = TALKING_STATES.has(state) || isSpeaking;
+    // The authoritative voice state decides what the meter reflects. The
+    // legacy turn flags are only a fallback while voiceState is still "off"
+    // (paths that have not migrated yet).
+    const voiceActive = voiceState !== "off";
+    const listening =
+      voiceState === "listening" ||
+      voiceState === "capturing" ||
+      (!voiceActive && (LISTENING_STATES.has(state) || micListening));
+    const talking =
+      voiceState === "speaking" ||
+      voiceState === "thinking" ||
+      (!voiceActive && (TALKING_STATES.has(state) || isSpeaking));
     if (listening && micPermissionGranted) {
       if (!navigator.mediaDevices?.getUserMedia) {
         setAudioLevel(0);
@@ -144,5 +155,13 @@ export function useAudioLevel() {
     setAudioLevelUser(0);
     setAudioLevelAi(0);
     return teardown;
-  }, [state, micPermissionGranted, reducedMotion, inputDeviceId, micListening, isSpeaking]);
+  }, [
+    state,
+    micPermissionGranted,
+    reducedMotion,
+    inputDeviceId,
+    micListening,
+    isSpeaking,
+    voiceState,
+  ]);
 }

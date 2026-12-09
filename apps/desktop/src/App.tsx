@@ -59,6 +59,8 @@ export default function App() {
     pendingApproval,
     setPendingApproval,
     turnMode,
+    setVoiceState,
+    setLastSpokenReply,
   } = useAssistantStore();
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -117,9 +119,13 @@ export default function App() {
       setIsSpeaking(false);
       setSpeechSettledAt(Date.now());
       setSpeechCancelled(cancelled);
+      // Speech pipeline hands the voice UI back. The resolver ignores this
+      // while a capture owns the state (full duplex), and never clears a
+      // steady hands-free "listening".
+      setVoiceState("off", "speech");
       useAssistantStore.getState().setAudioLevelAi(0);
     },
-    [setIsSpeaking, setSpeechSettledAt, setSpeechCancelled],
+    [setIsSpeaking, setSpeechSettledAt, setSpeechCancelled, setVoiceState],
   );
 
   const stopSpeech = useCallback(() => {
@@ -143,6 +149,12 @@ export default function App() {
         setIsSpeaking(true);
         setSpeechSettledAt(0);
         setSpeechCancelled(false);
+        // TTS owns the voice UI while it is audible; capture states outrank
+        // it, so a full-duplex clip is never hidden by this write.
+        setVoiceState("speaking", "speech");
+        // Remember what JARVIS actually says: the reply-similarity guard uses
+        // it to drop our own voice captured by the mic.
+        setLastSpokenReply(clean);
         const utterance = new SpeechSynthesisUtterance(clean);
         const settle = () => {
           // Only settle once every queued utterance is done; speaking or
@@ -158,7 +170,16 @@ export default function App() {
         settleSpeech(true);
       }
     },
-    [speechEnabled, muted, setIsSpeaking, settleSpeech, setSpeechSettledAt, setSpeechCancelled],
+    [
+      speechEnabled,
+      muted,
+      setIsSpeaking,
+      settleSpeech,
+      setSpeechSettledAt,
+      setSpeechCancelled,
+      setVoiceState,
+      setLastSpokenReply,
+    ],
   );
 
   // Safety net for stalls: 5s after the last speech activity, release the
@@ -227,12 +248,15 @@ export default function App() {
       const cleanFull = fullText
         .replace(/<think>[\s\S]*?<\/think>/gi, "")
         .replace(/<\/?think>/gi, "");
+      // The whole reply is the reference text for the echo guard, not just
+      // the last streamed sentence.
+      if (cleanFull.trim()) setLastSpokenReply(cleanFull);
       if (tail.trim()) enqueueSpeech(tail);
       else if (!streamed) enqueueSpeech(cleanFull);
       // The tail utterance still needs its own stall safety net.
       armSpeechSafety();
     },
-    [enqueueSpeech, armSpeechSafety],
+    [enqueueSpeech, armSpeechSafety, setLastSpokenReply],
   );
 
   const speakReply = useCallback(
@@ -526,13 +550,18 @@ export default function App() {
     async (textOverride?: string, opts?: { mode?: TurnMode }) => {
       const text = (textOverride ?? inputValueRef.current).trim();
       const trace = useAssistantStore.getState().pushVoiceTrace;
-      trace("handle_send", `chars=${text.length} mode=${opts?.mode ?? turnMode}`);
+      trace(
+        "handle_send",
+        `chars=${text.length} mode=${opts?.mode ?? turnMode}`,
+      );
       if (!text) {
         trace("handle_send_empty", "no text to send");
         return;
       }
       // Barge-in: stop any ongoing speech before sending.
       speechRef.current.stopSpeech();
+      // A new turn invalidates the previous reply as echo reference.
+      setLastSpokenReply("");
       const turnId = crypto.randomUUID();
       setCurrentTurnId(turnId);
       setStreamingText("");
@@ -666,6 +695,7 @@ export default function App() {
       setLastError,
       setIsSpeaking,
       speakReply,
+      setLastSpokenReply,
     ],
   );
 
@@ -1564,7 +1594,9 @@ function SettingsScreen() {
             <select
               value={turnMode}
               onChange={(e) =>
-                setTurnMode(e.target.value === "queued" ? "queued" : "interrupt")
+                setTurnMode(
+                  e.target.value === "queued" ? "queued" : "interrupt",
+                )
               }
               aria-label="Reply mode"
               className="rounded border border-surface-panel bg-surface-deep px-2 py-1 text-light"
@@ -1685,8 +1717,9 @@ function SettingsScreen() {
             <span className="text-light">
               Dictation mode (voice → text)
               <span className="block text-xs text-surface-panel">
-                Transcribed speech fills the input box instead of being sent to
-                the assistant. Copy the text anywhere.
+                Off by default: push-to-talk auto-sends your sentence, no Send
+                press needed. Turn this on to fill the input box for review
+                instead. Hands-free always sends.
               </span>
             </span>
             <input
@@ -1745,7 +1778,9 @@ function VoiceTracePanel() {
         aria-label="Voice diagnostics trace"
       >
         {voiceTrace.length === 0 ? (
-          <li className="text-surface-panel">No voice activity recorded yet.</li>
+          <li className="text-surface-panel">
+            No voice activity recorded yet.
+          </li>
         ) : (
           voiceTrace.map((entry, index) => (
             <li key={`${entry.at}-${index}`} className="flex gap-2">

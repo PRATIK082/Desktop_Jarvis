@@ -8,6 +8,159 @@ import type {
 /** "interrupt" cancels the running turn; "queued" waits for it to finish. */
 export type TurnMode = "interrupt" | "queued";
 
+/**
+ * Authoritative voice-pipeline state. Exactly one value describes what the
+ * voice stack is doing; the orb, mic button and audio meter read this instead
+ * of composing ad-hoc flags (`isRecording || micListening`), which used to
+ * leave the orb floating while no turn was ever accepted.
+ *
+ *   off          nothing is capturing or speaking
+ *   arming       mic/permission is being opened, capture has not started yet
+ *   listening    mic is open (hands-free waiting, or capture in progress)
+ *   capturing    a clip is actively being recorded
+ *   transcribing the clip is being turned into text
+ *   thinking     the turn was submitted and the model is working
+ *   speaking     JARVIS's own TTS output is audible
+ */
+export type VoiceState =
+  | "off"
+  | "arming"
+  | "listening"
+  | "capturing"
+  | "transcribing"
+  | "thinking"
+  | "speaking";
+
+/** Which pipeline owns a voice-state transition. */
+export type VoiceStateSource = "capture" | "speech";
+
+/** States where a microphone pipeline owns the voice UI. */
+export function isCaptureVoiceState(state: VoiceState): boolean {
+  return (
+    state === "arming" ||
+    state === "listening" ||
+    state === "capturing" ||
+    state === "transcribing"
+  );
+}
+
+/** States where the assistant's own output owns the voice UI. */
+export function isSpeechVoiceState(state: VoiceState): boolean {
+  return state === "speaking" || state === "thinking";
+}
+
+/** True while a microphone stream should be treated as open. */
+export function voiceStateMicOpen(state: VoiceState): boolean {
+  return state === "listening" || state === "capturing";
+}
+
+/** States the mic indicator / orb should render as "listening". */
+export function voiceStateShowsListening(state: VoiceState): boolean {
+  return isCaptureVoiceState(state);
+}
+
+/**
+ * Resolve a requested transition. The capture pipeline owns the pipeline, so
+ * it may always take the voice UI (barge-in turns "speaking" into
+ * "capturing"). The speech pipeline may start/stop speaking and thinking, but
+ * must never clobber an in-flight capture; it also may not clear a steady
+ * hands-free "listening" state (the mic is genuinely still open).
+ */
+export function resolveVoiceState(
+  current: VoiceState,
+  next: VoiceState,
+  source: VoiceStateSource,
+): VoiceState {
+  if (next === current) return current;
+  if (source === "capture") return next;
+  if (
+    current === "arming" ||
+    current === "capturing" ||
+    current === "transcribing"
+  ) {
+    return current;
+  }
+  if (next === "off" && current === "listening") return current;
+  return next;
+}
+
+/** Hard ceilings so the voice UI can never stick in a transient state. */
+export const VOICE_STATE_TIMEOUTS: Record<VoiceState, number> = {
+  off: 0,
+  // Hands-free listening is intentionally open-ended.
+  listening: 0,
+  // "speaking" is bounded by the App's speech safety net.
+  speaking: 0,
+  arming: 5_000,
+  capturing: 20_000,
+  transcribing: 60_000,
+  thinking: 90_000,
+};
+
+export type VoiceStateTimeoutAction =
+  | { kind: "none" }
+  | { kind: "off"; reason: string }
+  | { kind: "force_stop"; next: VoiceState; reason: string }
+  | {
+      kind: "error";
+      next: VoiceState;
+      code: string;
+      message: string;
+      reason: string;
+    };
+
+/**
+ * Pure timeout policy: given the current voice state and how long it has been
+ * held, decide what the watchdog must do. Never mutates anything, so it can be
+ * unit-tested without timers.
+ */
+export function voiceStateTimeout(
+  state: VoiceState,
+  enteredAtMs: number,
+  nowMs: number,
+): VoiceStateTimeoutAction {
+  const limit = VOICE_STATE_TIMEOUTS[state];
+  if (limit === 0) return { kind: "none" };
+  const heldMs = nowMs - enteredAtMs;
+  if (heldMs < limit) return { kind: "none" };
+  const reason = `state=${state} heldMs=${Math.max(0, Math.round(heldMs))}`;
+  if (state === "capturing") {
+    return { kind: "force_stop", next: "transcribing", reason };
+  }
+  if (state === "thinking") {
+    return {
+      kind: "error",
+      next: "off",
+      code: "voice_state_timeout",
+      message:
+        "JARVIS did not finish thinking within 90s. Voice turned off — try again or type.",
+      reason,
+    };
+  }
+  return { kind: "off", reason };
+}
+
+/** Debounce window for the single non-blocking voice status line. */
+export const VOICE_STATUS_DEDUPE_MS = 4_000;
+
+/**
+ * True when a new status line is worth publishing. Identical messages are
+ * always suppressed (hands-free clips reject constantly); a different message
+ * is only suppressed when it arrives within the debounce window, so a flapping
+ * loop cannot rewrite the status field on every VAD blip.
+ */
+export function shouldPublishVoiceStatus(
+  current: string | null,
+  currentAtMs: number,
+  next: string | null,
+  nowMs: number,
+): boolean {
+  if (next === current) return false;
+  if (next === null) return current !== null;
+  if (current === null) return true;
+  return nowMs - currentAtMs >= VOICE_STATUS_DEDUPE_MS;
+}
+
 /** One diagnostic hop in the voice pipeline (see store.voiceTrace). */
 export interface VoiceTraceEntry {
   /** Epoch ms when the hop happened. */
@@ -148,6 +301,31 @@ interface AssistantStore {
   setMicEnabled: (enabled: boolean) => void;
   micPermissionGranted: boolean;
   setMicPermissionGranted: (granted: boolean) => void;
+  /**
+   * Authoritative voice-pipeline state (see VoiceState). Every mic/TTS
+   * transition writes it through setVoiceState so the orb and mic button can
+   * never disagree with the real pipeline.
+   */
+  voiceState: VoiceState;
+  /** Epoch ms when voiceState was last entered (drives hard timeouts). */
+  voiceStateEnteredAt: number;
+  /** Pipeline that last wrote voiceState. */
+  voiceStateSource: VoiceStateSource | null;
+  setVoiceState: (state: VoiceState, source?: VoiceStateSource) => void;
+  /**
+   * Single, debounced, non-blocking status line for the voice pipeline
+   * ("Voice clip discarded", "Still listening…"). Hands-free never toasts.
+   */
+  voiceStatus: string | null;
+  voiceStatusAt: number;
+  setVoiceStatus: (message: string | null) => void;
+  /** Last reply handed to TTS, used by the echo-similarity guard. */
+  lastSpokenReply: string;
+  setLastSpokenReply: (text: string) => void;
+  /**
+   * Backwards-compatible mirror of "a mic stream is open". Kept in lock-step
+   * by setVoiceState; prefer reading voiceState in new code.
+   */
   micListening: boolean;
   setMicListening: (listening: boolean) => void;
   audioLevel: number;
@@ -323,6 +501,39 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
   setMicEnabled: (enabled) => set({ micEnabled: enabled }),
   micPermissionGranted: false,
   setMicPermissionGranted: (granted) => set({ micPermissionGranted: granted }),
+  voiceState: "off",
+  voiceStateEnteredAt: 0,
+  voiceStateSource: null,
+  setVoiceState: (state, source = "capture") => {
+    const prev = get();
+    const resolved = resolveVoiceState(prev.voiceState, state, source);
+    if (resolved === prev.voiceState) return;
+    set({
+      voiceState: resolved,
+      voiceStateEnteredAt: Date.now(),
+      voiceStateSource: source,
+      micListening: voiceStateMicOpen(resolved),
+    });
+  },
+  voiceStatus: null,
+  voiceStatusAt: 0,
+  setVoiceStatus: (message) => {
+    const prev = get();
+    const now = Date.now();
+    if (
+      !shouldPublishVoiceStatus(
+        prev.voiceStatus,
+        prev.voiceStatusAt,
+        message,
+        now,
+      )
+    ) {
+      return;
+    }
+    set({ voiceStatus: message, voiceStatusAt: now });
+  },
+  lastSpokenReply: "",
+  setLastSpokenReply: (text) => set({ lastSpokenReply: text }),
   micListening: false,
   setMicListening: (listening) => set({ micListening: listening }),
   audioLevel: 0,
