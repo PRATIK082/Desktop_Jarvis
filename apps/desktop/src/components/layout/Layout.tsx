@@ -613,6 +613,10 @@ export function BottomDock({
   continuousListeningRef.current = continuousListening;
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
+  const sidecarUrlRef = useRef(sidecarUrl);
+  sidecarUrlRef.current = sidecarUrl;
+  const authTokenRef = useRef(authToken);
+  authTokenRef.current = authToken;
 
   // Hands-free loop for the sidecar STT path (MediaRecorder → /v1/transcribe).
   const handsFreeStartRef = useRef<(() => void) | null>(null);
@@ -899,12 +903,17 @@ export function BottomDock({
   const startRecording = async (handsFree = false) => {
     if (mediaRecorderRef.current?.state === "recording") return;
     if (!sidecarUrl || !authToken) {
-      setLastError({
-        code: "sidecar_disconnected",
-        message: "Sidecar is not connected yet.",
-        recoverable: true,
-      });
       if (handsFree) scheduleHandsFreeRestart(2000);
+      else {
+        setLastError({
+          code: "sidecar_disconnected",
+          message: "Sidecar is not connected yet.",
+          recoverable: true,
+        });
+        setTimeout(() => {
+          useAssistantStore.getState().clearLastError();
+        }, 3000);
+      }
       return;
     }
     if (
@@ -1362,6 +1371,7 @@ export function BottomDock({
     // cannot capture our own TTS or open a second MediaRecorder.
     const watchdog = setInterval(() => {
       if (!continuousListeningRef.current || mutedRef.current) return;
+      if (!sidecarUrlRef.current || !authTokenRef.current) return;
       if (
         !handsFreeRecordingRef.current &&
         mediaRecorderRef.current?.state !== "recording" &&
