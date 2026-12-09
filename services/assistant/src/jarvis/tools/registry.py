@@ -33,6 +33,7 @@ import time
 import urllib.parse
 import urllib.request
 import webbrowser
+import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -84,6 +85,25 @@ CLOSABLE_APPLICATIONS: dict[str, str] = {
 
 # Max search results to return from search_allowed_files.
 MAX_SEARCH_RESULTS = 100
+
+# Wi-Fi: fixed netsh argv only. Model text enters as a validated single argv
+# element (never as a shell command), and success is always re-read.
+MAX_WIFI_NETWORKS = 25
+MAX_SSID_LENGTH = 64
+_SSID_ALLOWED = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
+
+# Opt-in news: a fixed allowlist, so the model can never choose a URL. The
+# fetch happens only when get_top_news is explicitly executed (no startup IO).
+NEWS_FEEDS: dict[str, str] = {
+    "general": "https://feeds.bbci.co.uk/news/rss.xml",
+    "world": "https://feeds.bbci.co.uk/news/world/rss.xml",
+    "business": "https://feeds.bbci.co.uk/news/business/rss.xml",
+    "technology": "https://feeds.bbci.co.uk/news/technology/rss.xml",
+    "science": "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml",
+    "sports": "https://feeds.bbci.co.uk/sport/rss.xml",
+}
+MAX_NEWS_ITEMS = 8
+NEWS_FETCH_TIMEOUT_S = 5.0
 
 
 ToolVerdict = Literal["done", "unverified", "failed", "ask", "started"]
@@ -199,6 +219,85 @@ def _get_clipboard() -> str:
     except (OSError, subprocess.SubprocessError):
         return ""
     return proc.stdout.rstrip("\r\n") if proc.returncode == 0 else ""
+
+
+# ── Wi-Fi helpers (Windows netsh, stdlib only) ───────────────────────────
+
+
+def _run_netsh(*args: str, timeout: float = 10.0) -> subprocess.CompletedProcess[str]:
+    """Run one fixed `netsh wlan` argv (never model-provided shell text)."""
+    return subprocess.run(  # noqa: S603 - fixed argv, shell=False
+        ["netsh", "wlan", *args],  # noqa: S607
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        creationflags=_NO_WINDOW,
+        check=False,
+    )
+
+
+def _parse_wifi_status(output: str) -> dict[str, Any]:
+    """Parse `netsh wlan show interfaces` output; never guess a connection."""
+    fields: dict[str, str] = {}
+    for line in output.splitlines():
+        if ":" not in line:
+            continue
+        key, _, value = line.partition(":")
+        key = key.strip().lower()
+        if key in {"state", "ssid", "signal", "name"} and key not in fields:
+            fields[key] = value.strip()
+    state = fields.get("state", "").lower()
+    signal = re.match(r"(\d+)", fields.get("signal", ""))
+    return {
+        "connected": state.startswith("connected"),
+        "state": state,
+        "ssid": fields.get("ssid", ""),
+        "signal_percent": int(signal.group(1)) if signal else None,
+        "interface": fields.get("name", ""),
+    }
+
+
+def _parse_visible_ssids(output: str) -> list[str]:
+    """Parse the `SSID n : name` lines from `netsh wlan show networks`."""
+    return [
+        match.group(1).strip()
+        for line in output.splitlines()
+        if (match := re.match(r"^\s*SSID\s+\d+\s*:\s*(.*)$", line, re.IGNORECASE))
+        and match.group(1).strip()
+    ]
+
+
+def _parse_saved_profiles(output: str) -> list[str]:
+    """Parse saved user profiles from `netsh wlan show profiles`."""
+    return [
+        match.group(1).strip()
+        for line in output.splitlines()
+        if (match := re.match(r"^\s*All User Profile\s*:\s*(.*)$", line, re.IGNORECASE))
+        and match.group(1).strip()
+    ]
+
+
+def _wifi_status() -> dict[str, Any] | None:
+    """Re-read WLAN state; None means netsh could not report it."""
+    try:
+        proc = _run_netsh("show", "interfaces")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0 or not re.search(r"(?im)^\s*State\s*:", proc.stdout):
+        return None
+    return _parse_wifi_status(proc.stdout)
+
+
+def _wifi_candidates() -> tuple[list[str], set[str]] | None:
+    """Return (visible SSIDs, saved profile names), or None when unavailable."""
+    try:
+        visible = _run_netsh("show", "networks")
+        profiles = _run_netsh("show", "profiles")
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if visible.returncode != 0 or profiles.returncode != 0:
+        return None
+    return _parse_visible_ssids(visible.stdout), set(_parse_saved_profiles(profiles.stdout))
 
 
 def _user32() -> Any:
@@ -1207,6 +1306,340 @@ class ShowDesktopNotification(Tool):
         )
 
 
+# ── Wi-Fi / network tools (Windows netsh, stdlib only) ───────────────────
+
+
+class GetNetworkStatus(Tool):
+    """Level 1: read the current WLAN connection state from Windows."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        del args
+        if not _IS_WINDOWS:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"connected": None},
+                error_code="unsupported_platform",
+                message="Wi-Fi status needs Windows netsh; this host cannot report it.",
+                verdict="failed",
+            )
+        status = _wifi_status()
+        if status is None:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"connected": None},
+                error_code="wlan_unavailable",
+                message="Windows could not report WLAN status (netsh/WLAN service unavailable).",
+                verdict="failed",
+            )
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result=status,
+            verdict="done",
+        )
+
+
+class ListWifiNetworks(Tool):
+    """Level 1: list visible SSIDs and which ones have a saved profile."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        del args
+        if not _IS_WINDOWS:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"networks": []},
+                error_code="unsupported_platform",
+                message="Wi-Fi scanning needs Windows netsh; this host cannot scan.",
+                verdict="failed",
+            )
+        candidates = _wifi_candidates()
+        if candidates is None:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"networks": []},
+                error_code="wlan_unavailable",
+                message="Windows could not list Wi-Fi networks (netsh/WLAN service unavailable).",
+                verdict="failed",
+            )
+        visible, saved = candidates
+        unique = list(dict.fromkeys([*visible, *saved]))
+        truncated = len(unique) > MAX_WIFI_NETWORKS
+        networks = [
+            {"ssid": ssid[:MAX_SSID_LENGTH], "saved": ssid in saved}
+            for ssid in unique[:MAX_WIFI_NETWORKS]
+        ]
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={
+                "networks": networks,
+                "count": len(networks),
+                "truncated": truncated,
+            },
+            verdict="done",
+        )
+
+
+class ConnectWifi(Tool):
+    """Level 2: connect to a visible/saved SSID, then verify by re-reading."""
+
+    def _gate(self, ssid: str) -> ToolResult | None:
+        """Return a reason result when the request must not be attempted."""
+        invalid = (
+            not ssid
+            or len(ssid) > MAX_SSID_LENGTH
+            or _SSID_ALLOWED.fullmatch(ssid) is None
+        )
+        if invalid:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"ssid": ssid[:MAX_SSID_LENGTH]},
+                error_code="invalid_ssid",
+                message=(
+                    "SSID must be non-empty, at most 64 characters, and contain only "
+                    "letters, digits, spaces, dots, dashes or underscores."
+                ),
+                verdict="failed",
+            )
+        if not _IS_WINDOWS:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"ssid": ssid},
+                error_code="unsupported_platform",
+                message="Wi-Fi connection needs Windows netsh; this host cannot connect.",
+                verdict="failed",
+            )
+        candidates = _wifi_candidates()
+        if candidates is None:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"ssid": ssid},
+                error_code="wlan_unavailable",
+                message="Windows could not check Wi-Fi networks (netsh/WLAN service unavailable).",
+                verdict="failed",
+            )
+        visible, saved = candidates
+        if ssid not in visible and ssid not in saved:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"ssid": ssid, "visible": ssid in visible, "saved": ssid in saved},
+                error_code="ssid_not_available",
+                message=(
+                    f"{ssid} is neither visible nor saved. Save its network profile "
+                    "first, then try again."
+                ),
+                verdict="ask",
+            )
+        return None
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        ssid = str(args.get("ssid", "")).strip()
+        blocked = self._gate(ssid)
+        if blocked is not None:
+            return blocked
+        # The SSID passed validation and is a single argv element — never a shell
+        # command. No model-provided text is interpolated into a script.
+        try:
+            proc = _run_netsh("connect", f"name={ssid}")
+        except (OSError, subprocess.SubprocessError) as exc:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"ssid": ssid},
+                error_code="connect_failed",
+                message=str(exc),
+                verdict="failed",
+            )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[:300]
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"ssid": ssid},
+                error_code="connect_failed",
+                message=detail or "Windows rejected the Wi-Fi connection request.",
+                verdict="failed",
+            )
+        status = _wifi_status()
+        if status is None:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"ssid": ssid, "connected": None},
+                error_code="status_unavailable",
+                message="Connection was requested but Windows status could not be re-read.",
+                verdict="unverified",
+            )
+        connected = bool(status["connected"] and status["ssid"] == ssid)
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=connected,
+            result={
+                "ssid": ssid,
+                "connected": connected,
+                "observed_ssid": status["ssid"],
+                "signal_percent": status["signal_percent"],
+            },
+            error_code=None if connected else "connection_not_verified",
+            message=None
+            if connected
+            else "netsh accepted the request, but the network is not connected.",
+            verdict="done" if connected else "failed",
+        )
+
+
+class DisconnectWifi(Tool):
+    """Level 2: disconnect, then verify by re-reading that WLAN is down."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        del args
+        if not _IS_WINDOWS:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"connected": None},
+                error_code="unsupported_platform",
+                message="Wi-Fi disconnect needs Windows netsh; this host cannot disconnect.",
+                verdict="failed",
+            )
+        try:
+            proc = _run_netsh("disconnect")
+        except (OSError, subprocess.SubprocessError) as exc:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"connected": None},
+                error_code="disconnect_failed",
+                message=str(exc),
+                verdict="failed",
+            )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[:300]
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"connected": None},
+                error_code="disconnect_failed",
+                message=detail or "Windows rejected the Wi-Fi disconnect request.",
+                verdict="failed",
+            )
+        status = _wifi_status()
+        if status is None:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"connected": None},
+                error_code="status_unavailable",
+                message="Disconnect was requested but Windows status could not be re-read.",
+                verdict="unverified",
+            )
+        connected = bool(status["connected"])
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=not connected,
+            result={"connected": connected, "ssid": status["ssid"]},
+            error_code=None if not connected else "disconnect_not_verified",
+            message=None if not connected else "Windows still reports an active Wi-Fi connection.",
+            verdict="done" if not connected else "failed",
+        )
+
+
+# ── opt-in news (fixed RSS allowlist, stdlib only) ───────────────────────
+
+
+def _xml_name(tag: str) -> str:
+    """Strip an XML namespace so RSS/Atom feeds parse the same way."""
+    return tag.rsplit("}", 1)[-1]
+
+
+def _xml_child_text(item: ET.Element, name: str) -> str:
+    for child in item:
+        if _xml_name(child.tag) == name:
+            return "".join(child.itertext()).strip()
+    return ""
+
+
+class GetTopNews(Tool):
+    """Level 1: fetch an allowlisted RSS feed, only when explicitly invoked."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        category = str(args.get("category", "general") or "general").strip().lower()
+        feed_url = NEWS_FEEDS.get(category)
+        if feed_url is None:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"items": []},
+                error_code="invalid_category",
+                message=f"category must be one of: {', '.join(NEWS_FEEDS)}",
+                verdict="failed",
+            )
+        request = urllib.request.Request(  # noqa: S310 - fixed https allowlist
+            feed_url,
+            headers={"User-Agent": "JARVIS-Desktop/0.1 (RSS reader)"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=NEWS_FETCH_TIMEOUT_S) as response:  # noqa: S310
+                payload = response.read(262144)
+        except OSError as exc:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"items": [], "category": category, "feed": feed_url},
+                error_code="network_unavailable",
+                message=f"News is offline — the RSS feed could not be reached: {exc}",
+                verdict="failed",
+            )
+        try:
+            root = ET.fromstring(payload)  # noqa: S314 - fixed allowlisted feeds only
+        except ET.ParseError as exc:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"items": [], "category": category, "feed": feed_url},
+                error_code="feed_parse_error",
+                message=f"The RSS feed returned unreadable XML: {exc}",
+                verdict="failed",
+            )
+        items: list[dict[str, str]] = []
+        default_source = urllib.parse.urlparse(feed_url).netloc
+        for element in root.iter():
+            if _xml_name(element.tag) != "item":
+                continue
+            link = _xml_child_text(element, "link")
+            if not link.startswith(("http://", "https://")):
+                link = ""
+            items.append(
+                {
+                    "title": _xml_child_text(element, "title")[:200],
+                    "link": link,
+                    "source": _xml_child_text(element, "source") or default_source,
+                    "published": _xml_child_text(element, "pubDate")[:64],
+                }
+            )
+            if len(items) >= MAX_NEWS_ITEMS:
+                break
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={
+                "items": items,
+                "count": len(items),
+                "category": category,
+                "feed": feed_url,
+            },
+            verdict="done",
+        )
+
+
 # Scheduler tools (Phase 8) — registered here as stubs with real schemas.
 
 
@@ -1673,6 +2106,84 @@ def build_default_registry() -> ToolRegistry:
         risk_level=RiskLevel.LEVEL_2,
         permission_category="scheduler:write",
         timeout_s=5.0,
+    )
+
+    # Wi-Fi / network (Windows netsh; read is opt-in, write needs approval)
+    _add(
+        GetNetworkStatus,
+        id="get_network_status",
+        description=(
+            "Report the current Wi-Fi connection: connected state, SSID, signal "
+            "strength and interface. Windows only; never guesses."
+        ),
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_1,
+        permission_category="network:read",
+        timeout_s=10.0,
+    )
+    _add(
+        ListWifiNetworks,
+        id="list_wifi_networks",
+        description="List nearby Wi-Fi SSIDs and mark which ones have a saved profile.",
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_1,
+        permission_category="network:read",
+        timeout_s=10.0,
+    )
+    _add(
+        ConnectWifi,
+        id="connect_wifi",
+        description=(
+            "Connect to a visible or saved Wi-Fi SSID; verifies the result by "
+            "re-reading Windows status. Only letters, digits, spaces, dots, "
+            "dashes and underscores are accepted."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {"ssid": {"type": "string", "maxLength": MAX_SSID_LENGTH}},
+            "required": ["ssid"],
+            "additionalProperties": False,
+        },
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category="network:write",
+        timeout_s=15.0,
+    )
+    _add(
+        DisconnectWifi,
+        id="disconnect_wifi",
+        description="Disconnect from Wi-Fi; verifies the result by re-reading status.",
+        input_schema={"type": "object", "properties": {}, "additionalProperties": False},
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category="network:write",
+        timeout_s=15.0,
+    )
+    # Opt-in news: no fetch happens until a caller explicitly executes this tool.
+    _add(
+        GetTopNews,
+        id="get_top_news",
+        description=(
+            "Fetch the latest headlines from a fixed allowlisted RSS feed. "
+            "Only runs when explicitly invoked; no background or startup network calls."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "category": {
+                    "type": "string",
+                    "enum": list(NEWS_FEEDS),
+                    "description": "Fixed feed category; arbitrary URLs are not accepted",
+                }
+            },
+            "additionalProperties": False,
+        },
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_1,
+        permission_category="network:read",
+        timeout_s=NEWS_FETCH_TIMEOUT_S,
     )
 
     return registry
