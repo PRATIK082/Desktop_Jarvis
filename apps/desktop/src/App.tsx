@@ -71,6 +71,8 @@ export default function App() {
   }, []);
 
   const [inputValue, setInputValue] = useState("");
+  const inputValueRef = useRef(inputValue);
+  inputValueRef.current = inputValue;
 
   // Values used inside the websocket handlers. They change often, so they are
   // read through refs: depending on them directly would close the socket
@@ -458,7 +460,7 @@ export default function App() {
 
   const handleSend = useCallback(
     async (textOverride?: string) => {
-      const text = (textOverride ?? inputValue).trim();
+      const text = (textOverride ?? inputValueRef.current).trim();
       if (!text) return;
       // Barge-in: stop any ongoing speech before sending.
       speechRef.current.stopSpeech();
@@ -466,7 +468,7 @@ export default function App() {
       setCurrentTurnId(turnId);
       setStreamingText("");
       setLiveTranscript(text);
-      setInputValue("");
+      if (textOverride === undefined) setInputValue("");
       // Prefer the streaming WebSocket path: exactly one turn, events arrive
       // live. The REST call below is only a fallback when the socket is down.
       if (wsRef.current?.readyState === WebSocket.OPEN) {
@@ -550,7 +552,6 @@ export default function App() {
       }
     },
     [
-      inputValue,
       sidecarUrl,
       authToken,
       selectedModel,

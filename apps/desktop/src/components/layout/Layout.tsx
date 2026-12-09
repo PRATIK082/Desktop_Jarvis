@@ -124,10 +124,67 @@ export function TelemetryHeader({
     micEnabled,
     micPermissionGranted,
     audioLevel,
+    inputDeviceId,
+    setAudioLevel,
+    reducedMotion,
   } = useAssistantStore();
 
   const level = Math.round(Math.min(1, Math.max(0, audioLevel)) * 100);
   const micReady = micPermissionGranted && micEnabled;
+
+  // Real microphone level: AnalyserNode RMS pushed to store.audioLevel.
+  useEffect(() => {
+    if (!micPermissionGranted || !micEnabled) {
+      setAudioLevel(0);
+      return;
+    }
+    let stopped = false;
+    let rafId = 0;
+    let stream: MediaStream | null = null;
+    let ctx: AudioContext | null = null;
+    const teardown = () => {
+      stopped = true;
+      cancelAnimationFrame(rafId);
+      stream?.getTracks().forEach((t) => t.stop());
+      stream = null;
+      void ctx?.close().catch(() => undefined);
+      ctx = null;
+    };
+    const constraints: MediaStreamConstraints = {
+      audio: inputDeviceId ? { deviceId: { exact: inputDeviceId } } : true,
+    };
+    navigator.mediaDevices?.getUserMedia(constraints)
+      .then((s) => {
+        if (stopped) {
+          s.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        stream = s;
+        ctx = new AudioContext();
+        const src = ctx.createMediaStreamSource(s);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 1024;
+        src.connect(analyser);
+        const buf = new Uint8Array(analyser.fftSize);
+        let smoothed = 0;
+        const tick = () => {
+          if (stopped) return;
+          analyser.getByteTimeDomainData(buf);
+          let sum = 0;
+          for (let i = 0; i < buf.length; i++) {
+            const v = (buf[i] - 128) / 128;
+            sum += v * v;
+          }
+          const rms = Math.min(1, Math.sqrt(sum / buf.length) * 2.2);
+          smoothed = smoothed * 0.65 + rms * 0.35;
+          setAudioLevel(Number(smoothed.toFixed(3)));
+          rafId = requestAnimationFrame(tick);
+        };
+        tick();
+      })
+      .catch(() => setAudioLevel(0));
+    return teardown;
+  }, [micPermissionGranted, micEnabled, inputDeviceId, setAudioLevel]);
 
   return (
     <header
@@ -139,6 +196,22 @@ export function TelemetryHeader({
           {title}
         </h1>
         <p className="text-xs text-surface-panel">{subtitle}</p>
+        <div className="mt-2 flex items-center gap-2" aria-label="Live voice">
+          <span
+            className="inline-block w-3 h-3 rounded-full bg-accent-cyan"
+            style={{
+              transform: `scale(${(1 + audioLevel * 0.8).toFixed(2)})`,
+              boxShadow: `0 0 ${Math.round(8 + audioLevel * 20)}px rgb(var(--accent) / ${(
+                0.3 +
+                audioLevel * 0.5
+              ).toFixed(2)})`,
+              animation: reducedMotion ? "none" : "pulse 1.2s ease-in-out infinite",
+            }}
+          />
+          <span className="text-[10px] text-surface-panel">
+            voice {Math.round(audioLevel * 100)}%
+          </span>
+        </div>
         <div
           className="mt-2 h-1 w-full max-w-xs overflow-hidden rounded bg-surface-deep"
           role="meter"
@@ -224,7 +297,8 @@ export function BottomDock({
     state === "recording" || state === "transcribing" || state === "speaking";
 
   const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Enter") {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
       onSendMessage();
     }
   };
@@ -588,7 +662,7 @@ export function BottomDock({
           if (!res.ok) throw new Error(`transcribe HTTP ${res.status}`);
           const data = await res.json();
           const text = typeof data.text === "string" ? data.text.trim() : "";
-          if (text) {
+          if (text && text.length >= 3) {
             // Hands-free always submits; dictation only applies to push-to-talk.
             if (dictationMode && !handsFree) {
               onInputChange(text);
@@ -802,6 +876,8 @@ export function BottomDock({
               const text = accumulatedRef.current.trim();
               accumulatedRef.current = "";
               if (!text) return;
+              // Ignore phantom short transcripts (noise, single chars).
+              if (text.length < 3) return;
               // Voice commands.
               const lower = text.toLowerCase();
               if (/\bmute\b/.test(lower) && !/\bunmute\b/.test(lower)) {
@@ -1299,11 +1375,21 @@ export function RightPanel() {
 }
 
 export function HomeDashboard() {
-  const { state, ollamaHealthy, micEnabled, micPermissionGranted } =
+  const { state, ollamaHealthy, micEnabled, micPermissionGranted, audioLevel, reducedMotion } =
     useAssistantStore();
 
   return (
     <div className="p-6 space-y-6">
+      <style>{`
+        @keyframes jarvis-voice-float {
+          0%, 100% { transform: translateY(0); }
+          50% { transform: translateY(-8px); }
+        }
+        @keyframes jarvis-bar-bounce {
+          0%, 100% { transform: scaleY(0.35); }
+          50% { transform: scaleY(1); }
+        }
+      `}</style>
       <div>
         <h1 className="text-2xl font-bold text-light">Home</h1>
         <p className="text-surface-panel">
@@ -1311,8 +1397,11 @@ export function HomeDashboard() {
         </p>
       </div>
 
-      <div className="hud-panel flex items-center justify-center py-6">
-        <VoiceOrb />
+      <div className="hud-panel flex flex-col items-center justify-center py-6 gap-4">
+        <div style={{ animation: reducedMotion ? "none" : "jarvis-voice-float 2.4s ease-in-out infinite" }}>
+          <VoiceOrb />
+        </div>
+        <LiveVoiceWave audioLevel={audioLevel} reducedMotion={reducedMotion} />
       </div>
 
       <Card padding="lg">
@@ -1408,6 +1497,45 @@ export function HomeDashboard() {
           <li>"Search my knowledge base for project notes"</li>
         </ul>
       </div>
+    </div>
+  );
+}
+
+function LiveVoiceWave({
+  audioLevel,
+  reducedMotion,
+}: {
+  audioLevel: number;
+  reducedMotion: boolean;
+}) {
+  const bars = 12;
+  return (
+    <div
+      className="flex items-end justify-center gap-1 h-12"
+      aria-label="Live voice level"
+      role="meter"
+      aria-valuenow={Math.round(audioLevel * 100)}
+      aria-valuemin={0}
+      aria-valuemax={100}
+    >
+      {Array.from({ length: bars }).map((_, i) => {
+        const phase = (i / bars) * Math.PI * 2;
+        const h = Math.max(4, Math.round(4 + audioLevel * 44 * (0.5 + 0.5 * Math.sin(phase + audioLevel * 4))));
+        return (
+          <span
+            key={i}
+            className="wave-bar w-1.5 rounded-full bg-accent-cyan/80"
+            style={{
+              height: `${h}px`,
+              animation: reducedMotion
+                ? "none"
+                : `jarvis-bar-bounce ${0.6 + (i % 3) * 0.15}s ease-in-out infinite`,
+              animationDelay: `${i * 0.05}s`,
+              opacity: 0.4 + audioLevel * 0.6,
+            }}
+          />
+        );
+      })}
     </div>
   );
 }

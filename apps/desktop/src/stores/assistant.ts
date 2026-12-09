@@ -252,7 +252,8 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
   micListening: false,
   setMicListening: (listening) => set({ micListening: listening }),
   audioLevel: 0,
-  setAudioLevel: (level) => set({ audioLevel: level }),
+  setAudioLevel: (level) =>
+    set({ audioLevel: Math.min(1, Math.max(0, level)) }),
   inputDeviceId: ((): string | null => {
     try {
       return window.localStorage.getItem("jarvis.inputDeviceId");
