@@ -71,6 +71,18 @@ npm run dev:tauri
 
 Or on Windows, double-click `start.bat` (auto-cleans stale processes first).
 
+If the app is already running, or a stale sidecar is keeping old settings,
+double-click `restart.bat`. It stops every JARVIS window and orphan sidecar —
+including a bare `python main.py` the built-in cleanup can miss — then launches
+a fresh instance. Other Python apps and MCP servers are never touched. Preview
+without killing anything:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts\restart-jarvis.ps1 -DryRun
+```
+
+Use `-KillOnly` to stop stale processes without launching the app.
+
 ## Using as a voice-to-text converter
 
 1. Open **Settings → Voice** and enable **Dictation mode**.
