@@ -5,10 +5,13 @@ and the end-to-end pipeline using deterministic mock providers.
 """
 
 import asyncio
+import io
+import wave
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from typing import Any
 
+import httpx
 import pytest
 
 import jarvis.audio.devices as devmod
@@ -611,6 +614,92 @@ def test_meets_uncertain_floor_thresholds() -> None:
     assert provmod._meets_uncertain_floor("please turn it down") is True
     assert provmod._meets_uncertain_floor("okay bye") is False
     assert provmod._meets_uncertain_floor("ahhhhhhh") is False
+
+
+# ── Ollama audio STT (lfm3-audio) ──────────────────────────────────────
+
+def test_ollama_audio_stt_uses_openai_transcriptions_endpoint() -> None:
+    """lfm3-audio is transcribed through Ollama's OpenAI-compatible endpoint."""
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["body"] = request.content.decode("utf-8", "ignore")
+        return httpx.Response(200, json={"text": "open the browser please"})
+
+    stt = provmod.OllamaAudioSTT(
+        model_name="lfm3-audio:latest",
+        base_url="http://127.0.0.1:11434",
+        transport=httpx.MockTransport(handler),
+    )
+    out = asyncio.run(stt.transcribe_audio(b"fake-webm-bytes", suffix=".webm"))
+    assert out == "open the browser please"
+    assert seen["url"] == "http://127.0.0.1:11434/v1/audio/transcriptions"
+    # Multipart form carries the model id and the audio payload.
+    assert "lfm3-audio:latest" in seen["body"]
+    assert "fake-webm-bytes" in seen["body"]
+
+
+def test_ollama_audio_stt_returns_empty_when_the_server_fails() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": "boom"})
+
+    stt = provmod.OllamaAudioSTT(
+        model_name="lfm3-audio:latest",
+        base_url="http://127.0.0.1:11434",
+        transport=httpx.MockTransport(handler),
+    )
+    assert asyncio.run(stt.transcribe_audio(b"audio", suffix=".webm")) == ""
+
+
+def test_ollama_audio_stt_drops_degenerate_repeats() -> None:
+    """A pure tone decodes as one repeated character; that is not speech."""
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"text": "o" * 80})
+
+    stt = provmod.OllamaAudioSTT(
+        model_name="lfm3-audio:latest",
+        base_url="http://127.0.0.1:11434",
+        transport=httpx.MockTransport(handler),
+    )
+    assert asyncio.run(stt.transcribe_audio(b"audio", suffix=".webm")) == ""
+
+
+def test_resilient_stt_falls_back_when_primary_yields_nothing() -> None:
+    """Voice must keep working when the preferred model is unavailable."""
+    class _Empty:
+        async def transcribe_audio(self, audio: bytes, suffix: str = ".webm") -> str:
+            return ""
+
+    class _Good:
+        async def transcribe_audio(self, audio: bytes, suffix: str = ".webm") -> str:
+            return "turn on the lights"
+
+    stt = provmod.ResilientSTT([_Empty(), _Good()])
+    assert asyncio.run(stt.transcribe_audio(b"audio")) == "turn on the lights"
+
+
+def test_ollama_audio_warmup_clip_is_long_enough_to_load_the_model() -> None:
+    """Ollama rejects sub-second audio with HTTP 400, which left the model
+    unloaded (an empty ``ollama ps``). The warm-up clip must be accepted."""
+    with wave.open(io.BytesIO(provmod._WARMUP_WAV), "rb") as clip:
+        seconds = clip.getnframes() / clip.getframerate()
+    assert seconds >= 1.0
+    assert provmod._WARMUP_WAV[:4] == b"RIFF"
+
+
+def test_ollama_audio_warmup_reports_false_when_the_clip_is_rejected() -> None:
+    """A rejected warm-up must not claim the model is loaded."""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": "audio too short"})
+
+    stt = provmod.OllamaAudioSTT(
+        model_name="lfm3-audio:latest",
+        base_url="http://127.0.0.1:11434",
+        transport=httpx.MockTransport(handler),
+    )
+    assert asyncio.run(stt.warm_up()) is False
 
 
 def test_quiet_real_speech_passes_audible_energy_gate() -> None:

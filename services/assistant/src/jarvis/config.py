@@ -64,7 +64,20 @@ class Settings(BaseSettings):
 
     # STT / TTS provider selection (E2: real local providers are the default;
     # both degrade gracefully when their package/model is not installed)
-    stt_provider: str = Field("faster_whisper", description="STT provider: faster_whisper or mock")
+    stt_provider: str = Field(
+        "auto",
+        description=(
+            "STT provider: auto (Ollama audio model, then faster-whisper), "
+            "ollama_audio, faster_whisper or mock"
+        ),
+    )
+    ollama_audio_model: str = Field(
+        "lfm3-audio:latest",
+        description="Ollama audio model used when stt_provider is ollama_audio/auto",
+    )
+    ollama_audio_timeout_s: float = Field(
+        60.0, description="Timeout for one Ollama audio transcription request"
+    )
     stt_model: str = Field(
         "small.en", description="faster-whisper model size (tiny/base/small/medium)"
     )

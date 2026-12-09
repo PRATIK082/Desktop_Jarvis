@@ -33,7 +33,7 @@ from typing import Any
 import jarvis.audio.providers as provmod
 from jarvis.audio.buffer import BoundedAudioBuffer
 from jarvis.audio.devices import AudioDeviceManager
-from jarvis.audio.providers import FasterWhisperSTT, PiperTTS
+from jarvis.audio.providers import PiperTTS, build_stt
 from jarvis.audio.vad import VoiceActivityDetector
 from jarvis.audio.wake_word import OpenWakeWordProvider
 from jarvis.config import settings
@@ -44,7 +44,6 @@ from jarvis.orchestration.events import (
     TranscriptEvent,
 )
 from jarvis.providers.base import (
-    MockSTTProvider,
     MockTTSProvider,
     MockWakeWordProvider,
 )
@@ -99,9 +98,8 @@ class VoicePipeline:
     # ── provider defaults ------------------------------------------------
 
     def _default_stt(self) -> Any:
-        if settings.stt_provider == "faster_whisper":
-            return FasterWhisperSTT(model_name=settings.stt_model)
-        return MockSTTProvider()
+        # Shared factory: keeps the API path and the pipeline on one rule.
+        return build_stt()
 
     def _default_tts(self) -> Any:
         if settings.tts_provider == "piper":

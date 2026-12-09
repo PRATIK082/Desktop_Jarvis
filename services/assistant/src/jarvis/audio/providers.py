@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import io
+import math
 import os
 import re
 import tempfile
+import wave
+from array import array
 from collections.abc import AsyncIterator
 from typing import Any
 
@@ -35,6 +38,8 @@ try:
     import piper as _piper  # type: ignore[import-not-found]
 except ImportError:  # pragma: no cover — piper optional
     _piper = None  # type: ignore[assignment]
+
+import httpx
 
 from jarvis.config import settings
 from jarvis.telemetry.logger import log_event
@@ -78,6 +83,10 @@ _GIBBERISH_MIN_CHARS = 3
 _GIBBERISH_MAX_DISTINCT_CHARS = 2
 # Phrase-repeat window (2..6 words) inside a single sentence.
 _REPEAT_PHRASE_MAX_WORDS = 6
+# HTTP status the Ollama audio endpoints must return to count as success.
+_HTTP_OK = 200
+# Ollama rejects audio it cannot process (typically sub-second clips).
+_HTTP_BAD_REQUEST = 400
 
 # Boilerplate Whisper invents on silence/noise. Rejected on the lenient
 # fallback pass and on short clips, where real speech cannot be that terse.
@@ -217,7 +226,7 @@ class FasterWhisperSTT:
             log_event(
                 "jarvis.audio.providers",
                 "faster_whisper_load_failed",
-                level="warn",
+                level="warning",
                 details={"error": str(exc)},
             )
             self._model = None
@@ -297,7 +306,7 @@ class FasterWhisperSTT:
                 log_event(
                     "jarvis.audio.providers",
                     "faster_whisper_transcribe_failed",
-                    level="warn",
+                    level="warning",
                     details={"error": "no audio samples decoded", "path": path},
                 )
                 return ""
@@ -314,7 +323,7 @@ class FasterWhisperSTT:
             log_event(
                 "jarvis.audio.providers",
                 "faster_whisper_transcribe_failed",
-                level="warn",
+                level="warning",
                 details={"error": str(exc)},
             )
             return ""
@@ -342,7 +351,7 @@ class FasterWhisperSTT:
             log_event(
                 "jarvis.audio.providers",
                 "audio_decode_failed",
-                level="warn",
+                level="warning",
                 details={"error": str(exc)},
             )
             return None
@@ -466,6 +475,248 @@ class FasterWhisperSTT:
         return False
 
 
+def _looks_degenerate(text: str) -> bool:
+    """True for a single character repeated many times (a tone, not speech)."""
+    norm = _normalize_transcript(text)
+    if not norm:
+        return True
+    words = norm.split()
+    return (
+        len(words) == 1
+        and len(words[0]) > _GIBBERISH_MIN_CHARS
+        and len(set(words[0])) <= _GIBBERISH_MAX_DISTINCT_CHARS
+    )
+
+
+class OllamaAudioSTT:
+    """STT backed by an Ollama audio model (for example ``lfm3-audio``).
+
+    Ollama serves models with the ``audio`` capability through an
+    OpenAI-compatible ``/v1/audio/transcriptions`` endpoint. Running STT
+    through the model server keeps a single local model process, uses the
+    GPU, and therefore shows up in the OS task manager — faster-whisper runs
+    on CPU by design and never appears there.
+    """
+
+    def __init__(
+        self,
+        model_name: str | None = None,
+        base_url: str | None = None,
+        timeout_s: float | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.model_name = model_name or settings.ollama_audio_model
+        self.base_url = (base_url or settings.ollama_base_url).rstrip("/")
+        self.timeout_s = timeout_s or settings.ollama_audio_timeout_s
+        self._client = httpx.AsyncClient(
+            base_url=self.base_url,
+            timeout=self.timeout_s,
+            transport=transport,
+        )
+
+    @property
+    def available(self) -> bool:
+        """Always true: availability is decided per request by the server."""
+        return True
+
+    async def health(self) -> bool:
+        """True when the Ollama server answers and lists the audio model."""
+        try:
+            resp = await self._client.get("/api/tags", timeout=3.0)
+            if resp.status_code != _HTTP_OK:
+                return False
+            payload = resp.json()
+        except Exception:  # noqa: BLE001 — health must never raise
+            return False
+        names = {
+            str(item.get("name", ""))
+            for item in payload.get("models", [])
+            if isinstance(item, dict)
+        }
+        return self.model_name in names
+
+    async def warm_up(self) -> bool:
+        """Load the model into memory so the first real utterance is fast.
+
+        Returns True only when the server actually accepted a clip: anything
+        shorter than ~1s is rejected with HTTP 400 and would leave the model
+        unloaded (which is why an idle ``ollama ps`` looked empty).
+        """
+        try:
+            resp = await self._client.post(
+                "/v1/audio/transcriptions",
+                data={"model": self.model_name},
+                files={"file": ("warmup.wav", _WARMUP_WAV, "audio/wav")},
+            )
+        except Exception:  # noqa: BLE001 — warm-up is best effort
+            return False
+        return resp.status_code == _HTTP_OK
+
+    async def transcribe_stream(self, audio_chunks: AsyncIterator[bytes]) -> AsyncIterator[str]:
+        """Buffer streaming chunks and yield one transcript for the utterance."""
+        buffer = [chunk async for chunk in audio_chunks]
+        if not buffer:
+            return
+        text = await self.transcribe_audio(b"".join(buffer))
+        if text.strip():
+            yield text
+
+    async def transcribe_audio(self, audio: bytes, suffix: str = ".webm") -> str:
+        """Transcribe a complete audio blob through Ollama.
+
+        Returns an empty string on any failure so the caller can fall back
+        to another provider instead of failing the whole turn.
+        """
+        if not audio:
+            return ""
+        mime = "audio/wav" if suffix == ".wav" else "application/octet-stream"
+        try:
+            resp = await self._client.post(
+                "/v1/audio/transcriptions",
+                data={"model": self.model_name},
+                files={"file": (f"audio{suffix}", audio, mime)},
+            )
+        except Exception as exc:  # noqa: BLE001 — provider failure is non-fatal
+            log_event(
+                "jarvis.audio.providers",
+                "ollama_audio_request_failed",
+                level="warning",
+                details={"error": str(exc)},
+            )
+            return ""
+        if resp.status_code != _HTTP_OK:
+            # 400 means the server rejected the audio itself (e.g. a clip
+            # shorter than ~1 s) — a normal condition, not a fault.
+            if resp.status_code == _HTTP_BAD_REQUEST:
+                log_event(
+                    "jarvis.audio.providers",
+                    "ollama_audio_clip_rejected",
+                    level="info",
+                    details={"status": resp.status_code, "bytes": len(audio)},
+                )
+            else:
+                log_event(
+                    "jarvis.audio.providers",
+                    "ollama_audio_http_error",
+                    level="warning",
+                    details={"status": resp.status_code},
+                )
+            return ""
+        try:
+            payload = resp.json()
+        except Exception:  # noqa: BLE001 — malformed body is non-fatal
+            return ""
+        text = payload.get("text") if isinstance(payload, dict) else None
+        text = str(text or "").strip()
+        if _looks_degenerate(text):
+            log_event(
+                "jarvis.audio.providers",
+                "ollama_audio_degenerate",
+                level="info",
+                details={"chars": len(text)},
+            )
+            return ""
+        log_event(
+            "jarvis.audio.providers",
+            "ollama_audio_transcribed",
+            level="info",
+            details={"chars": len(text), "model": self.model_name},
+        )
+        return text
+
+
+class ResilientSTT:
+    """Try providers in order; the first non-empty transcript wins.
+
+    Voice must never stop working because the preferred model is missing or
+    its server is down, so a failed/empty result silently falls through to
+    the next provider.
+    """
+
+    def __init__(self, providers: list[Any]) -> None:
+        self._providers = [p for p in providers if p is not None]
+
+    @property
+    def available(self) -> bool:
+        return any(getattr(p, "available", True) for p in self._providers)
+
+    async def warm_up(self) -> bool:
+        ready = False
+        for provider in self._providers:
+            warm = getattr(provider, "warm_up", None)
+            if warm is None:
+                continue
+            try:
+                ready = bool(await warm()) or ready
+            except Exception:  # noqa: BLE001, S112 — warm-up must never raise
+                continue
+        return ready
+
+    async def transcribe_stream(self, audio_chunks: AsyncIterator[bytes]) -> AsyncIterator[str]:
+        buffer = [chunk async for chunk in audio_chunks]
+        if not buffer:
+            return
+        audio = b"".join(buffer)
+        text = await self.transcribe_audio(audio)
+        if text.strip():
+            yield text
+
+    async def transcribe_audio(self, audio: bytes, suffix: str = ".webm") -> str:
+        for provider in self._providers:
+            try:
+                # Providers expose an async ``transcribe_audio``.
+                text = await provider.transcribe_audio(audio, suffix=suffix)
+            except Exception:  # noqa: BLE001, S112 — fall through to the next provider
+                continue
+            if text and str(text).strip():
+                return str(text)
+        return ""
+
+
+# ~1.2 s of a quiet 200 Hz tone. Long enough for Ollama's audio endpoint to
+# accept it (sub-second clips are rejected with HTTP 400) so a warm-up really
+# loads the model into memory instead of silently doing nothing.
+def _tone_wav(seconds: float = 1.2, rate: int = 16000, freq: float = 200.0) -> bytes:
+    frames = array(
+        "h",
+        (
+            int(0.2 * 32767 * math.sin(2 * math.pi * freq * i / rate))
+            for i in range(int(seconds * rate))
+        ),
+    )
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as handle:
+        handle.setnchannels(1)
+        handle.setsampwidth(2)
+        handle.setframerate(rate)
+        handle.writeframes(frames.tobytes())
+    return buf.getvalue()
+
+
+_WARMUP_WAV = _tone_wav()
+
+
+def build_stt(provider: str | None = None) -> Any:
+    """Construct the configured STT provider.
+
+    ``auto`` prefers the Ollama audio model (GPU, same server as chat) and
+    falls back to faster-whisper (CPU) so voice keeps working when Ollama is
+    down or the audio model is not pulled.
+    """
+    name = (provider or settings.stt_provider or "auto").strip().lower()
+    if name == "mock":
+        from jarvis.providers.base import MockSTTProvider  # noqa: PLC0415
+
+        return MockSTTProvider()
+    ollama = OllamaAudioSTT()
+    if name == "ollama_audio":
+        return ollama
+    whisper = FasterWhisperSTT(model_name=settings.stt_model)
+    if name == "faster_whisper":
+        return whisper
+    return ResilientSTT([ollama, whisper])
+
+
 class PiperTTS:
     """TTS using Piper (local neural text-to-speech).
 
@@ -505,7 +756,7 @@ class PiperTTS:
             log_event(
                 "jarvis.audio.providers",
                 "piper_voice_load_failed",
-                level="warn",
+                level="warning",
                 details={"error": str(exc)},
             )
             self._voice = None
@@ -540,7 +791,7 @@ class PiperTTS:
             log_event(
                 "jarvis.audio.providers",
                 "piper_synthesize_failed",
-                level="warn",
+                level="warning",
                 details={"error": str(exc)},
             )
         return b""

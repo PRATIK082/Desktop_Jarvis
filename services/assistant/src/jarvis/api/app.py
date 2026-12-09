@@ -138,9 +138,9 @@ def _get_stt() -> object | None:
     global _stt_provider  # noqa: PLW0603 — module-level singleton
     if _stt_provider is None:
         try:
-            from jarvis.audio.providers import FasterWhisperSTT  # noqa: PLC0415
+            from jarvis.audio.providers import build_stt  # noqa: PLC0415
 
-            _stt_provider = FasterWhisperSTT(model_name=settings.stt_model)
+            _stt_provider = build_stt()
         except Exception:  # noqa: BLE001 — STT is optional
             _stt_provider = None
     return _stt_provider
