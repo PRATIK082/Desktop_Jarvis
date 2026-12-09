@@ -149,6 +149,12 @@ export function isEchoUnsafe(nowMs: number = Date.now()): boolean {
   const { speechSettledAt, speechCancelled } = useAssistantStore.getState();
   const settledRecently =
     speechSettledAt > 0 && nowMs - speechSettledAt < SPEECH_SETTLE_COOLDOWN_MS;
+  // Chrome leaves speechSynthesis.speaking stuck true after cancel(). Once
+  // speech has been settled for longer than the cooldown, treat the synth as
+  // stuck and unblock the mic instead of waiting forever.
+  const stuckSettled =
+    speechSettledAt > 0 && nowMs - speechSettledAt > 5000;
+  if (stuckSettled) return false;
   // A busy synth is unsafe unless a cancel has already settled it. A fresh
   // speech start resets the settle timestamp to 0, so it re-blocks even when
   // the previous utterance had been cancelled.

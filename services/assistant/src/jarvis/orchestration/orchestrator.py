@@ -113,7 +113,10 @@ CATEGORY_UNSUPPORTED = "unsupported_or_unsafe"
 DEFAULT_MAX_TOOL_ITERATIONS = 3
 # Bounds keep a stalled local model from tying up the next voice turn.
 TOOL_PROPOSAL_TIMEOUT_S = 15.0
-TOKEN_TIMEOUT_S = 30.0
+# Generous first-token window: large local models can take 60-120s to emit
+# the first token. A 30s window cancelled every turn before a reply arrived,
+# which is why the UI showed "no response" even though transcription worked.
+TOKEN_TIMEOUT_S = 120.0
 
 # Recognize only genuine requests, not bare keywords in chatter: "next time",
 # "open source" and "this file" used to start a silent multi-round tool chain.

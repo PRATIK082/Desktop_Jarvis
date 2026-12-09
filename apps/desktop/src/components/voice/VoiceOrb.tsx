@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import { useAssistantStore } from "../../stores/assistant";
 import { Badge } from "../common/Badge";
 
@@ -15,6 +16,21 @@ export function VoiceOrb({ className = "" }: VoiceOrbProps) {
   const isSpeaking = state === "speaking";
   const isThinking = state === "thinking" || state === "proposing_action";
   const isError = state === "error";
+
+  // Elapsed-time counter while thinking, so the user sees progress even when
+  // the model takes 30-120s to emit the first token.
+  const [thinkingElapsed, setThinkingElapsed] = useState(0);
+  useEffect(() => {
+    if (!isThinking) {
+      setThinkingElapsed(0);
+      return;
+    }
+    const start = Date.now();
+    const id = setInterval(() => {
+      setThinkingElapsed(Math.floor((Date.now() - start) / 1000));
+    }, 500);
+    return () => clearInterval(id);
+  }, [isThinking]);
 
   // Base size scales with audio level when listening; scale + glow follow
   // the live level while speaking. Sizes go through inline style because
@@ -96,8 +112,16 @@ export function VoiceOrb({ className = "" }: VoiceOrbProps) {
           {state
             .replace(/_/g, " ")
             .replace(/\b\w/g, (c: string) => c.toUpperCase())}
+          {isThinking && thinkingElapsed > 0
+            ? ` · ${thinkingElapsed}s`
+            : ""}
         </Badge>
       </div>
+      {isThinking && (
+        <p className="text-xs text-status-idle">
+          Generating reply… (large models can take 30-120s)
+        </p>
+      )}
       {!micEnabled && (
         <p className="text-xs text-status-idle">Microphone disabled</p>
       )}
