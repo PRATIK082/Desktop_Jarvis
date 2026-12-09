@@ -665,6 +665,16 @@ function isListeningState(state: string): boolean {
 export const HANDS_FREE_AUTO_SUBMIT_MODE: TurnMode = "queued";
 
 /**
+ * Hands-free listening always runs on the local sidecar path
+ * (MediaRecorder → /v1/transcribe), which works fully offline. Browser
+ * SpeechRecognition needs internet: with it enabled the local loop was
+ * disabled entirely and hands-free did nothing except show the
+ * "browser voice recognition lost its connection" error. Browser recognition
+ * stays available for the explicit push-to-talk button only.
+ */
+export const BROWSER_STT_DRIVES_HANDS_FREE = false;
+
+/**
  * What a finished recording should do:
  *   send   → submit the transcript as a turn immediately
  *   insert → fill the composer so the user can review/edit before sending
@@ -1565,7 +1575,12 @@ export function BottomDock({
   const continuousRetryDelayRef = useRef(250);
 
   useEffect(() => {
-    if (!continuousListening || muted || !browserSttEnabled) {
+    if (
+      !BROWSER_STT_DRIVES_HANDS_FREE ||
+      !continuousListening ||
+      muted ||
+      !browserSttEnabled
+    ) {
       if (continuousRecRef.current) {
         try {
           continuousRecRef.current.stop?.();
@@ -1794,8 +1809,10 @@ export function BottomDock({
   }, [continuousListening, muted, browserSttEnabled]);
 
   // Hands-free loop for the sidecar STT path (MediaRecorder → /v1/transcribe).
+  // This is the only hands-free engine: it is local, so it works offline and
+  // does not depend on the browser-recognition setting.
   useEffect(() => {
-    if (!continuousListening || muted || browserSttEnabled) {
+    if (!continuousListening || muted) {
       setVoiceState("off", "capture");
       return;
     }
@@ -1858,7 +1875,7 @@ export function BottomDock({
     // more (full duplex), only barge-in is armed as a fallback.
     if (continuousListening && isSpeakingRef.current) {
       startBargeInMonitor();
-    } else if (continuousListening && !browserSttEnabled) {
+    } else if (continuousListening) {
       scheduleHandsFreeRestart(400);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps

@@ -3,6 +3,7 @@ import { useAssistantStore } from "@/stores/assistant";
 import {
   BARGE_IN_FRAMES,
   BARGE_IN_RMS,
+  BROWSER_STT_DRIVES_HANDS_FREE,
   ECHO_STUCK_BUSY_MS,
   HANDS_FREE_AUTO_SUBMIT_MODE,
   HANDS_FREE_MAX_PARK_RETRIES,
@@ -397,5 +398,14 @@ describe("hands-free kick picks the right action", () => {
     expect(handsFreeKickAction({ recording: true, speaking: false })).toBe(
       "retry",
     );
+  });
+});
+
+describe("hands-free never depends on browser speech recognition", () => {
+  it("runs the local sidecar path even when browser STT is enabled", () => {
+    // With browser STT enabled the local hands-free loop used to be disabled
+    // entirely, so hands-free captured nothing and only showed
+    // "browser voice recognition lost its connection" while offline.
+    expect(BROWSER_STT_DRIVES_HANDS_FREE).toBe(false);
   });
 });
