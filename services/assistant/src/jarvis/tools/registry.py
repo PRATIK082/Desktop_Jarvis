@@ -785,6 +785,11 @@ class GetClipboardText(Tool):
 def _expected_process_name(command: str) -> str | None:
     """Best-effort process image name to verify a launch via psutil."""
     low = command.strip().lower()
+    # Shell URI handlers (ms-settings:, ms-clock:, ...) are launched through a
+    # broker whose process name is not dependable, so there is nothing honest
+    # to poll for. The command was still accepted by the shell.
+    if low.endswith(":"):
+        return None
     mapping = {
         "chrome": "chrome.exe",
         "msedge": "msedge.exe",
@@ -834,11 +839,12 @@ class OpenApplication(Tool):
                 error_code="launch_failed",
                 message=str(exc),
             )
-        # Verify the process actually started (best-effort, within 2s).
+        # Verify the process actually started (best-effort, within 5s: a cold
+        # Chrome/Excel start regularly takes longer than the old 2s window).
         expected = _expected_process_name(command)
         verified = False
         if expected is not None:
-            deadline = time.monotonic() + 2.0
+            deadline = time.monotonic() + 5.0
             while time.monotonic() < deadline:
                 try:
                     if any(
@@ -856,6 +862,17 @@ class OpenApplication(Tool):
                 ok=True,
                 result={"name": name, "command": command, "launched": True, "verified": True},
                 message=f"{name} launched and verified running",
+                verdict="done",
+            )
+        if expected is None:
+            # Shell URI handlers such as ms-settings: have no process image to
+            # poll. The shell accepted an allowlisted command, which is the
+            # limit of what we can observe - do not call that "unverified".
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=True,
+                result={"name": name, "command": command, "launched": True, "verified": False},
+                message=f"{name} launch accepted",
                 verdict="done",
             )
         return ToolResult(
@@ -1165,8 +1182,15 @@ class OpenUrl(Tool):
             ok=bool(opened),
             result={"url": url, "hostname": hostname, "opened": bool(opened)},
             error_code=None if opened else "open_failed",
-            message=None if opened else "the system did not accept the URL",
-            verdict="unverified" if opened else "failed",
+            message=(
+                f"opened {hostname or url} in the default browser"
+                if opened
+                else "the system did not accept the URL"
+            ),
+            # webbrowser.open returning True means the OS accepted the request;
+            # that is the whole job of this tool. Reporting "unverified" here
+            # told the user their browser had not opened when it visibly had.
+            verdict="done" if opened else "failed",
         )
 
 
