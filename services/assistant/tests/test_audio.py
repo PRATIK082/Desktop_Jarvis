@@ -6,6 +6,8 @@ and the end-to-end pipeline using deterministic mock providers.
 
 import asyncio
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from typing import Any
 
 import pytest
 
@@ -437,3 +439,157 @@ def test_transcribe_samples_without_model_returns_empty(monkeypatch):
     monkeypatch.setattr(provmod, "WhisperModel", None)
     stt = FasterWhisperSTT()
     assert stt._transcribe_samples([]) == ""
+
+
+# ── STT confidence-gating tests (avg_logprob, stubbed model) ────────────
+
+
+@dataclass
+class _FakeSegment:
+    """Mimics a faster-whisper segment: text plus confidence fields."""
+
+    text: str
+    no_speech_prob: float
+    avg_logprob: float
+    start: float
+    end: float
+
+
+class _StubWhisperModel:
+    """Model stub returning canned segments per call — never downloads."""
+
+    def __init__(self, responses: list[list[_FakeSegment]]) -> None:
+        self._responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    def transcribe(self, samples: Any, **kwargs: Any) -> tuple[list[_FakeSegment], Any]:
+        self.calls.append(dict(kwargs))
+        segments = self._responses.pop(0) if self._responses else []
+        return segments, None
+
+
+def _stt_with_stub(
+    monkeypatch: pytest.MonkeyPatch, responses: list[list[_FakeSegment]]
+) -> FasterWhisperSTT:
+    """FasterWhisperSTT wired to the stub model; energy gate bypassed so
+    the tests never depend on numpy being installed."""
+    stt = FasterWhisperSTT()
+    stt._model = _StubWhisperModel(responses)
+    monkeypatch.setattr(stt, "_has_audible_energy", lambda samples, duration_s: True)
+    return stt
+
+
+def _seg(
+    text: str,
+    avg_logprob: float,
+    no_speech_prob: float = 0.1,
+    start: float = 0.0,
+    end: float = 1.0,
+) -> _FakeSegment:
+    return _FakeSegment(
+        text=text,
+        no_speech_prob=no_speech_prob,
+        avg_logprob=avg_logprob,
+        start=start,
+        end=end,
+    )
+
+
+# 1s of audible-looking samples (content is irrelevant: the model is stubbed).
+_SAMPLES = [0.5] * 16000
+
+
+def test_confidence_gate_rejects_noise_like_segment(monkeypatch):
+    """avg_logprob -1.2 with a healthy no_speech_prob is noise → dropped.
+
+    This is the live phantom: "You and the journalist" sailed through every
+    no_speech_prob/energy/length gate; only the logprob floor stops it.
+    """
+    stt = _stt_with_stub(monkeypatch, [[_seg("you and the journalist", avg_logprob=-1.2)]])
+    assert stt._transcribe_samples(_SAMPLES) == ""
+
+
+def test_confidence_gate_accepts_speech_like_segment(monkeypatch):
+    """avg_logprob -0.3 is confident speech → transcript kept."""
+    stt = _stt_with_stub(monkeypatch, [[_seg("hello jarvis what time is it", avg_logprob=-0.3)]])
+    assert stt._transcribe_samples(_SAMPLES) == "hello jarvis what time is it"
+
+
+def test_confidence_gate_drops_only_noise_segments(monkeypatch):
+    """A hallucinated segment never leaks into an otherwise real clip."""
+    stt = _stt_with_stub(
+        monkeypatch,
+        [
+            [
+                _seg(" the end", avg_logprob=-1.2),
+                _seg(" turn on the lights", avg_logprob=-0.3),
+            ]
+        ],
+    )
+    assert stt._transcribe_samples(_SAMPLES) == "turn on the lights"
+
+
+def test_uncertain_short_transcript_rejected(monkeypatch):
+    """No segment >= -0.5 and only two short words → treated as no-speech."""
+    stt = _stt_with_stub(monkeypatch, [[_seg("okay bye", avg_logprob=-0.6)]])
+    assert stt._transcribe_samples(_SAMPLES) == ""
+
+
+def test_uncertain_substantial_transcript_accepted(monkeypatch):
+    """An uncertain decode of clearly substantial speech is still accepted."""
+    stt = _stt_with_stub(
+        monkeypatch,
+        [[_seg("please turn the volume down", avg_logprob=-0.6)]],
+    )
+    assert stt._transcribe_samples(_SAMPLES) == "please turn the volume down"
+
+
+def test_lenient_fallback_applies_confidence_gate(monkeypatch):
+    """The lenient pass must reject noise too (same avg_logprob floor)."""
+    # Bypass the numpy guard so the fallback path always runs.
+    monkeypatch.setattr(provmod, "_np", object())
+    stt = _stt_with_stub(
+        monkeypatch,
+        [
+            [],  # strict VAD pass finds nothing
+            [_seg("the end of the show", no_speech_prob=0.7, avg_logprob=-1.5)],
+        ],
+    )
+    assert stt._transcribe_samples(_SAMPLES) == ""
+
+
+def test_lenient_fallback_accepts_confident_quiet_speech(monkeypatch):
+    """Quiet-but-real speech still gets through the lenient fallback."""
+    monkeypatch.setattr(provmod, "_np", object())
+    stt = _stt_with_stub(
+        monkeypatch,
+        [
+            [],
+            [_seg("could you repeat that please", no_speech_prob=0.7, avg_logprob=-0.4)],
+        ],
+    )
+    out = stt._transcribe_samples(_SAMPLES)
+    # Strict pass ran with VAD, the fallback without it.
+    model = stt._model
+    assert model.calls[0]["vad_filter"] is True
+    assert model.calls[1]["vad_filter"] is False
+    assert out == "could you repeat that please"
+
+
+def test_lenient_fallback_uncertain_short_rejected(monkeypatch):
+    """Uncertain fallback text below the 10-char/3-word floor → dropped."""
+    monkeypatch.setattr(provmod, "_np", object())
+    stt = _stt_with_stub(
+        monkeypatch,
+        [
+            [],
+            [_seg("okay bye", no_speech_prob=0.7, avg_logprob=-0.6)],
+        ],
+    )
+    assert stt._transcribe_samples(_SAMPLES) == ""
+
+
+def test_meets_uncertain_floor_thresholds():
+    assert provmod._meets_uncertain_floor("please turn it down") is True
+    assert provmod._meets_uncertain_floor("okay bye") is False
+    assert provmod._meets_uncertain_floor("ahhhhhhh") is False

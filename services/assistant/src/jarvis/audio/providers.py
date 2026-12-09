@@ -53,10 +53,18 @@ _SILENCE_RMS = 0.012
 _SHORT_CLIP_SECONDS = 2.5
 # Minimum total voiced (VAD) duration to accept a transcript as speech.
 _MIN_SPEECH_SECONDS = 0.4
-# A segment is "confident" speech when its no-speech prob is below this.
-_CONFIDENT_NO_SPEECH_PROB = 0.35
-# Minimum transcript length (chars) to accept an uncertain (non-confident) clip.
+# Minimum transcript length (chars) before a clip can count as speech.
 _MIN_TRANSCRIPT_CHARS = 6
+# Segments decoded with an average log-probability at least this high are
+# real speech; noise and hallucinations decode far below it (real speech is
+# typically > -0.5, hallucinations often < -1.0). Primary confidence signal.
+_MIN_SEGMENT_LOGPROB = -0.8
+# A segment this confident marks the whole clip as trusted speech.
+_CONFIDENT_LOGPROB = -0.5
+# Without a confident segment, a transcript must be this substantial
+# (chars AND words) before we accept it as speech.
+_UNCERTAIN_MIN_CHARS = 10
+_UNCERTAIN_MIN_WORDS = 3
 # Minimum number of words (or chars) for a transcript to be considered real speech.
 _MIN_TRANSCRIPT_WORDS = 2
 # A phrase repeated at least this often is boilerplate, not speech.
@@ -140,6 +148,17 @@ def _is_too_short(text: str) -> bool:
 
 def _meets_length_floor(text: str) -> bool:
     return not _is_too_short(text)
+
+
+def _meets_uncertain_floor(text: str) -> bool:
+    """True when a non-confident transcript is substantial enough to accept.
+
+    When no segment decoded with avg_logprob >= _CONFIDENT_LOGPROB, short
+    fluent output is far more likely a Whisper hallucination than real
+    speech, so require both a minimum character count and word count.
+    """
+    norm = _normalize_transcript(text)
+    return len(norm) >= _UNCERTAIN_MIN_CHARS and len(norm.split()) >= _UNCERTAIN_MIN_WORDS
 
 
 def _transcript_ok(text: str) -> bool:
@@ -319,9 +338,10 @@ class FasterWhisperSTT:
         """Transcribe PCM samples: strict VAD pass, then a lenient fallback.
 
         The strict pass removes silence (and with it most Whisper
-        hallucinations). If it yields nothing on an audible clip, retry
-        without VAD so quiet speech is not lost, and reject boilerplate
-        phrases Whisper invents on silence.
+        hallucinations) and drops segments whose decoding confidence
+        (avg_logprob) marks them as noise. If it yields nothing on an
+        audible clip, retry without VAD so quiet speech is not lost, and
+        reject boilerplate phrases Whisper invents on silence.
         """
         if self._model is None:
             return ""
@@ -334,8 +354,11 @@ class FasterWhisperSTT:
                 return ""
             if _is_hallucinated(text):
                 return ""
-            # Require a confident segment unless the transcript is substantial.
-            if not confident and len(_normalize_transcript(text)) < _MIN_TRANSCRIPT_CHARS:
+            # Uncertain clip (no segment decoded with avg_logprob >=
+            # _CONFIDENT_LOGPROB): short fluent text is usually
+            # hallucinated, so require a substantial transcript or treat
+            # the clip as no-speech.
+            if not confident and not _meets_uncertain_floor(text):
                 return ""
             return text
         if _np is None or duration_s < _MIN_FALLBACK_SECONDS:
@@ -352,10 +375,20 @@ class FasterWhisperSTT:
             log_prob_threshold=-1.0,
             temperature=0.0,
         )
-        kept = [seg for seg in segments if seg.no_speech_prob < _NO_SPEECH_THRESHOLD]
+        # Confidence gating: keep segments Whisper decoded with reasonable
+        # certainty. avg_logprob is the primary signal — noise and
+        # hallucinations decode with very low log-probs even when
+        # no_speech_prob alone looks acceptable.
+        kept = [
+            seg
+            for seg in segments
+            if seg.no_speech_prob < _NO_SPEECH_THRESHOLD
+            and float(seg.avg_logprob) >= _MIN_SEGMENT_LOGPROB
+        ]
         text = "".join(seg.text for seg in kept).strip()
         voiced_s = sum(max(0.0, float(seg.end) - float(seg.start)) for seg in kept)
-        confident = any(seg.no_speech_prob < _CONFIDENT_NO_SPEECH_PROB for seg in kept)
+        # Clip confidence: at least one segment decoded confidently.
+        confident = any(float(seg.avg_logprob) >= _CONFIDENT_LOGPROB for seg in kept)
         return text, voiced_s, confident
 
     def _lenient_transcript(self, samples: Any) -> str:
@@ -368,7 +401,14 @@ class FasterWhisperSTT:
             log_prob_threshold=-2.0,
             temperature=0.0,
         )
-        kept = [seg for seg in segments if seg.no_speech_prob < _LENIENT_NO_SPEECH_THRESHOLD]
+        # Same confidence gating as the strict pass: quiet-but-real speech
+        # must still decode confidently; hallucinated noise must not.
+        kept = [
+            seg
+            for seg in segments
+            if seg.no_speech_prob < _LENIENT_NO_SPEECH_THRESHOLD
+            and float(seg.avg_logprob) >= _MIN_SEGMENT_LOGPROB
+        ]
         fallback = "".join(seg.text for seg in kept).strip()
         voiced_s = sum(max(0.0, float(seg.end) - float(seg.start)) for seg in kept)
         if not fallback or voiced_s < _MIN_SPEECH_SECONDS:
@@ -376,6 +416,11 @@ class FasterWhisperSTT:
         if len(_normalize_transcript(fallback)) < _MIN_TRANSCRIPT_CHARS:
             return ""
         if _is_hallucinated(fallback):
+            return ""
+        # Without a confidently decoded segment the transcript must be
+        # substantial, exactly like the strict pass.
+        confident = any(float(seg.avg_logprob) >= _CONFIDENT_LOGPROB for seg in kept)
+        if not confident and not _meets_uncertain_floor(fallback):
             return ""
         log_event(
             "jarvis.audio.providers",
