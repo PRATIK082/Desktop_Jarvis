@@ -800,6 +800,11 @@ class Orchestrator:
             "(6) Never say you will call a tool unless you are emitting a tool "
             "call in this turn. If you already know the answer (for example the "
             "current date and time above), answer directly. "
+            "(7) Never describe your own process. Do not write phrases such as "
+            "'No tool call is needed', 'asks for clarification', 'I will inform "
+            "them', 'Let me check', or any planning/annotation text. Do not "
+            "repeat the user's question. Answer only the user's request, in one "
+            "to three sentences unless more detail was asked for. "
             "When proposing a tool, output ONLY the structured JSON per the schema. "
             "When answering conversationally, output plain text only."
         )

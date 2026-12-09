@@ -117,6 +117,18 @@ export const isSttNoise = isIgnorableTranscript;
 
 /** Cooldown after speech fully settles before hands-free may listen again. */
 export const SPEECH_SETTLE_COOLDOWN_MS = 700;
+/**
+ * Chrome/WebView2 can leave `speechSynthesis.speaking` stuck true after a
+ * cancel or pause, and `speechSettledAt` is 0 while speech is considered live.
+ * Without a ceiling that combination makes isEchoUnsafe() true forever, which
+ * parked the hands-free loop for minutes (observed: 186s with no retry).
+ * After this long of continuous "busy" with no settle evidence, treat the flag
+ * as stuck and let the mic reopen; the reply-similarity guard still drops any
+ * echo that slips through.
+ */
+export const ECHO_STUCK_BUSY_MS = 25000;
+/** Consecutive parks allowed before the restart loop force-kicks the mic. */
+export const HANDS_FREE_MAX_PARK_RETRIES = 12;
 /** Barge-in needs sustained loud speech, not ambient TV noise. */
 export const BARGE_IN_RMS = 0.09;
 export const BARGE_IN_FRAMES = 8; // consecutive 100ms frames
@@ -142,6 +154,9 @@ export function isSpeechSynthesisBusy(): boolean {
   }
 }
 
+/** When the synthesizer first reported "busy" in the current streak (0 = idle). */
+let echoBusySince = 0;
+
 /**
  * True while opening the mic would risk recording JARVIS's own TTS: the
  * synthesizer is speaking/pending (speech live, speechSettledAt === 0), or
@@ -154,18 +169,56 @@ export function isEchoUnsafe(nowMs: number = Date.now()): boolean {
   const { speechSettledAt, speechCancelled } = useAssistantStore.getState();
   const settledRecently =
     speechSettledAt > 0 && nowMs - speechSettledAt < SPEECH_SETTLE_COOLDOWN_MS;
+  const busy = isSpeechSynthesisBusy();
+  // Track how long the synth has claimed to be busy with no settle evidence.
+  // Chrome leaves speechSynthesis.speaking stuck true after cancel(), so a
+  // permanently-true flag must not block the mic forever (it parked the
+  // hands-free loop for minutes). Reset whenever the synth reports idle.
+  if (!busy) {
+    echoBusySince = 0;
+  } else if (echoBusySince === 0) {
+    echoBusySince = nowMs;
+  }
+  const stuckBusy =
+    busy && speechSettledAt === 0 && nowMs - echoBusySince > ECHO_STUCK_BUSY_MS;
   // Chrome leaves speechSynthesis.speaking stuck true after cancel(). Once
   // speech has been settled for longer than the cooldown, treat the synth as
   // stuck and unblock the mic instead of waiting forever.
   const stuckSettled = speechSettledAt > 0 && nowMs - speechSettledAt > 5000;
-  if (stuckSettled) return false;
+  if (stuckSettled || stuckBusy) return false;
   // A busy synth is unsafe unless a cancel has already settled it. A fresh
   // speech start resets the settle timestamp to 0, so it re-blocks even when
   // the previous utterance had been cancelled.
   return (
-    (isSpeechSynthesisBusy() && (speechSettledAt === 0 || !speechCancelled)) ||
-    settledRecently
+    (busy && (speechSettledAt === 0 || !speechCancelled)) || settledRecently
   );
+}
+
+/** Test hook: clears the stuck-busy clock so tests start from a clean slate. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function resetEchoBusyClock(): void {
+  echoBusySince = 0;
+}
+
+/**
+ * What a hands-free kick should do right now. While JARVIS speaks we listen
+ * for a barge-in instead of recording: recording over TTS only produced full
+ * 20s clips of our own echo that transcribed to no_speech, starving the loop.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function handsFreeKickAction(input: {
+  recording: boolean;
+  speaking: boolean;
+}): "retry" | "barge_in_monitor" | "record" {
+  if (input.recording) return "retry";
+  if (input.speaking) return "barge_in_monitor";
+  return "record";
+}
+
+/** Restart parks are bounded so a stuck gate can never park the loop. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function handsFreeShouldForceKick(parkRetries: number): boolean {
+  return parkRetries >= HANDS_FREE_MAX_PARK_RETRIES;
 }
 
 /** Minimum token overlap (Jaccard) that marks a transcript as our own reply. */
@@ -751,6 +804,9 @@ export function BottomDock({
   const handsFreeRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
+  // Consecutive parks while the echo gate blocks the restart. Bounded so a
+  // stuck synthesizer flag can delay the mic but never park it indefinitely.
+  const handsFreeParkRetriesRef = useRef(0);
 
   // Barge-in: listen while the assistant speaks so the user can interrupt.
   const bargeInStreamRef = useRef<MediaStream | null>(null);
@@ -1065,9 +1121,24 @@ export function BottomDock({
       if (speechJustSettled) {
         // ~700ms cooldown after speech settles (or the synth is still
         // pending) — restart shortly instead of opening over the tail.
+        handsFreeParkRetriesRef.current += 1;
+        if (handsFreeShouldForceKick(handsFreeParkRetriesRef.current)) {
+          // The gate has blocked long enough that it may be stuck; kick
+          // anyway. startRecording re-checks the gate, and any echo that
+          // slips through is dropped by the reply-similarity guard.
+          voiceTrace(
+            "hf_force_kick",
+            `parks=${handsFreeParkRetriesRef.current}`,
+          );
+          handsFreeParkRetriesRef.current = 0;
+          cleanupBargeIn();
+          handsFreeStartRef.current?.();
+          return;
+        }
         scheduleHandsFreeRestart(250);
         return;
       }
+      handsFreeParkRetriesRef.current = 0;
       cleanupBargeIn();
       handsFreeStartRef.current?.();
     }, delayMs);
@@ -1402,20 +1473,28 @@ export function BottomDock({
 
   const handsFreeKick = () => {
     if (!continuousListeningRef.current || mutedRef.current) return;
-    if (browserSttEnabled || handsFreeRecordingRef.current) {
-      voiceTrace(
-        "hf_kick_blocked",
-        `browserStt=${browserSttEnabled} recording=${handsFreeRecordingRef.current}`,
-      );
+    // Hands-free always uses the local sidecar path. Browser SpeechRecognition
+    // needs internet, so it must never block (or replace) offline HF listening;
+    // it stays available only for the explicit push-to-talk button.
+    const action = handsFreeKickAction({
+      recording: handsFreeRecordingRef.current,
+      speaking: isSpeakingRef.current,
+    });
+    if (action === "retry") {
+      voiceTrace("hf_kick_blocked", `recording=${handsFreeRecordingRef.current}`);
       scheduleHandsFreeRestart(500);
       return;
     }
-    // Full duplex: a kick while JARVIS is speaking is allowed; the clip keeps
-    // the "speaking" state until sustained speech turns it into a barge-in.
-    voiceTrace(
-      "hf_kick",
-      isSpeakingRef.current ? "while speaking (full duplex)" : undefined,
-    );
+    if (action === "barge_in_monitor") {
+      // Recording over TTS only captured our own echo for the full 20s cap and
+      // transcribed to no_speech. Listen for a sustained barge-in instead, then
+      // record the user's actual interruption.
+      voiceTrace("hf_kick", "while speaking -> barge-in monitor");
+      startBargeInMonitor();
+      scheduleHandsFreeRestart(700);
+      return;
+    }
+    voiceTrace("hf_kick");
     void startRecording(true);
   };
   handsFreeStartRef.current = handsFreeKick;

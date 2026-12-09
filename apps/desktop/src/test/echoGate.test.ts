@@ -3,15 +3,20 @@ import { useAssistantStore } from "@/stores/assistant";
 import {
   BARGE_IN_FRAMES,
   BARGE_IN_RMS,
+  ECHO_STUCK_BUSY_MS,
+  HANDS_FREE_AUTO_SUBMIT_MODE,
+  HANDS_FREE_MAX_PARK_RETRIES,
   HANDS_FREE_MIN_VOICED_MS,
   SPEECH_SETTLE_COOLDOWN_MS,
   handsFreeClipAccepted,
+  handsFreeKickAction,
+  handsFreeShouldForceKick,
   handsFreeVadFrame,
-  HANDS_FREE_AUTO_SUBMIT_MODE,
   initialHandsFreeVadState,
   isEchoUnsafe,
   isSpeechSynthesisBusy,
   micButtonListening,
+  resetEchoBusyClock,
 } from "@/components/layout/Layout";
 
 // jsdom has no speechSynthesis: stub it per test.
@@ -343,5 +348,54 @@ describe("hands-free auto-submit never cancels the in-flight turn", () => {
     // in interrupt mode, so each VAD blip silently cancelled the reply
     // being generated ("sent but no response").
     expect(HANDS_FREE_AUTO_SUBMIT_MODE).toBe("queued");
+  });
+});
+
+describe("hands-free loop can never be parked forever", () => {
+  afterEach(() => {
+    delete (window as unknown as { speechSynthesis?: unknown }).speechSynthesis;
+    resetEchoBusyClock();
+  });
+
+  it("releases a stuck speaking flag after the busy ceiling", () => {
+    // Chrome leaves speaking=true forever with no settle timestamp: the old
+    // rule returned unsafe forever and parked HF for 186s.
+    useAssistantStore.setState({ speechSettledAt: 0, speechCancelled: false });
+    resetEchoBusyClock();
+    setSynth(true, false);
+    const t0 = 1_000_000;
+    expect(isEchoUnsafe(t0)).toBe(true);
+    expect(isEchoUnsafe(t0 + 1000)).toBe(true);
+    expect(isEchoUnsafe(t0 + ECHO_STUCK_BUSY_MS + 1)).toBe(false);
+  });
+
+  it("re-blocks when the synthesizer reports idle again", () => {
+    useAssistantStore.setState({ speechSettledAt: 0, speechCancelled: false });
+    resetEchoBusyClock();
+    setSynth(true, false);
+    expect(isEchoUnsafe(1_000_000)).toBe(true);
+    setSynth(false, false);
+    expect(isEchoUnsafe(1_000_100)).toBe(false);
+  });
+
+  it("bounds how many consecutive parks may block a restart", () => {
+    expect(handsFreeShouldForceKick(0)).toBe(false);
+    expect(handsFreeShouldForceKick(HANDS_FREE_MAX_PARK_RETRIES - 1)).toBe(false);
+    expect(handsFreeShouldForceKick(HANDS_FREE_MAX_PARK_RETRIES)).toBe(true);
+  });
+});
+
+describe("hands-free kick picks the right action", () => {
+  it("records when idle, monitors while speaking, retries when recording", () => {
+    expect(handsFreeKickAction({ recording: false, speaking: false })).toBe(
+      "record",
+    );
+    // Recording over TTS only captured our own echo for the full 20s cap.
+    expect(handsFreeKickAction({ recording: false, speaking: true })).toBe(
+      "barge_in_monitor",
+    );
+    expect(handsFreeKickAction({ recording: true, speaking: false })).toBe(
+      "retry",
+    );
   });
 });
