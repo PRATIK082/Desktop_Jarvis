@@ -8,6 +8,8 @@ import {
   HANDS_FREE_AUTO_SUBMIT_MODE,
   HANDS_FREE_MAX_PARK_RETRIES,
   HANDS_FREE_MIN_VOICED_MS,
+  HANDS_FREE_NO_SPEECH_MS,
+  HANDS_FREE_QUIET_PEAK_RMS,
   HANDS_FREE_SILENCE_STOP_MS,
   SPEECH_SETTLE_COOLDOWN_MS,
   handsFreeClipAccepted,
@@ -174,7 +176,7 @@ describe("hands-free VAD frame rule", () => {
     expect(action).toBe("continue");
   });
 
-  it("discards a 10s window that was truly silent", () => {
+  it("discards a silent window instead of submitting it", () => {
     let vad = initialHandsFreeVadState();
     let action: "continue" | "stop" | "discard" = "continue";
     for (let i = 0; i < 100 && action === "continue"; i++) {
@@ -183,8 +185,22 @@ describe("hands-free VAD frame rule", () => {
       vad = out.state;
     }
     expect(action).toBe("discard");
-    expect(vad.noSpeechMs).toBeGreaterThanOrEqual(10000);
-    expect(vad.peakRms).toBeLessThan(0.006);
+    expect(vad.noSpeechMs).toBeGreaterThanOrEqual(HANDS_FREE_NO_SPEECH_MS);
+    expect(vad.peakRms).toBeLessThan(HANDS_FREE_QUIET_PEAK_RMS);
+  });
+
+  it("discards room tone instead of submitting a silent clip", () => {
+    // Real logs showed 20s clips of room tone at RMS 0.0022-0.0033 being
+    // submitted to STT on every cycle (it always came back empty).
+    let vad = initialHandsFreeVadState();
+    let action: "continue" | "stop" | "discard" = "continue";
+    for (let i = 0; i < 100 && action === "continue"; i++) {
+      const out = handsFreeVadFrame(vad, 0.003);
+      action = out.action;
+      vad = out.state;
+    }
+    expect(action).toBe("discard");
+    expect(vad.voicedMs).toBe(0);
   });
 
   it("keeps (stops, not discards) a quiet-mic window with some signal", () => {

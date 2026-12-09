@@ -145,8 +145,8 @@ export const HANDS_FREE_SILENCE_STOP_MS = 2200;
 /** Hard bound for a clip that never reached the voiced minimum: keep waiting
  * for the user to finish, but do not stall the loop forever on a blip. */
 export const HANDS_FREE_ABANDON_MS = 6000;
-export const HANDS_FREE_NO_SPEECH_MS = 10000;
-export const HANDS_FREE_QUIET_PEAK_RMS = 0.002;
+export const HANDS_FREE_NO_SPEECH_MS = 6000;
+export const HANDS_FREE_QUIET_PEAK_RMS = 0.004;
 
 /** True while the browser synthesizer is speaking or has utterances queued. */
 // eslint-disable-next-line react-refresh/only-export-components
@@ -799,6 +799,8 @@ export function BottomDock({
   const handsFreeVadRef = useRef<HandsFreeVadState>(initialHandsFreeVadState());
   // True when the per-clip RMS monitor actually ran (analyser available).
   const handsFreeVadRanRef = useRef(false);
+  // Consecutive hands-free clips recorded without a working analyser.
+  const handsFreeBlindClipRef = useRef(0);
   // True when this clip started from a barge-in (user talked over TTS):
   // that clip alone may interrupt the in-flight turn, the rest queue.
   const handsFreeBargeInRef = useRef(false);
@@ -843,27 +845,17 @@ export function BottomDock({
   // Full duplex without muting: while the user talks over JARVIS, pause the
   // synthesizer (the only reliable volume control in browsers) and resume it
   // if the speech was not a real barge-in.
+  /**
+   * Ducking is trace-only now. WebView2's speechSynthesis pause()/resume() is
+   * unreliable: a pause that never resumes truncates the reply mid-sentence,
+   * which is exactly what users reported ("it covered two or three sentences
+   * and then the voice just stopped"). A real barge-in still stops speech
+   * outright through stopSpeechOutput().
+   */
   const duckSpeechOutput = (ducked: boolean) => {
-    const synth = window.speechSynthesis;
-    if (!synth) return;
-    try {
-      if (ducked) {
-        if (!bargeInDuckedRef.current && synth.speaking && !synth.paused) {
-          synth.pause();
-          bargeInDuckedRef.current = true;
-          voiceTrace("tts_ducked");
-        }
-        return;
-      }
-      if (bargeInDuckedRef.current) {
-        bargeInDuckedRef.current = false;
-        // pause() may leave the queue paused; only resume a paused synth.
-        if (synth.paused) synth.resume();
-        voiceTrace("tts_resumed");
-      }
-    } catch {
-      // Speech synthesis unavailable.
-    }
+    if (bargeInDuckedRef.current === ducked) return;
+    bargeInDuckedRef.current = ducked;
+    voiceTrace(ducked ? "tts_ducked" : "tts_resumed");
   };
 
   /**
@@ -1416,8 +1408,19 @@ export function BottomDock({
           // Simple RMS monitor: auto-stop after speech + ~1.2s silence,
           // discard after 10s of pure silence (keeps the loop alive), and
           // detect a real barge-in while JARVIS is speaking.
-          const ctx = new AudioContext();
+          // Some WebView2 builds only expose the webkit-prefixed constructor
+          // and a suspended context reports all-zero samples.
+          const AudioCtor =
+            window.AudioContext ??
+            (
+              window as unknown as {
+                webkitAudioContext?: typeof AudioContext;
+              }
+            ).webkitAudioContext;
+          if (!AudioCtor) throw new Error("AudioContext unavailable");
+          const ctx = new AudioCtor();
           handsFreeAudioCtxRef.current = ctx;
+          if (ctx.state === "suspended") void ctx.resume();
           const source = ctx.createMediaStreamSource(stream);
           const analyser = ctx.createAnalyser();
           analyser.fftSize = 1024;
@@ -1469,9 +1472,28 @@ export function BottomDock({
             }
           }, 100);
           handsFreeVadRanRef.current = true;
+          handsFreeBlindClipRef.current = 0;
         } catch {
-          // Analyser unavailable: the recording cap still ends the turn,
-          // and the voiced-duration rule is skipped (vadRan stays false).
+          // Without a live analyser we cannot tell speech from room tone.
+          // Recording anyway produced a blind 20s clip that STT rejected on
+          // every cycle, so the app looked like it was listening while
+          // capturing nothing. End this clip now and say so instead.
+          voiceTrace("hf_monitor_unavailable", "AudioContext/AnalyserNode failed");
+          handsFreeBlindClipRef.current += 1;
+          handsFreeDiscardRef.current = true;
+          if (handsFreeBlindClipRef.current >= 2) {
+            setVoiceStatus(
+              "Microphone audio is not reaching the analyser — check the input device.",
+            );
+            setLastError({
+              code: "mic_no_signal",
+              message:
+                "Hands-free cannot read the microphone signal. Choose another input device in Settings → Microphone, or use push-to-talk.",
+              recoverable: true,
+            });
+          }
+          // Deferred: stopRecording is declared after startRecording.
+          window.setTimeout(() => stopRecording(), 0);
         }
       }
       if (recordingTimerRef.current) clearTimeout(recordingTimerRef.current);
