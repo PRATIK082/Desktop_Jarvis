@@ -111,6 +111,37 @@ CATEGORY_SCHEDULED = "scheduled_action"
 CATEGORY_UNSUPPORTED = "unsupported_or_unsafe"
 
 DEFAULT_MAX_TOOL_ITERATIONS = 3
+# Bounds keep a stalled local model from tying up the next voice turn.
+TOOL_PROPOSAL_TIMEOUT_S = 15.0
+TOKEN_TIMEOUT_S = 30.0
+
+# Recognize only genuine requests, not bare keywords in chatter: "next time",
+# "open source" and "this file" used to start a silent multi-round tool chain.
+_DATETIME_REQUEST = re.compile(
+    r"^(?:what(?:'s| is)? (?:the )?(?:current )?|current |tell me the (?:current )?)"
+    r"(?:time|date)\b"
+    r"|^(?:what(?:'s| is) )?today'?s date\b"
+)
+_WEB_SEARCH_REQUEST = re.compile(
+    r"^(?:(?:can|could|would) you |please )?"
+    r"(?:search (?:the web|online)|web search|google)\b"
+)
+_MEMORY_REQUEST = re.compile(
+    r"^(?:(?:can|could|would) you |please )?(?:remember|memorize|memorise)\b"
+)
+_SCHEDULED_REQUEST = re.compile(
+    r"^(?:(?:can|could|would) you |please )?"
+    r"(?:schedule|recurring|set (?:a )?(?:reminder|timer)|start (?:a )?timer|remind me)\b"
+)
+_DOCUMENT_REQUEST = re.compile(
+    r"^(?:(?:can|could|would) you |please )?"
+    r"(?:search|find|look up|read|show|summarize|summarise)\b"
+    r".*\b(?:documents?|files?|notes?)\b"
+)
+_ACTION_VERB_REQUEST = re.compile(
+    r"^(?:(?:can|could|would) you |please |will you )?"
+    r"(?:open|launch|start|create|write|update|copy|close|switch|focus|type|notify)\b"
+)
 
 
 @dataclass
@@ -176,6 +207,7 @@ class Orchestrator:
             category=CATEGORY_CONVERSATION,
         )
         self._turn_store[request_id] = turn
+        turn_started = time.monotonic()
 
         # Reset approval state and loop-prevention history for this turn.
         self._approval_decision = None
@@ -200,13 +232,9 @@ class Orchestrator:
             # ── Step 2: classify request ----------------------------------
             category = self._classify(user_input)
             turn.category = category
-            yield LatencyMetricEvent(
-                name="total_turn",
-                duration_ms=0.0,
-                turn_id=request_id,
-            )
 
             if category == CATEGORY_UNSUPPORTED:
+                yield self._turn_latency(turn_started, request_id)
                 async for event in self._emit_unsupported(request_id, conversation_id, turn):
                     yield event
                 return
@@ -240,6 +268,7 @@ class Orchestrator:
             # ── Step 11: persist turn + audit metadata --------------------
             turn.completed_at = datetime.now(UTC).isoformat()
             self._persist_turn(turn)
+            yield self._turn_latency(turn_started, request_id)
 
             # ── Step 12: stop, return to idle -----------------------------
             async for event in self._emit_idle_transition(request_id, conversation_id):
@@ -255,6 +284,7 @@ class Orchestrator:
                 conversation_id=conversation_id,
             )
             self._complete_turn(turn, "", error=str(exc))
+            yield self._turn_latency(turn_started, request_id)
             async for event in self._emit_idle_transition(request_id, conversation_id):
                 yield event
 
@@ -264,39 +294,20 @@ class Orchestrator:
         """Heuristic request classification (Phase 3; may be LLM-based later).
 
         Not a security boundary — the policy engine enforces authorization.
+        Only imperative/request forms classify as actions; bare keywords in
+        ordinary chatter must not start a tool-proposal chain.
         """
-        text = user_input.lower()
-        words = set(text.replace("?", " ").replace(",", " ").replace(".", " ").split())
-        if words & {"time", "date", "clock", "datetime", "today", "tomorrow", "yesterday"}:
+        text = user_input.lower().strip()
+        if _DATETIME_REQUEST.search(text) or _WEB_SEARCH_REQUEST.search(text):
             return CATEGORY_LOCAL_ACTION
-        if "search the web" in text or "web search" in text or "search online" in text:
-            return CATEGORY_LOCAL_ACTION
-        action_verbs = (
-            "open ",
-            "launch ",
-            "start ",
-            "create ",
-            "write ",
-            "update ",
-            "copy ",
-            "remind ",
-            "timer ",
-            "notification ",
-            "notify ",
-            "close ",
-            "switch ",
-            "focus ",
-            "type ",
-            "google ",
-        )
-        if any(v in text for v in action_verbs):
-            return CATEGORY_LOCAL_ACTION
-        if "remember" in text or "memory" in text:
+        if _MEMORY_REQUEST.search(text):
             return CATEGORY_MEMORY
-        if "document" in text or "file" in text or "search" in text:
-            return CATEGORY_DOCUMENT
-        if "schedule" in text or "recurring" in text:
+        if _SCHEDULED_REQUEST.search(text):
             return CATEGORY_SCHEDULED
+        if _DOCUMENT_REQUEST.search(text):
+            return CATEGORY_DOCUMENT
+        if _ACTION_VERB_REQUEST.search(text):
+            return CATEGORY_LOCAL_ACTION
         return CATEGORY_CONVERSATION
 
     def _retrieve_context(self, category: str, user_input: str) -> dict[str, Any]:
@@ -733,6 +744,14 @@ class Orchestrator:
 
     # ── helpers ------------------------------------------------------------
 
+    def _turn_latency(self, started: float, request_id: str) -> LatencyMetricEvent:
+        """Measured wall-clock duration of the whole turn (monotonic clock)."""
+        return LatencyMetricEvent(
+            name="total_turn",
+            duration_ms=(time.monotonic() - started) * 1000.0,
+            turn_id=request_id,
+        )
+
     def _system_prompt(self, category: str, context: dict[str, Any]) -> str:
         now = datetime.now().astimezone().isoformat(timespec="seconds")
         return (
@@ -773,11 +792,13 @@ class Orchestrator:
                     temperature=0.1,  # low temperature for action planning
                     model=model,
                 ),
-                timeout=45.0,
+                timeout=TOOL_PROPOSAL_TIMEOUT_S,
             )
             return proposal if isinstance(proposal, dict) else {"tool_calls": [], "text": ""}
         except TimeoutError:
-            logger.warning("tool_proposal_timeout", extra={"timeout_s": 45.0})
+            logger.warning(
+                "tool_proposal_timeout", extra={"timeout_s": TOOL_PROPOSAL_TIMEOUT_S}
+            )
             # Fall through to a streamed conversational answer.
             return {"tool_calls": [], "text": ""}
         except Exception:  # noqa: BLE001 — degrade to conversation
@@ -805,7 +826,7 @@ class Orchestrator:
             while True:
                 try:
                     # Per-token bound: a stalled provider can never hang a turn.
-                    delta = await asyncio.wait_for(stream.__anext__(), timeout=60.0)
+                    delta = await asyncio.wait_for(stream.__anext__(), timeout=TOKEN_TIMEOUT_S)
                 except StopAsyncIteration:
                     break
                 # Strip any <think> blocks defensively (backend already does).

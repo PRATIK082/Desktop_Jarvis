@@ -188,6 +188,9 @@ class OllamaClient:
                 "messages": messages,
                 "stream": True,
                 "think": False,
+                # Keep the model resident between voice turns; a cold reload
+                # stalls first token for tens of seconds.
+                "keep_alive": "30m",
                 "options": {
                     "temperature": temperature,
                     "num_predict": 512,
@@ -287,6 +290,8 @@ class OllamaClient:
                 "stream": False,
                 "format": schema,
                 "think": False,
+                # Same warm-model guarantee for tool-proposal generations.
+                "keep_alive": "30m",
                 "options": {
                     "temperature": temperature,
                     "num_predict": 512,
