@@ -411,3 +411,29 @@ def test_e2_pipeline_defaults_follow_settings():
     finally:
         settings.stt_provider = orig_stt
         settings.tts_provider = orig_tts
+
+
+# ── STT evidence-gating tests ──────────────────────────────────────────
+def test_is_hallucinated_catches_phantom_phrases():
+    phantoms = [
+        "the",
+        "So,",
+        "Thank you.",
+        "I love you.",
+        "Sorry.",
+        "Oh, I can't believe it",
+        "I'm unable to plan that action right now",
+    ]
+    for phrase in phantoms:
+        assert provmod._is_hallucinated(phrase), phrase
+
+
+def test_is_hallucinated_keeps_real_speech():
+    assert provmod._is_hallucinated("hello jarvis") is False
+    assert provmod._is_hallucinated("what is the weather today") is False
+
+
+def test_transcribe_samples_without_model_returns_empty(monkeypatch):
+    monkeypatch.setattr(provmod, "WhisperModel", None)
+    stt = FasterWhisperSTT()
+    assert stt._transcribe_samples([]) == ""

@@ -476,7 +476,7 @@ def _configure_transcribe(app: FastAPI) -> None:
             return {
                 "text": "",
                 "ok": False,
-                "error": "no speech detected — check microphone and speak clearly",
+                "error": "no_speech",
             }
         return {"text": text.strip(), "ok": True, "error": None}
 

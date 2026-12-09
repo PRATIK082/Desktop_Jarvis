@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, cast
 
@@ -29,6 +30,15 @@ HTTP_BAD_REQUEST = 400
 # includes the original attempt, so max_attempts=3 => 1 initial + 2 retries.
 MAX_RETRY_ATTEMPTS = 3
 BACKOFF_BASE_S = 0.5
+
+
+def _partial_tag_suffix(text: str, tag: str) -> int:
+    '''Length of the longest suffix of ``text`` that is a prefix of ``tag``.'''
+    max_len = min(len(text), len(tag) - 1)
+    for i in range(max_len, 0, -1):
+        if text.endswith(tag[:i]):
+            return i
+    return 0
 
 
 class OllamaError(LLMProviderError):
@@ -159,20 +169,30 @@ class OllamaClient:
 
     # ── chat -------------------------------------------------------------
 
-    async def chat_stream(
+    async def chat_stream(  # noqa: PLR0915
         self,
         messages: list[dict[str, object]],
         model: str | None = None,
-        temperature: float = 0.2,
-    ) -> AsyncIterator[str]:
-        """Stream chat tokens from Ollama. Raises OllamaError subclasses on failure."""
+        temperature: float = 0.3,
+    ) -> AsyncIterator[str]:  # noqa: PLR0912, PLR0915
+        """Stream chat tokens from Ollama. Raises OllamaError subclasses on failure.
 
-        async def _stream() -> AsyncIterator[str]:
+        Disables Qwen3-style <think> reasoning blocks (``think: false``) and
+        caps ``num_predict`` so replies stay short and fast. Any <think> blocks
+        that still arrive are stripped before yielding.
+        """
+
+        async def _stream() -> AsyncIterator[str]:  # noqa: PLR0912, PLR0915
             payload: dict[str, object] = {
                 "model": model or settings.ollama_chat_model,
                 "messages": messages,
                 "stream": True,
-                "options": {"temperature": temperature},
+                "think": False,
+                "options": {
+                    "temperature": temperature,
+                    "num_predict": 512,
+                    "think": False,
+                },
             }
             async with self._client.stream(
                 "POST", "/api/chat", json=payload, timeout=self.timeout_s
@@ -186,6 +206,8 @@ class OllamaClient:
                         raise OllamaContextLengthError(text)
                     raise OllamaMalformedOutputError(text)
                 resp.raise_for_status()
+                buffer = ""
+                in_think = False
                 async for line in resp.aiter_lines():
                     if not line.strip():
                         continue
@@ -197,12 +219,52 @@ class OllamaClient:
                         if isinstance(content_val, str):
                             content = content_val
                     if content:
-                        yield content
+                        buffer += content
+                        while True:
+                            if in_think:
+                                close_idx = buffer.find("</think>")
+                                if close_idx == -1:
+                                    hold = _partial_tag_suffix(buffer, "</think>")
+                                    if hold:
+                                        buffer = buffer[-hold:]
+                                    else:
+                                        buffer = ""
+                                    break
+                                buffer = buffer[close_idx + len("</think>") :]
+                                in_think = False
+                            else:
+                                open_idx = buffer.find("<think>")
+                                if open_idx == -1:
+                                    hold = _partial_tag_suffix(buffer, "<think>")
+                                    if hold:
+                                        safe = buffer[:-hold]
+                                        if safe:
+                                            yield safe
+                                        buffer = buffer[-hold:]
+                                    else:
+                                        if buffer:
+                                            yield buffer
+                                        buffer = ""
+                                    break
+                                if open_idx > 0:
+                                    yield buffer[:open_idx]
+                                buffer = buffer[open_idx + len("<think>") :]
+                                in_think = True
                     if obj.get("done"):
+                        if not in_think and buffer:
+                            hold = _partial_tag_suffix(buffer, "<think>")
+                            if hold:
+                                safe = buffer[:-hold]
+                                if safe:
+                                    yield safe
+                            else:
+                                yield buffer
+                            buffer = ""
                         return
 
         async for chunk in _stream():
-            yield chunk
+            if chunk:
+                yield chunk
 
     async def chat_structured(
         self,
@@ -224,7 +286,12 @@ class OllamaClient:
                 "messages": messages,
                 "stream": False,
                 "format": schema,
-                "options": {"temperature": temperature},
+                "think": False,
+                "options": {
+                    "temperature": temperature,
+                    "num_predict": 512,
+                    "think": False,
+                },
             }
             resp = await self._client.post("/api/chat", json=payload, timeout=self.timeout_s)
             if resp.status_code == HTTP_NOT_FOUND:
@@ -242,6 +309,10 @@ class OllamaClient:
                 _msg = "chat response missing message object"
                 raise OllamaMalformedOutputError(_msg)
             content = message.get("content", "")
+            if isinstance(content, str):
+                content = re.sub(
+                    r"<think>.*?</think>", "", content, flags=re.DOTALL | re.IGNORECASE
+                ).strip()
             if not isinstance(content, str) or not content.strip():
                 _msg = "chat response missing text content"
                 raise OllamaMalformedOutputError(_msg)

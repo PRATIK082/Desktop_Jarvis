@@ -41,16 +41,22 @@ from jarvis.telemetry.logger import log_event
 
 # Whisper segments whose no-speech probability is at least this high are
 # treated as silence/noise and dropped from the transcript.
-_NO_SPEECH_THRESHOLD = 0.6
+_NO_SPEECH_THRESHOLD = 0.5
 # Lenient fallback: looser no-speech cut and the shortest clip worth retrying.
 _LENIENT_NO_SPEECH_THRESHOLD = 0.85
 _MIN_FALLBACK_SECONDS = 0.8
 # Clips below these energy/length floors are silence, not speech: Whisper
 # invents phrases such as "Thank you." on them.
 _MIN_CLIP_SECONDS = 0.5
-_SILENCE_RMS = 0.004
+_SILENCE_RMS = 0.012
 # Short clips whose whole transcript is boilerplate are hallucinations.
 _SHORT_CLIP_SECONDS = 2.5
+# Minimum total voiced (VAD) duration to accept a transcript as speech.
+_MIN_SPEECH_SECONDS = 0.4
+# A segment is "confident" speech when its no-speech prob is below this.
+_CONFIDENT_NO_SPEECH_PROB = 0.35
+# Minimum transcript length (chars) to accept an uncertain (non-confident) clip.
+_MIN_TRANSCRIPT_CHARS = 4
 # A phrase repeated at least this often is boilerplate, not speech.
 _REPEAT_MIN_SENTENCES = 3
 
@@ -71,6 +77,25 @@ _HALLUCINATION_PHRASES = frozenset(
         "bye",
         "okay",
         "you",
+        "the",
+        "so",
+        "i love you",
+        "sorry",
+        "oh",
+        "hmm",
+        "um",
+        "uh",
+        "yeah",
+        "yes",
+        "no",
+        "thanks",
+        "a",
+        "i",
+        "it",
+        "oh my god",
+        "im unable to plan that action right now",
+        "oh i cant believe it",
+        "i cant believe it",
     }
 )
 
@@ -264,7 +289,7 @@ class FasterWhisperSTT:
         samples = _np.frombuffer(audio, dtype=_np.int16).astype(_np.float32) / 32768.0
         return self._transcribe_samples(samples)
 
-    def _transcribe_samples(self, samples: Any) -> str:
+    def _transcribe_samples(self, samples: Any) -> str:  # noqa: PLR0911
         """Transcribe PCM samples: strict VAD pass, then a lenient fallback.
 
         The strict pass removes silence (and with it most Whisper
@@ -279,16 +304,21 @@ class FasterWhisperSTT:
             samples, duration_s
         ):
             return ""
-        text = self._strict_transcript(samples)
+        text, voiced_s, confident = self._strict_transcript(samples)
         if text:
-            if duration_s < _SHORT_CLIP_SECONDS and _is_hallucinated(text):
+            if voiced_s < _MIN_SPEECH_SECONDS:
+                return ""
+            if _is_hallucinated(text):
+                return ""
+            # Require a confident segment unless the transcript is substantial.
+            if not confident and len(_normalize_transcript(text)) < _MIN_TRANSCRIPT_CHARS:
                 return ""
             return text
         if _np is None or duration_s < _MIN_FALLBACK_SECONDS:
             return ""
         return self._lenient_transcript(samples)
 
-    def _strict_transcript(self, samples: Any) -> str:
+    def _strict_transcript(self, samples: Any) -> tuple[str, float, bool]:
         segments, _ = self._model.transcribe(
             samples,
             language=settings.stt_language,
@@ -298,9 +328,15 @@ class FasterWhisperSTT:
             log_prob_threshold=-1.0,
             temperature=0.0,
         )
-        return "".join(
-            seg.text for seg in segments if seg.no_speech_prob < _NO_SPEECH_THRESHOLD
-        ).strip()
+        kept = [seg for seg in segments if seg.no_speech_prob < _NO_SPEECH_THRESHOLD]
+        text = "".join(seg.text for seg in kept).strip()
+        voiced_s = sum(
+            max(0.0, float(seg.end) - float(seg.start)) for seg in kept
+        )
+        confident = any(
+            seg.no_speech_prob < _CONFIDENT_NO_SPEECH_PROB for seg in kept
+        )
+        return text, voiced_s, confident
 
     def _lenient_transcript(self, samples: Any) -> str:
         segments, _ = self._model.transcribe(
@@ -312,9 +348,17 @@ class FasterWhisperSTT:
             log_prob_threshold=-2.0,
             temperature=0.0,
         )
-        fallback = "".join(
-            seg.text for seg in segments if seg.no_speech_prob < _LENIENT_NO_SPEECH_THRESHOLD
-        ).strip()
+        kept = [
+            seg for seg in segments if seg.no_speech_prob < _LENIENT_NO_SPEECH_THRESHOLD
+        ]
+        fallback = "".join(seg.text for seg in kept).strip()
+        voiced_s = sum(
+            max(0.0, float(seg.end) - float(seg.start)) for seg in kept
+        )
+        if not fallback or voiced_s < _MIN_SPEECH_SECONDS:
+            return ""
+        if len(_normalize_transcript(fallback)) < _MIN_TRANSCRIPT_CHARS:
+            return ""
         if _is_hallucinated(fallback):
             return ""
         log_event(

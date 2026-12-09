@@ -341,13 +341,17 @@ export function BottomDock({
           } else {
             onSendMessage(transcript.trim());
           }
-        } else
+        } else {
           setLastError({
             code: "heard_nothing",
             message:
               "No speech detected. Check microphone selection in Settings → Microphone and try again.",
             recoverable: true,
           });
+          setTimeout(() => {
+            useAssistantStore.getState().clearLastError();
+          }, 3000);
+        }
       };
       rec.onerror = (ev: { error?: string }) => {
         const kind = ev?.error ?? "unknown";
@@ -560,13 +564,16 @@ export function BottomDock({
         recordedChunksRef.current = [];
         const suffix = blobType === "audio/mp4" ? ".mp4" : ".webm";
         if (blob.size < 1000) {
-          setLastError({
-            code: "heard_nothing",
-            message: handsFree
-              ? "Nothing heard yet — keeping the mic open."
-              : "Recording too short — hold the mic longer.",
-            recoverable: true,
-          });
+          if (!handsFree) {
+            setLastError({
+              code: "heard_nothing",
+              message: "Recording too short — hold the mic longer.",
+              recoverable: true,
+            });
+            setTimeout(() => {
+              useAssistantStore.getState().clearLastError();
+            }, 3000);
+          }
           if (handsFree) scheduleHandsFreeRestart(600);
           return;
         }
@@ -591,13 +598,22 @@ export function BottomDock({
               if (handsFree) scheduleHandsFreeRestart(800);
             }
           } else {
-            setLastError({
-              code: "heard_nothing",
-              message:
-                (typeof data.error === "string" && data.error) ||
-                "No speech detected. Try again or use typed input.",
-              recoverable: true,
-            });
+            const rawError =
+              typeof data.error === "string" ? data.error : "";
+            const friendly =
+              rawError === "no_speech"
+                ? "No speech detected. Try again or use typed input."
+                : rawError || "No speech detected. Try again or use typed input.";
+            if (!handsFree) {
+              setLastError({
+                code: "heard_nothing",
+                message: friendly,
+                recoverable: true,
+              });
+              setTimeout(() => {
+                useAssistantStore.getState().clearLastError();
+              }, 3000);
+            }
             if (handsFree) scheduleHandsFreeRestart(600);
           }
         } catch (err) {

@@ -27,6 +27,8 @@ import asyncio
 import hashlib
 import json
 import os
+import re
+import time
 from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
@@ -766,11 +768,15 @@ class Orchestrator:
                     temperature=0.1,  # low temperature for action planning
                     model=model,
                 ),
-                timeout=120.0,
+                timeout=45.0,
             )
             return proposal if isinstance(proposal, dict) else {"tool_calls": [], "text": ""}
+        except TimeoutError:
+            logger.warning("tool_proposal_timeout", extra={"timeout_s": 45.0})
+            # Fall through to a streamed conversational answer.
+            return {"tool_calls": [], "text": ""}
         except Exception:  # noqa: BLE001 — degrade to conversation
-            return {"tool_calls": [], "text": "I'm unable to plan that action right now."}
+            return {"tool_calls": [], "text": ""}
 
     async def _stream_conversational(
         self,
@@ -785,16 +791,29 @@ class Orchestrator:
         AssistantErrorEvent only — never speakable text — so error details
         cannot be read aloud as if they were the reply.
         """
+        started = time.monotonic()
+        first_token = True
         try:
             stream = self.llm.chat_stream(
-                messages=messages, temperature=0.2, model=model
+                messages=messages, temperature=0.3, model=model
             ).__aiter__()
             while True:
                 try:
                     # Per-token bound: a stalled provider can never hang a turn.
-                    delta = await asyncio.wait_for(stream.__anext__(), timeout=120.0)
+                    delta = await asyncio.wait_for(stream.__anext__(), timeout=60.0)
                 except StopAsyncIteration:
                     break
+                # Strip any <think> blocks defensively (backend already does).
+                delta = re.sub(r"<think>.*?</think>", "", delta, flags=re.DOTALL | re.IGNORECASE)
+                delta = delta.replace("<think>", "").replace("</think>", "")
+                if not delta:
+                    continue
+                if first_token:
+                    first_token = False
+                    logger.info(
+                        "first_token_latency_ms",
+                        extra={"duration_ms": (time.monotonic() - started) * 1000.0},
+                    )
                 yield StreamChunkEvent(delta=delta, turn_id=turn_id)
         except Exception as exc:  # noqa: BLE001 — degrade gracefully
             code = exc.error_code if isinstance(exc, LLMProviderError) else "internal_error"

@@ -59,7 +59,11 @@ ALLOWED_APPLICATIONS: dict[str, str] = {
     "settings": "ms-settings:",
     "vscode": "code",
     "chrome": "chrome",
+    "google chrome": "chrome",
     "edge": "msedge",
+    "msedge": "msedge",
+    "microsoft edge": "msedge",
+    "browser": "msedge",
     "excel": "EXCEL.EXE",
     "word": "WINWORD.EXE",
     "outlook": "OUTLOOK.EXE",
@@ -72,7 +76,10 @@ CLOSABLE_APPLICATIONS: dict[str, str] = {
     "paint": "mspaint.exe",
     "vscode": "Code.exe",
     "chrome": "chrome.exe",
+    "google chrome": "chrome.exe",
     "edge": "msedge.exe",
+    "msedge": "msedge.exe",
+    "browser": "msedge.exe",
 }
 
 # Max search results to return from search_allowed_files.
@@ -126,8 +133,7 @@ class Tool(ABC):
         self.definition = definition
 
     @abstractmethod
-    def execute(self, args: dict[str, Any]) -> ToolResult:
-        ...
+    def execute(self, args: dict[str, Any]) -> ToolResult: ...
 
 
 # ── path safety (filesystem tools) --------------------------------------
@@ -677,8 +683,27 @@ class GetClipboardText(Tool):
         )
 
 
+def _expected_process_name(command: str) -> str | None:
+    """Best-effort process image name to verify a launch via psutil."""
+    low = command.strip().lower()
+    mapping = {
+        "chrome": "chrome.exe",
+        "msedge": "msedge.exe",
+        "code": "Code.exe",
+        "ms-settings:": "SystemSettings.exe",
+        "calc.exe": "CalculatorApp.exe",
+    }
+    if low in mapping:
+        return mapping[low]
+    if low.endswith(".exe"):
+        return command
+    if ":" in low:
+        return None
+    return command + ".exe"
+
+
 class OpenApplication(Tool):
-    """Level 2: open an application from the allowlist (real launch)."""
+    """Level 1: open an application from the allowlist (real launch)."""
 
     def execute(self, args: dict[str, Any]) -> ToolResult:
         name = str(args.get("name", ""))
@@ -710,11 +735,35 @@ class OpenApplication(Tool):
                 error_code="launch_failed",
                 message=str(exc),
             )
+        # Verify the process actually started (best-effort, within 2s).
+        expected = _expected_process_name(command)
+        verified = False
+        if expected is not None:
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                try:
+                    if any(
+                        (proc.info.get("name") or "").lower() == expected.lower()
+                        for proc in psutil.process_iter(["name"])
+                    ):
+                        verified = True
+                        break
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    pass
+                time.sleep(0.25)
+        if verified:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=True,
+                result={"name": name, "command": command, "launched": True, "verified": True},
+                message=f"{name} launched and verified running",
+                verdict="done",
+            )
         return ToolResult(
             tool_id=self.definition.id,
             ok=True,
-            result={"name": name, "command": command, "launched": True},
-            message="launch requested; confirm the window appeared",
+            result={"name": name, "command": command, "launched": True, "verified": False},
+            message="launch requested; could not confirm the process started",
             verdict="unverified",
         )
 
@@ -863,7 +912,12 @@ class WebSearch(Tool):
         url = "https://html.duckduckgo.com/html/?q=" + urllib.parse.quote(query)
         request = urllib.request.Request(  # noqa: S310 - https URL only
             url,
-            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) JARVIS/0.1"},
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                    "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                ),
+            },
         )
         try:
             with urllib.request.urlopen(request, timeout=10) as response:  # noqa: S310 - https only
@@ -907,7 +961,7 @@ class WindowsAgent(Tool):
                     "services/computer-use/setup.ps1, then retry."
                 ),
             )
-        wait_s = max(1, min(int(args.get("wait_s", 15)), 300))
+        wait_s = max(1, min(int(args.get("wait_s", 5)), 300))
         if not task_id:
             request = str(args.get("request", "")).strip()
             if not request:

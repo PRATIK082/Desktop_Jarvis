@@ -83,12 +83,17 @@ export default function App() {
   // it is still streaming, not after the whole reply finishes.
   const ttsBufferRef = useRef("");
   const ttsStreamedRef = useRef(false);
+  const speechSafetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const stopSpeech = useCallback(() => {
     try {
       window.speechSynthesis?.cancel();
     } catch {
       // ignore
+    }
+    if (speechSafetyTimerRef.current) {
+      clearTimeout(speechSafetyTimerRef.current);
+      speechSafetyTimerRef.current = null;
     }
     ttsBufferRef.current = "";
     ttsStreamedRef.current = false;
@@ -97,7 +102,10 @@ export default function App() {
 
   const enqueueSpeech = useCallback(
     (text: string) => {
-      const clean = text.trim();
+      const clean = text
+        .replace(/<think>[\s\S]*?<\/think>/gi, "")
+        .replace(/<\/?think>/gi, "")
+        .trim();
       if (!clean || !speechEnabled || muted || !("speechSynthesis" in window))
         return;
       try {
@@ -120,8 +128,12 @@ export default function App() {
   // Feed streamed answer deltas: every completed sentence is spoken at once.
   const feedSpeechStream = useCallback(
     (delta: string) => {
+      const cleanDelta = delta
+        .replace(/<think>[\s\S]*?<\/think>/gi, "")
+        .replace(/<\/?think>/gi, "");
+      if (!cleanDelta) return;
       ttsStreamedRef.current = true;
-      ttsBufferRef.current += delta;
+      ttsBufferRef.current += cleanDelta;
       const buf = ttsBufferRef.current;
       const boundary = /[.!?](?=\s|$)|\n/g;
       let lastEnd = -1;
@@ -131,20 +143,36 @@ export default function App() {
         ttsBufferRef.current = buf.slice(lastEnd);
         enqueueSpeech(buf.slice(0, lastEnd));
       }
+      if (speechSafetyTimerRef.current) {
+        clearTimeout(speechSafetyTimerRef.current);
+      }
+      speechSafetyTimerRef.current = setTimeout(() => {
+        ttsBufferRef.current = "";
+        ttsStreamedRef.current = false;
+        setIsSpeaking(false);
+        speechSafetyTimerRef.current = null;
+      }, 5000);
     },
-    [enqueueSpeech],
+    [enqueueSpeech, setIsSpeaking],
   );
 
   // Flush the last partial sentence; if nothing streamed (REST fallback),
   // speak the final text as one utterance.
   const finishSpeechStream = useCallback(
     (fullText: string) => {
+      if (speechSafetyTimerRef.current) {
+        clearTimeout(speechSafetyTimerRef.current);
+        speechSafetyTimerRef.current = null;
+      }
       const streamed = ttsStreamedRef.current;
       ttsStreamedRef.current = false;
       const tail = ttsBufferRef.current;
       ttsBufferRef.current = "";
+      const cleanFull = fullText
+        .replace(/<think>[\s\S]*?<\/think>/gi, "")
+        .replace(/<\/?think>/gi, "");
       if (tail.trim()) enqueueSpeech(tail);
-      else if (!streamed) enqueueSpeech(fullText);
+      else if (!streamed) enqueueSpeech(cleanFull);
     },
     [enqueueSpeech],
   );
