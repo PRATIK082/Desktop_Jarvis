@@ -21,6 +21,7 @@ import os
 import secrets
 import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
 from typing import Any, Generic, TypeVar
 
 from fastapi import (
@@ -281,12 +282,28 @@ def _configure_health(app: FastAPI) -> None:
 _EventT = TypeVar("_EventT")
 
 
-class _TurnDispatcher(Generic[_EventT]):
-    """Run socket turns concurrently so one stalled turn cannot starve the next.
+TURN_MODE_INTERRUPT = "interrupt"
+TURN_MODE_QUEUED = "queued"
 
-    The newest user turn wins: a turn still in flight is cancelled. This is a
-    deliberate UX trade-off — a phantom/stalled turn must never block typed
-    input for minutes. Sends are serialised so frames never interleave.
+
+@dataclass(frozen=True)
+class _PendingTurn:
+    user_input: str
+    conversation_id: str
+    request_id: str
+    model: str | None
+
+
+class _TurnDispatcher(Generic[_EventT]):
+    """Dispatch socket turns in one of two runtime modes.
+
+    ``interrupt`` (default): the newest user turn wins — a turn still in
+    flight is cancelled. A phantom/stalled turn must never block typed input.
+
+    ``queued``: strict request→reply. A turn arriving while one is in flight
+    waits its turn; events of different turns never interleave.
+
+    Sends are serialised in both modes so frames never overlap.
     """
 
     def __init__(
@@ -298,6 +315,8 @@ class _TurnDispatcher(Generic[_EventT]):
         self._send = send
         self._send_lock = asyncio.Lock()
         self.active: asyncio.Task[None] | None = None
+        self._queue: asyncio.Queue[_PendingTurn] = asyncio.Queue()
+        self._worker: asyncio.Task[None] | None = None
 
     async def submit(
         self,
@@ -306,32 +325,51 @@ class _TurnDispatcher(Generic[_EventT]):
         conversation_id: str,
         request_id: str,
         model: str | None,
+        mode: str = TURN_MODE_INTERRUPT,
     ) -> None:
+        pending = _PendingTurn(
+            user_input=user_input,
+            conversation_id=conversation_id,
+            request_id=request_id,
+            model=model,
+        )
+        if mode == TURN_MODE_QUEUED:
+            await self._queue.put(pending)
+            if self._worker is None or self._worker.done():
+                self._worker = asyncio.create_task(self._drain_queue())
+            return
         if self.active is not None and not self.active.done():
             self.active.cancel()
         self.active = asyncio.create_task(
-            self._drive(
-                user_input=user_input,
-                conversation_id=conversation_id,
-                request_id=request_id,
-                model=model,
-            )
+            self._drive(pending, clear_active=True)
         )
+
+    async def _drain_queue(self) -> None:
+        try:
+            while True:
+                try:
+                    pending = self._queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                # Awaited inline: the next turn cannot start until this one's
+                # events have all been sent.
+                await self._drive(pending)
+        finally:
+            if self._worker is asyncio.current_task():
+                self._worker = None
 
     async def _drive(
         self,
+        pending: _PendingTurn,
         *,
-        user_input: str,
-        conversation_id: str,
-        request_id: str,
-        model: str | None,
+        clear_active: bool = False,
     ) -> None:
         try:
             async for event in self._run_turn(
-                user_input=user_input,
-                conversation_id=conversation_id,
-                request_id=request_id,
-                model=model,
+                user_input=pending.user_input,
+                conversation_id=pending.conversation_id,
+                request_id=pending.request_id,
+                model=pending.model,
             ):
                 async with self._send_lock:
                     await self._send(event)
@@ -340,19 +378,23 @@ class _TurnDispatcher(Generic[_EventT]):
         except Exception:  # noqa: BLE001 — per-turn safety net, logged below
             logger.exception("ws_turn_failed")
         finally:
-            if self.active is asyncio.current_task():
+            if clear_active and self.active is asyncio.current_task():
                 self.active = None
 
     async def close(self) -> None:
-        """Cancel the in-flight turn and drain it on socket teardown."""
-        task = self.active
-        if task is None:
-            return
-        if not task.done():
+        """Cancel in-flight work and drain it on socket teardown."""
+        tasks = [
+            task
+            for task in (self.active, self._worker)
+            if task is not None and not task.done()
+        ]
+        for task in tasks:
             task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
         self.active = None
+        self._worker = None
 
 
 def _configure_events(app: FastAPI) -> None:
@@ -383,11 +425,21 @@ def _configure_events(app: FastAPI) -> None:
                     if not text.strip() or not request_id:
                         continue
                     ws_model = msg.get("model")
+                    # A client may request strict sequential turns. Never let
+                    # arbitrary strings reach the dispatcher: unknown values
+                    # fall back to the current interrupt behaviour.
+                    ws_mode = msg.get("mode")
+                    mode = (
+                        TURN_MODE_QUEUED
+                        if ws_mode == TURN_MODE_QUEUED
+                        else TURN_MODE_INTERRUPT
+                    )
                     await dispatcher.submit(
                         user_input=text,
                         conversation_id=conversation_id,
                         request_id=request_id,
                         model=str(ws_model) if ws_model else None,
+                        mode=mode,
                     )
                 elif mtype == "approval":
                     try:

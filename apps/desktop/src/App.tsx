@@ -57,6 +57,7 @@ export default function App() {
     activeScreen,
     pendingApproval,
     setPendingApproval,
+    turnMode,
   } = useAssistantStore();
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -537,6 +538,8 @@ export default function App() {
               text,
               conversation_id: "web-turn",
               request_id: turnId,
+              model: selectedModel ?? undefined,
+              mode: turnMode,
             }),
           );
           return;
@@ -613,6 +616,7 @@ export default function App() {
       sidecarUrl,
       authToken,
       selectedModel,
+      turnMode,
       setSidecarUrl,
       setAuthToken,
       setCurrentTurnId,
@@ -1349,6 +1353,8 @@ function SettingsScreen() {
     setBrowserSttEnabled,
     dictationMode,
     setDictationMode,
+    turnMode,
+    setTurnMode,
   } = useAssistantStore();
   const { prefs: layoutPrefs, update: updateLayout } = useLayoutPrefs();
   const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
@@ -1507,6 +1513,26 @@ function SettingsScreen() {
               onChange={(e) => setBrowserSttEnabled(e.target.checked)}
               aria-label="Browser voice recognition"
             />
+          </label>
+          <label className="flex items-center justify-between gap-4">
+            <span className="text-light">
+              Reply mode
+              <span className="block text-xs text-surface-panel">
+                Interrupt: a new question cancels the current answer. Queued:
+                answers finish strictly one at a time.
+              </span>
+            </span>
+            <select
+              value={turnMode}
+              onChange={(e) =>
+                setTurnMode(e.target.value === "queued" ? "queued" : "interrupt")
+              }
+              aria-label="Reply mode"
+              className="rounded border border-surface-panel bg-surface-deep px-2 py-1 text-light"
+            >
+              <option value="interrupt">Interrupt</option>
+              <option value="queued">Queued</option>
+            </select>
           </label>
         </div>
       </Card>

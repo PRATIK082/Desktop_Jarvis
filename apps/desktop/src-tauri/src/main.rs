@@ -16,6 +16,11 @@ struct SidecarHandle {
     port: Mutex<Option<u16>>,
     auth_token: Mutex<Option<String>>,
     internal_auth_token: Mutex<Option<String>>,
+    // React StrictMode invokes the mount effect twice in dev, and both calls
+    // can enter start_sidecar before either has published its port/child.
+    // Serialise spawns so the second call observes the first instead of
+    // launching a second interpreter on a duplicate port.
+    spawn_lock: Mutex<()>,
 }
 
 impl Default for SidecarHandle {
@@ -25,6 +30,7 @@ impl Default for SidecarHandle {
             port: Mutex::new(None),
             auth_token: Mutex::new(None),
             internal_auth_token: Mutex::new(None),
+            spawn_lock: Mutex::new(()),
         }
     }
 }
@@ -108,9 +114,12 @@ async fn start_sidecar(
     handle: State<'_, SidecarHandle>,
     app: AppHandle,
 ) -> Result<HealthResponse, String> {
+    // Hold the spawn lock until the child and port are published (and health
+    // has been polled), so a concurrent second call cannot spawn a duplicate.
+    let _spawn_guard = handle.spawn_lock.lock().unwrap();
     // If already running, return current health instead of spawning a duplicate.
     if handle.port.lock().unwrap().is_some() && handle.child.lock().unwrap().is_some() {
-        return Ok(current_health(handle));
+        return Ok(current_health(&handle));
     }
 
     // Choose a free localhost port securely.
@@ -259,7 +268,7 @@ async fn restart_sidecar(
 
 #[command]
 fn health(handle: State<'_, SidecarHandle>) -> HealthResponse {
-    current_health(handle)
+    current_health(&handle)
 }
 
 #[command]
@@ -276,7 +285,7 @@ fn sidecar_config(handle: State<'_, SidecarHandle>) -> Result<SidecarConfig, Str
     }
 }
 
-fn current_health(handle: State<'_, SidecarHandle>) -> HealthResponse {
+fn current_health(handle: &SidecarHandle) -> HealthResponse {
     let port = *handle.port.lock().unwrap();
     let token = handle.auth_token.lock().unwrap().clone();
     let running = port.is_some() && handle.child.lock().unwrap().is_some();

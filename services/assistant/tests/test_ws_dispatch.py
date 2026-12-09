@@ -80,3 +80,75 @@ async def test_events_of_one_turn_are_sent_in_order() -> None:
     await asyncio.sleep(0)
     await dispatcher.close()
     assert sent == [{"type": "transcript", "text": "hello", "request_id": "r1"}]
+
+
+@pytest.mark.asyncio
+async def test_queued_mode_waits_for_the_running_turn() -> None:
+    """Strict mode: a new turn is queued, not started over a live reply."""
+    fake = _GatedTurns()
+
+    async def send(event: dict[str, object]) -> None:
+        return None
+
+    dispatcher = _TurnDispatcher(fake.run, send)
+    try:
+        await dispatcher.submit(
+            user_input="first", conversation_id="c", request_id="r1", model=None,
+            mode="queued",
+        )
+        await asyncio.sleep(0)
+        assert fake.started == ["r1"]
+
+        await dispatcher.submit(
+            user_input="second", conversation_id="c", request_id="r2", model=None,
+            mode="queued",
+        )
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert fake.started == ["r1"], "queued turn started before the reply finished"
+
+        fake.gates[0].set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert fake.started == ["r1", "r2"]
+        fake.gates[1].set()
+        await asyncio.sleep(0)
+    finally:
+        await dispatcher.close()
+
+
+@pytest.mark.asyncio
+async def test_queued_mode_keeps_each_turns_events_together() -> None:
+    sent: list[dict[str, object]] = []
+
+    async def send(event: dict[str, object]) -> None:
+        sent.append(event)
+
+    class _TwoEvents(_GatedTurns):
+        async def run(self, **kwargs: object) -> AsyncIterator[dict[str, object]]:
+            rid = str(kwargs["request_id"])
+            self.started.append(rid)
+            gate = asyncio.Event()
+            self.gates.append(gate)
+            await gate.wait()
+            yield {"type": "transcript", "text": rid, "request_id": rid}
+            yield {"type": "assistant", "text": rid, "request_id": rid}
+
+    fake = _TwoEvents()
+    dispatcher = _TurnDispatcher(fake.run, send)
+    try:
+        for rid in ("r1", "r2"):
+            await dispatcher.submit(
+                user_input=rid, conversation_id="c", request_id=rid, model=None,
+                mode="queued",
+            )
+        await asyncio.sleep(0)
+        fake.gates[0].set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        fake.gates[1].set()
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+    finally:
+        await dispatcher.close()
+    assert [e["request_id"] for e in sent] == ["r1", "r1", "r2", "r2"]

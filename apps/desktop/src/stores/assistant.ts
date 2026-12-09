@@ -5,6 +5,9 @@ import type {
   ToolSchema,
 } from "../../../../packages/contracts/src/index.ts";
 
+/** "interrupt" cancels the running turn; "queued" waits for it to finish. */
+export type TurnMode = "interrupt" | "queued";
+
 export type AssistantStateStrict =
   | "booting"
   | "checking_dependencies"
@@ -108,6 +111,9 @@ interface AssistantStore {
   setSpeechCancelled: (cancelled: boolean) => void;
   continuousListening: boolean;
   setContinuousListening: (enabled: boolean) => void;
+  /** How a new turn is handled while a previous one is still running. */
+  turnMode: TurnMode;
+  setTurnMode: (mode: TurnMode) => void;
   browserSttEnabled: boolean;
   setBrowserSttEnabled: (enabled: boolean) => void;
   dictationMode: boolean;
@@ -230,6 +236,23 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
   setSpeechCancelled: (cancelled) => set({ speechCancelled: cancelled }),
   continuousListening: false,
   setContinuousListening: (enabled) => set({ continuousListening: enabled }),
+  turnMode: ((): TurnMode => {
+    try {
+      return window.localStorage.getItem("jarvis.turnMode") === "queued"
+        ? "queued"
+        : "interrupt";
+    } catch {
+      return "interrupt";
+    }
+  })(),
+  setTurnMode: (mode) => {
+    set({ turnMode: mode });
+    try {
+      window.localStorage.setItem("jarvis.turnMode", mode);
+    } catch {
+      // ignore
+    }
+  },
   browserSttEnabled: ((): boolean => {
     try {
       return window.localStorage.getItem("jarvis.browserSttEnabled") === "true";
