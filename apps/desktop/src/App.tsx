@@ -361,6 +361,16 @@ export default function App() {
             ? (payload as AssistantEvent[])
             : [payload as AssistantEvent];
           for (const ev of events) {
+            useAssistantStore
+              .getState()
+              .pushVoiceTrace(
+                "event",
+                `${ev.type}${ev.type === "transcript" ? `/${ev.role}` : ""}${
+                  ev.type === "transcript" && ev.role === "assistant"
+                    ? ` chars=${(ev.text ?? "").length}`
+                    : ""
+                }`,
+              );
             processEvent(ev);
             // Speak as the answer streams: each completed sentence is queued
             // immediately, so voice starts within a second of the first one.
@@ -515,7 +525,12 @@ export default function App() {
   const handleSend = useCallback(
     async (textOverride?: string, opts?: { mode?: TurnMode }) => {
       const text = (textOverride ?? inputValueRef.current).trim();
-      if (!text) return;
+      const trace = useAssistantStore.getState().pushVoiceTrace;
+      trace("handle_send", `chars=${text.length} mode=${opts?.mode ?? turnMode}`);
+      if (!text) {
+        trace("handle_send_empty", "no text to send");
+        return;
+      }
       // Barge-in: stop any ongoing speech before sending.
       speechRef.current.stopSpeech();
       const turnId = crypto.randomUUID();
@@ -538,6 +553,12 @@ export default function App() {
       if (textOverride === undefined) setInputValue("");
       // Prefer the streaming WebSocket path: exactly one turn, events arrive
       // live. The REST call below is only a fallback when the socket is down.
+      trace(
+        "ws_state",
+        `open=${wsRef.current?.readyState === WebSocket.OPEN} readyState=${String(
+          wsRef.current?.readyState ?? "null",
+        )}`,
+      );
       if (wsRef.current?.readyState === WebSocket.OPEN) {
         try {
           wsRef.current.send(
@@ -553,11 +574,14 @@ export default function App() {
               mode: opts?.mode ?? turnMode,
             }),
           );
+          trace("ws_sent", `turn=${turnId.slice(0, 8)}`);
           return;
-        } catch {
+        } catch (err) {
+          trace("ws_send_failed", String(err));
           // fall through to REST
         }
       }
+      trace("rest_fallback", `sidecar=${sidecarUrl ?? "null"}`);
       // Authoritative fallback: POST /v1/chat, then feed returned events
       // through the same store reducer the WS path uses.
       try {
@@ -602,9 +626,13 @@ export default function App() {
             // fall through to the status check below with the original 401
           }
         }
-        if (!res.ok) throw new Error(`chat HTTP ${res.status}`);
+        if (!res.ok) {
+          trace("rest_http_error", `status=${res.status}`);
+          throw new Error(`chat HTTP ${res.status}`);
+        }
         const data = await res.json();
         const events = Array.isArray(data.events) ? data.events : [];
+        trace("rest_ok", `events=${events.length}`);
         for (const ev of events) processEvent(ev as AssistantEvent);
         // Iron-Man touch: speak the assistant's final reply out loud.
         const reply = [...events]
@@ -1668,6 +1696,7 @@ function SettingsScreen() {
               aria-label="Dictation mode"
             />
           </label>
+          <VoiceTracePanel />
         </div>
       </Card>
       <CredentialSettings />
@@ -1683,6 +1712,54 @@ function SettingsScreen() {
           </p>
         </div>
       </Card>
+    </div>
+  );
+}
+
+/**
+ * Voice pipeline diagnostics. Shows the last hops of the capture → transcript
+ * → submit → socket → turn chain so a failed voice run names the exact step
+ * that dropped the turn instead of ending in silence.
+ */
+function VoiceTracePanel() {
+  const voiceTrace = useAssistantStore((s) => s.voiceTrace);
+  const clearVoiceTrace = useAssistantStore((s) => s.clearVoiceTrace);
+  const base = voiceTrace[0]?.at ?? 0;
+
+  return (
+    <div className="flex flex-col gap-2 border-t border-surface-panel pt-3">
+      <div className="flex items-center justify-between gap-4">
+        <span className="text-light">
+          Voice diagnostics
+          <span className="block text-xs text-surface-panel">
+            Last {voiceTrace.length} hops of the voice pipeline. Reproduce the
+            problem, then read the last line — it names where it stopped.
+          </span>
+        </span>
+        <Button variant="ghost" size="sm" onClick={clearVoiceTrace}>
+          Clear
+        </Button>
+      </div>
+      <ol
+        className="max-h-56 overflow-auto rounded-lg bg-surface-deep p-2 font-mono text-[11px] leading-5 text-light"
+        aria-label="Voice diagnostics trace"
+      >
+        {voiceTrace.length === 0 ? (
+          <li className="text-surface-panel">No voice activity recorded yet.</li>
+        ) : (
+          voiceTrace.map((entry, index) => (
+            <li key={`${entry.at}-${index}`} className="flex gap-2">
+              <span className="shrink-0 text-accent-cyan">
+                +{String(entry.at - base).padStart(5, "0")}ms
+              </span>
+              <span className="shrink-0 text-light">{entry.hop}</span>
+              {entry.detail ? (
+                <span className="text-surface-panel">{entry.detail}</span>
+              ) : null}
+            </li>
+          ))
+        )}
+      </ol>
     </div>
   );
 }

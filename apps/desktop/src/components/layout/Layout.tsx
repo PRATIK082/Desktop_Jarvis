@@ -246,6 +246,11 @@ export function handsFreeClipAccepted(
  * `isRecording` made it blink on every rejected clip and immediate restart.
  * While the hands-free loop is armed the button stays lit across restarts.
  */
+/** Record one voice-pipeline hop for the Diagnostics panel. */
+function voiceTrace(hop: string, detail?: string): void {
+  useAssistantStore.getState().pushVoiceTrace(hop, detail);
+}
+
 // eslint-disable-next-line react-refresh/only-export-components
 export function micButtonListening(args: {
   isListeningSTT: boolean;
@@ -942,6 +947,10 @@ export function BottomDock({
         isSpeakingRef.current ||
         state === "speaking")
     ) {
+      voiceTrace(
+        "hf_gate_blocked",
+        `echoUnsafe=${isEchoUnsafe()} speakingRef=${isSpeakingRef.current} state=${state}`,
+      );
       scheduleHandsFreeRestart(500);
       return;
     }
@@ -994,6 +1003,14 @@ export function BottomDock({
               handsFreeDiscardRef.current,
             )
           ) {
+            voiceTrace(
+              "hf_clip_rejected",
+              `voiced=${handsFreeVadRef.current.voicedMs}ms vadRan=${
+                handsFreeVadRanRef.current
+              } discard=${handsFreeDiscardRef.current} peak=${handsFreeVadRef.current.peakRms.toFixed(
+                4,
+              )}`,
+            );
             handsFreeDiscardRef.current = false;
             scheduleHandsFreeRestart(300);
             return;
@@ -1002,7 +1019,12 @@ export function BottomDock({
         const blob = new Blob(recordedChunksRef.current, { type: blobType });
         recordedChunksRef.current = [];
         const suffix = blobType === "audio/mp4" ? ".mp4" : ".webm";
+        voiceTrace(
+          "clip_ready",
+          `bytes=${blob.size} handsFree=${handsFree} dictation=${dictationMode}`,
+        );
         if (blob.size < 1000) {
+          voiceTrace("clip_too_small", `bytes=${blob.size}`);
           if (!handsFree) {
             setLastError({
               code: "heard_nothing",
@@ -1027,13 +1049,19 @@ export function BottomDock({
           if (!res.ok) throw new Error(`transcribe HTTP ${res.status}`);
           const data = await res.json();
           const text = typeof data.text === "string" ? data.text.trim() : "";
+          voiceTrace(
+            "stt_result",
+            `chars=${text.length} error=${String(data.error ?? "none")}`,
+          );
           if (text && isIgnorableTranscript(text)) {
+            voiceTrace("stt_ignorable", `text="${text.slice(0, 40)}"`);
             if (handsFree) scheduleHandsFreeRestart(600);
             return;
           }
           if (text && !isIgnorableTranscript(text)) {
             // Hands-free always submits; dictation only applies to push-to-talk.
             if (dictationMode && !handsFree) {
+              voiceTrace("submit", `mode=insert(dictation) chars=${text.length}`);
               onInputChange(text);
               setLiveTranscript(text);
             } else {
@@ -1042,6 +1070,10 @@ export function BottomDock({
               // A barge-in clip (user talked over TTS) interrupts instead.
               const bargeIn = handsFree && handsFreeBargeInRef.current;
               handsFreeBargeInRef.current = false;
+              voiceTrace(
+                "submit",
+                `mode=${bargeIn ? "interrupt" : HANDS_FREE_AUTO_SUBMIT_MODE} handsFree=${handsFree} chars=${text.length}`,
+              );
               onSendMessage(
                 text,
                 handsFree
@@ -1051,6 +1083,7 @@ export function BottomDock({
               if (handsFree) scheduleHandsFreeRestart(800);
             }
           } else {
+            voiceTrace("stt_empty", `error=${String(data.error ?? "none")}`);
             const rawError = typeof data.error === "string" ? data.error : "";
             const friendly =
               rawError === "no_speech"
@@ -1079,6 +1112,7 @@ export function BottomDock({
         }
       };
       mr.start();
+      voiceTrace("rec_start", `handsFree=${handsFree} state=${state}`);
       setIsRecording(true);
       setMicListening(true);
       if (handsFree) {
@@ -1156,9 +1190,14 @@ export function BottomDock({
       isSpeakingRef.current ||
       isEchoUnsafe()
     ) {
+      voiceTrace(
+        "hf_kick_blocked",
+        `browserStt=${browserSttEnabled} recording=${handsFreeRecordingRef.current} speaking=${isSpeakingRef.current} echoUnsafe=${isEchoUnsafe()}`,
+      );
       scheduleHandsFreeRestart(500);
       return;
     }
+    voiceTrace("hf_kick");
     void startRecording(true);
   };
   handsFreeStartRef.current = handsFreeKick;

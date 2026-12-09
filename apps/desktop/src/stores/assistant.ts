@@ -8,6 +8,19 @@ import type {
 /** "interrupt" cancels the running turn; "queued" waits for it to finish. */
 export type TurnMode = "interrupt" | "queued";
 
+/** One diagnostic hop in the voice pipeline (see store.voiceTrace). */
+export interface VoiceTraceEntry {
+  /** Epoch ms when the hop happened. */
+  at: number;
+  /** Short hop name, e.g. "hf_kick", "vad_reject", "ws_send", "turn_done". */
+  hop: string;
+  /** Free-form context: counts, reasons, byte sizes, ids. */
+  detail?: string;
+}
+
+/** Cap the in-memory trace so a long session cannot grow unbounded. */
+const VOICE_TRACE_LIMIT = 80;
+
 export type AssistantStateStrict =
   | "booting"
   | "checking_dependencies"
@@ -120,6 +133,15 @@ interface AssistantStore {
   setDictationMode: (enabled: boolean) => void;
   muted: boolean;
   setMuted: (muted: boolean) => void;
+
+  /**
+   * Ordered record of the last voice hops (capture → transcript → submit →
+   * socket → turn → render). Purely diagnostic: it lets a failing run name
+   * the exact hop that dropped the turn instead of "heard nothing".
+   */
+  voiceTrace: VoiceTraceEntry[];
+  pushVoiceTrace: (hop: string, detail?: string) => void;
+  clearVoiceTrace: () => void;
 
   // Mic / audio
   micEnabled: boolean;
@@ -253,6 +275,16 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
       // ignore
     }
   },
+  voiceTrace: [],
+  pushVoiceTrace: (hop, detail) => {
+    const entry: VoiceTraceEntry = { at: Date.now(), hop, detail };
+    set((prev) => ({
+      voiceTrace: [...prev.voiceTrace, entry].slice(-VOICE_TRACE_LIMIT),
+    }));
+    // Also mirror to the console so a run can be captured without the UI.
+    console.info(`[voice] ${hop}`, detail ?? "");
+  },
+  clearVoiceTrace: () => set({ voiceTrace: [] }),
   browserSttEnabled: ((): boolean => {
     try {
       return window.localStorage.getItem("jarvis.browserSttEnabled") === "true";
