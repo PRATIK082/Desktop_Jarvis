@@ -132,6 +132,100 @@ def is_chat_capable_model(name: str) -> bool:
     lowered = name.lower()
     return not any(hint in lowered for hint in _NON_CHAT_MODEL_HINTS)
 
+
+# Small local models leak their own planning into the `text` field of a
+# structured proposal ("No tool call is needed. The user's request is to ..."),
+# echo the verdict back as a one-word answer ("unverified"), or repeat the same
+# sentence three times. None of that may ever reach the user.
+_PLANNING_SENTENCE = re.compile(
+    r"^(?:no tool call is needed|the user'?s request is|therefore,? ?no tool call"
+    r"|i (?:will|should|need to) (?:inform|check|first|now)"
+    r"|let me (?:check|see|think)|asks? for clarification"
+    r"|based on the (?:user'?s )?request|i am checking|i'?ll check"
+    r"|nothing (?:needs|is) to be done|no action is (?:needed|required)"
+    r"|which is a general instruction)\b",
+    re.IGNORECASE,
+)
+# A tool verdict is not an answer; these words alone mean the model echoed it.
+_BARE_VERDICTS = frozenset({"done", "unverified", "failed", "ask", "started"})
+
+
+def clean_spoken_text(text: str) -> str:
+    """Strip leaked model planning/repetition from a user-facing answer.
+
+    Returns an empty string when nothing legitimate survives, so the caller
+    can fall back to a real streamed answer instead of showing scratchpad.
+    """
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    if cleaned.strip(" .!\"'").lower() in _BARE_VERDICTS:
+        return ""
+    # Split on sentence boundaries but keep the terminators.
+    sentences = re.findall(r"[^.!?]+[.!?]*", cleaned)
+    stripped_sentences = [s.strip() for s in sentences if s.strip()]
+    if not stripped_sentences:
+        return ""
+    # A reply that OPENS with planning is scratchpad end to end: the rest is
+    # elaboration of the same reasoning, never a real answer.
+    if _PLANNING_SENTENCE.match(stripped_sentences[0].lstrip("\"'“”")):
+        return ""
+    kept: list[str] = []
+    seen: set[str] = set()
+    for stripped in stripped_sentences:
+        if _PLANNING_SENTENCE.match(stripped.lstrip("\"'“”")):
+            continue
+        fingerprint = re.sub(r"[^a-z0-9 ]", "", stripped.lower()).strip()
+        if not fingerprint or fingerprint in seen:
+            continue  # drop the verbatim repeats small models emit
+        seen.add(fingerprint)
+        kept.append(stripped)
+    result = " ".join(kept).strip()
+    if result.strip(" .!\"'").lower() in _BARE_VERDICTS:
+        return ""
+    return result
+
+
+def honest_tool_reply(tool_id: str, verdict: str, message: str | None) -> str:
+    """Deterministic answer for a tool that did not demonstrably succeed.
+
+    A small model asked to rephrase an unconfirmed verdict tends to answer
+    with just the word "unverified", so state it plainly ourselves.
+    """
+    detail = _humanize_tool_message(message)
+    if verdict == "unverified":
+        base = "I sent that request but could not confirm it worked"
+    elif verdict == "ask":
+        base = "I have not done that yet — it needs your approval"
+    elif verdict == "started":
+        base = "That has started; I will know the outcome shortly"
+    else:
+        base = "That did not work"
+    return f"{base}: {detail}" if detail else f"{base}."
+
+
+# A tool message is a human sentence, not a traceback: cut exception tails and
+# keep it short so the spoken reply stays listenable.
+_TOOL_MESSAGE_CUT_MIN_CHARS = 30
+_TOOL_MESSAGE_MAX_CHARS = 200
+
+
+def _humanize_tool_message(message: str | None) -> str:
+    """Reduce a tool message to one readable sentence without tracebacks."""
+    text = (message or "").strip()
+    if not text:
+        return ""
+    # Cut at the first exception-ish fragment: "<urlopen error ...>", "Errno".
+    for marker in (" <", "<urlopen", "Errno", "Traceback", "Exception("):
+        index = text.find(marker)
+        if index > _TOOL_MESSAGE_CUT_MIN_CHARS:
+            text = text[:index]
+    text = text.splitlines()[0].strip().rstrip(".")
+    if len(text) > _TOOL_MESSAGE_MAX_CHARS:
+        text = text[: _TOOL_MESSAGE_MAX_CHARS - 3].rstrip() + "…"
+    return text
+
+
 # Recognize only genuine requests, not bare keywords in chatter: "next time",
 # "open source" and "this file" used to start a silent multi-round tool chain.
 _DATETIME_REQUEST = re.compile(
@@ -149,6 +243,10 @@ _NEWS_REQUEST = re.compile(
     r"(?:the )?top(?: [a-z]+)? news\b"
     r"|^(?:what(?:'s| is) )?(?:the )?(?:latest|top) news\b"
 )
+# Broader catch for spoken phrasings like "share market news of today" or
+# "try with Indian news", which the strict pattern above missed — those fell
+# through to plain chat, where the model answered "I don't have access to news".
+_NEWS_KEYWORD = re.compile(r"\b(?:news|headlines)\b")
 # Wi-Fi/network tools: explicit status/list/connect/disconnect requests.
 _NETWORK_REQUEST = re.compile(
     r"^(?:(?:can|could|would) you |please |what(?:'s| is) (?:my |the )?|my )?"
@@ -344,6 +442,10 @@ class Orchestrator:
             return CATEGORY_DOCUMENT
         if _ACTION_VERB_REQUEST.search(text):
             return CATEGORY_LOCAL_ACTION
+        # Checked last: an explicit news/headlines request still needs the news
+        # tool even when it is phrased loosely ("share market news of today").
+        if _NEWS_KEYWORD.search(text):
+            return CATEGORY_LOCAL_ACTION
         return CATEGORY_CONVERSATION
 
     def _retrieve_context(self, category: str, user_input: str) -> dict[str, Any]:
@@ -480,7 +582,7 @@ class Orchestrator:
             yield event
         turn.final_response = "".join(chunks)
 
-    async def _handle_tool_category(
+    async def _handle_tool_category(  # noqa: PLR0911, PLR0915 - explicit pipeline
         self,
         messages: list[dict[str, Any]],
         category: str,
@@ -503,8 +605,13 @@ class Orchestrator:
 
         tool_calls = proposal.get("tool_calls", [])
         if not tool_calls:
-            # Model chose not to call a tool; produce conversational answer.
-            final_response = str(proposal.get("text", ""))
+            # The model declined to call a tool. Its `text` field is often
+            # scratchpad ("No tool call is needed. The user's request is ...")
+            # or a bare verdict echo, so clean it and, when nothing usable
+            # survives, return empty so the caller streams a real answer.
+            final_response = clean_spoken_text(str(proposal.get("text", "")))
+            if not final_response:
+                return True, ""
             events.append(
                 TranscriptEvent(
                     role="assistant",
@@ -727,7 +834,22 @@ class Orchestrator:
             )
         )
 
-        # ── Step 9: return structured result to model -------------
+        # ── Step 9: answer honestly, then return the result to the model ------
+        verdict = result.verdict or ("done" if result.ok else "failed")
+        if verdict in ("unverified", "failed", "ask", "started"):
+            # Asking a small model to rephrase a non-success verdict produced
+            # the bare word "unverified" as the whole reply. Say it ourselves.
+            final_response = honest_tool_reply(tool_id, verdict, result.message)
+            events.append(
+                TranscriptEvent(
+                    role="assistant",
+                    text=final_response,
+                    is_final=False,
+                    turn_id=request_id,
+                )
+            )
+            return True, final_response
+
         sanitized = self._sanitize_for_model(result)
         messages.append(
             {

@@ -23,6 +23,8 @@ from jarvis.orchestration.orchestrator import (
     CATEGORY_MEMORY,
     CATEGORY_SCHEDULED,
     Orchestrator,
+    clean_spoken_text,
+    honest_tool_reply,
 )
 from jarvis.policy.engine import PolicyEngine
 from jarvis.providers.base import MockOllamaProvider
@@ -132,6 +134,10 @@ def _orchestrator() -> Orchestrator:
         "then focus notepad",
         "give me the top news",
         "show me top technology news",
+        "share market top 10 news of today",
+        "Tell me top 10 news of India today",
+        "tell me the share market news today",
+        "try with Indian news",
         "what is my network status",
         "connect to Airtel_chetak",
         "disconnect the wifi",
@@ -369,3 +375,51 @@ async def test_first_stream_chunk_emitted_before_reply_completes() -> None:
                 first_chunk_before_completion = not provider.stream_finished
     assert first_chunk_before_completion, "first chunk was buffered until completion"
     assert deltas == ["Hello", " world", "!"]
+
+
+# ── Leaked model planning must never reach the user -------------------------
+
+@pytest.mark.parametrize(
+    "leaked",
+    [
+        "No tool call is needed. The user's request is to \"try with Indian news,\" "
+        "which is a general instruction without requiring any specific tool execution.",
+        "unverified",
+        "done",
+        "asks for clarification about the issue to check. No tool call is needed",
+        "I will inform them that I cannot proceed with this request.",
+        "Let me check the current status of your computer.",
+    ],
+)
+def test_leaked_planning_is_stripped_from_spoken_text(leaked: str) -> None:
+    """These exact strings appeared as assistant bubbles in the user's UI."""
+    assert clean_spoken_text(leaked) == ""
+
+
+def test_repeated_sentences_are_not_spoken_three_times() -> None:
+    once = "Therefore, no tool call is needed. The user's request is to try Indian news."
+    assert clean_spoken_text(f"{once} {once} {once}") == ""
+
+
+def test_clean_spoken_text_keeps_a_real_answer() -> None:
+    answer = "Notepad is open and focused. Your note is saved."
+    assert clean_spoken_text(answer) == answer
+
+
+def test_honest_reply_never_returns_a_bare_verdict() -> None:
+    reply = honest_tool_reply("get_top_news", "unverified", "the feed timed out")
+    assert "unverified" not in reply.lower()
+    assert "could not confirm" in reply.lower()
+    assert "the feed timed out" in reply
+
+
+def test_honest_reply_drops_traceback_noise() -> None:
+    reply = honest_tool_reply(
+        "get_top_news",
+        "failed",
+        "News is offline - the RSS feed could not be reached: "
+        "<urlopen error [Errno 11001] getaddrinfo failed>",
+    )
+    assert "Errno" not in reply
+    assert "urlopen" not in reply
+    assert reply.lower().startswith("that did not work")
