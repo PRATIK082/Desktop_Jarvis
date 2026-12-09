@@ -473,3 +473,28 @@ describe("the microphone may not cut a reply off", () => {
     expect(MIC_BARGE_IN_ENABLED).toBe(false);
   });
 });
+
+describe("short commands and fast re-arm", () => {
+  it("accepts a short command like 'open Excel'", () => {
+    // ~400ms of voiced audio. The old 800ms floor rejected every short
+    // command, which is why only 7-9 of 10 utterances were ever taken.
+    let state = initialHandsFreeVadState();
+    for (let i = 0; i < 5; i += 1) {
+      state = handsFreeVadFrame(state, 0.02).state;
+    }
+    expect(state.voicedMs).toBe(500);
+    expect(handsFreeClipAccepted(state.voicedMs, true, false)).toBe(true);
+  });
+
+  it("still rejects a 200ms blip", () => {
+    let state = initialHandsFreeVadState();
+    for (let i = 0; i < 2; i += 1) {
+      state = handsFreeVadFrame(state, 0.02).state;
+    }
+    expect(handsFreeClipAccepted(state.voicedMs, true, false)).toBe(false);
+  });
+
+  it("has a short post-speech settle so the next command is heard", () => {
+    expect(SPEECH_SETTLE_COOLDOWN_MS).toBeLessThanOrEqual(500);
+  });
+});

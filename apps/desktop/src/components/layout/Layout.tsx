@@ -115,8 +115,10 @@ export const isSttNoise = isIgnorableTranscript;
 // plus the settle timestamp maintained by the App speech pipeline
 // (store.speechSettledAt).
 
-/** Cooldown after speech fully settles before hands-free may listen again. */
-export const SPEECH_SETTLE_COOLDOWN_MS = 700;
+/** Cooldown after speech fully settles before hands-free may listen again.
+ * Kept short: the reply-similarity guard (isEchoOfReply) already blocks real
+ * echo, so a long wait only delayed the next command. */
+export const SPEECH_SETTLE_COOLDOWN_MS = 450;
 /**
  * Chrome/WebView2 can leave `speechSynthesis.speaking` stuck true after a
  * cancel or pause, and `speechSettledAt` is 0 while speech is considered live.
@@ -145,7 +147,11 @@ export const MIC_BARGE_IN_ENABLED = false;
  * client-side as "heard nothing", so it is set just above the digital-silence
  * floor (0.0005) and well below measured speech. */
 export const HANDS_FREE_VOICED_RMS = 0.004;
-export const HANDS_FREE_MIN_VOICED_MS = 800;
+/** A spoken command as short as "open Excel" is about 400ms of voiced audio,
+ * so the old 800ms floor silently rejected every short command — the reported
+ * "only 7-9 of 10 utterances are taken". The backend confidence gate still
+ * rejects noise decodes, so a low floor here costs nothing. */
+export const HANDS_FREE_MIN_VOICED_MS = 350;
 /** Silence that ends a clip. Must exceed a natural mid-sentence pause:
  * at 1200ms the loop cut users off mid-question and answered half of it. */
 export const HANDS_FREE_SILENCE_STOP_MS = 2200;
@@ -1359,7 +1365,9 @@ export function BottomDock({
               { handsFree, bargeIn },
             );
             setVoiceState(handsFree ? "listening" : "off", "capture");
-            if (handsFree) scheduleHandsFreeRestart(800);
+            // Re-arm fast: the echo gate parks this again the moment the
+            // reply starts, so a long delay only dropped back-to-back commands.
+            if (handsFree) scheduleHandsFreeRestart(250);
           } else {
             voiceTrace("stt_empty", `error=${String(data.error ?? "none")}`);
             if (handsFree) {
