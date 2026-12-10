@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { useAssistantStore } from "../../stores/assistant";
+import {
+  useAssistantStore,
+  voiceStateShowsListening,
+  voiceStateTimeout,
+} from "../../stores/assistant";
+import type { TurnMode, VoiceState } from "../../stores/assistant";
 import { VoiceOrb } from "../voice/VoiceOrb";
 
 // Minimal Web Speech API shapes (not in this project's TS DOM lib).
@@ -33,6 +38,357 @@ const NAV_ITEMS: { id: string; label: string; icon: string }[] = [
 ];
 
 import { useLayoutPrefs } from "../../hooks/useLayoutPrefs";
+
+// Whisper/browser STT boilerplate phrases that are almost never real user
+// speech. Mirrors services/assistant/src/jarvis/audio/providers.py.
+export const STT_HALLUCINATION_PHRASES: ReadonlySet<string> = new Set([
+  "thank you",
+  "thanks for watching",
+  "thank you for watching",
+  "ill see you in the next video",
+  "see you in the next video",
+  "thats what im talking about",
+  "where did the big house go",
+  "please subscribe",
+  "like and subscribe",
+  "subtitles by",
+  "bye",
+  "okay",
+  "you",
+  "the",
+  "so",
+  "i love you",
+  "sorry",
+  "oh",
+  "hmm",
+  "um",
+  "uh",
+  "yeah",
+  "yes",
+  "no",
+  "thanks",
+  "a",
+  "i",
+  "it",
+  "oh my god",
+  "im unable to plan that action right now",
+  "oh i cant believe it",
+  "i cant believe it",
+]);
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function normalizeSttTranscript(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^a-z0-9 ]+/g, "")
+    .trim();
+}
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function isIgnorableTranscript(text: string): boolean {
+  const norm = normalizeSttTranscript(text);
+  if (norm.length < 3) return true;
+  if (STT_HALLUCINATION_PHRASES.has(norm)) return true;
+  const sentences = norm
+    .split(/[.!?]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (sentences.length >= 3 && new Set(sentences).size === 1) return true;
+  return false;
+}
+
+// Aliases for compatibility with backend naming / possible test imports.
+// eslint-disable-next-line react-refresh/only-export-components
+export const isHallucinated = isIgnorableTranscript;
+// eslint-disable-next-line react-refresh/only-export-components
+export const _is_hallucinated = isIgnorableTranscript;
+// eslint-disable-next-line react-refresh/only-export-components
+export const shouldIgnoreTranscript = isIgnorableTranscript;
+// eslint-disable-next-line react-refresh/only-export-components
+export const isSttNoise = isIgnorableTranscript;
+
+// ── Echo hard-gate ─────────────────────────────────────────────────
+// The hands-free mic must never capture JARVIS's own speechSynthesis
+// output: transcribing it feeds the self-talk loop (phantom turns the
+// assistant then answers). The store's isSpeaking flag flickers between
+// queued utterances, so the gate reads the actual speechSynthesis state
+// plus the settle timestamp maintained by the App speech pipeline
+// (store.speechSettledAt).
+
+/** Cooldown after speech fully settles before hands-free may listen again.
+ * Kept short: the reply-similarity guard (isEchoOfReply) already blocks real
+ * echo, so a long wait only delayed the next command. */
+export const SPEECH_SETTLE_COOLDOWN_MS = 450;
+/**
+ * Chrome/WebView2 can leave `speechSynthesis.speaking` stuck true after a
+ * cancel or pause, and `speechSettledAt` is 0 while speech is considered live.
+ * Without a ceiling that combination makes isEchoUnsafe() true forever, which
+ * parked the hands-free loop for minutes (observed: 186s with no retry).
+ * After this long of continuous "busy" with no settle evidence, treat the flag
+ * as stuck and let the mic reopen; the reply-similarity guard still drops any
+ * echo that slips through.
+ */
+export const ECHO_STUCK_BUSY_MS = 25000;
+/** Consecutive parks allowed before the restart loop force-kicks the mic. */
+export const HANDS_FREE_MAX_PARK_RETRIES = 12;
+/** Barge-in needs sustained loud speech, not ambient TV noise. */
+export const BARGE_IN_RMS = 0.09;
+export const BARGE_IN_FRAMES = 8; // consecutive 100ms frames
+/**
+ * Mic-driven barge-in is off. WebView2's echo cancellation leaks the
+ * synthesiser's own voice into the microphone, so speaker bleed crossed the
+ * 0.09 threshold and cancelled replies after ten or twenty words. Interrupting
+ * a reply now uses the Stop button; the mic never cuts speech mid-sentence.
+ */
+export const MIC_BARGE_IN_ENABLED = false;
+/** Hands-free VAD thresholds (per 100ms frame).
+ * Real mics (with echo cancellation + noise suppression) produce ~0.007-0.010
+ * RMS for normal speech. The old 0.015 floor discarded every quiet clip
+ * client-side as "heard nothing", so it is set just above the digital-silence
+ * floor (0.0005) and well below measured speech. */
+export const HANDS_FREE_VOICED_RMS = 0.004;
+/** A spoken command as short as "open Excel" is about 400ms of voiced audio,
+ * so the old 800ms floor silently rejected every short command — the reported
+ * "only 7-9 of 10 utterances are taken". The backend confidence gate still
+ * rejects noise decodes, so a low floor here costs nothing. */
+export const HANDS_FREE_MIN_VOICED_MS = 350;
+/** Silence that ends a clip. Must exceed a natural mid-sentence pause:
+ * at 1200ms the loop cut users off mid-question and answered half of it. */
+export const HANDS_FREE_SILENCE_STOP_MS = 2200;
+/** Hard bound for a clip that never reached the voiced minimum: keep waiting
+ * for the user to finish, but do not stall the loop forever on a blip. */
+export const HANDS_FREE_ABANDON_MS = 6000;
+export const HANDS_FREE_NO_SPEECH_MS = 6000;
+export const HANDS_FREE_QUIET_PEAK_RMS = 0.004;
+
+/** True while the browser synthesizer is speaking or has utterances queued. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function isSpeechSynthesisBusy(): boolean {
+  try {
+    const synth = window.speechSynthesis;
+    return !!synth && (synth.speaking || synth.pending);
+  } catch {
+    return false;
+  }
+}
+
+/** When the synthesizer first reported "busy" in the current streak (0 = idle). */
+let echoBusySince = 0;
+
+/**
+ * True while opening the mic would risk recording JARVIS's own TTS: the
+ * synthesizer is speaking/pending (speech live, speechSettledAt === 0), or
+ * speech has not been quiet for SPEECH_SETTLE_COOLDOWN_MS yet. After a
+ * settle/cancel the timestamp is authoritative — Chrome leaves speaking
+ * stuck true after cancel().
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function isEchoUnsafe(nowMs: number = Date.now()): boolean {
+  const { speechSettledAt, speechCancelled } = useAssistantStore.getState();
+  const settledRecently =
+    speechSettledAt > 0 && nowMs - speechSettledAt < SPEECH_SETTLE_COOLDOWN_MS;
+  const busy = isSpeechSynthesisBusy();
+  // Track how long the synth has claimed to be busy with no settle evidence.
+  // Chrome leaves speechSynthesis.speaking stuck true after cancel(), so a
+  // permanently-true flag must not block the mic forever (it parked the
+  // hands-free loop for minutes). Reset whenever the synth reports idle.
+  if (!busy) {
+    echoBusySince = 0;
+  } else if (echoBusySince === 0) {
+    echoBusySince = nowMs;
+  }
+  const stuckBusy =
+    busy && speechSettledAt === 0 && nowMs - echoBusySince > ECHO_STUCK_BUSY_MS;
+  // Chrome leaves speechSynthesis.speaking stuck true after cancel(). Once
+  // speech has been settled for longer than the cooldown, treat the synth as
+  // stuck and unblock the mic instead of waiting forever.
+  const stuckSettled = speechSettledAt > 0 && nowMs - speechSettledAt > 5000;
+  if (stuckSettled || stuckBusy) return false;
+  // A busy synth is unsafe unless a cancel has already settled it. A fresh
+  // speech start resets the settle timestamp to 0, so it re-blocks even when
+  // the previous utterance had been cancelled.
+  return (
+    (busy && (speechSettledAt === 0 || !speechCancelled)) || settledRecently
+  );
+}
+
+/** Test hook: clears the stuck-busy clock so tests start from a clean slate. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function resetEchoBusyClock(): void {
+  echoBusySince = 0;
+}
+
+/**
+ * What a hands-free kick should do right now. While JARVIS speaks we listen
+ * for a barge-in instead of recording: recording over TTS only produced full
+ * 20s clips of our own echo that transcribed to no_speech, starving the loop.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function handsFreeKickAction(input: {
+  recording: boolean;
+  speaking: boolean;
+}): "retry" | "barge_in_monitor" | "record" {
+  if (input.recording) return "retry";
+  if (input.speaking) return "barge_in_monitor";
+  return "record";
+}
+
+/** Restart parks are bounded so a stuck gate can never park the loop. */
+// eslint-disable-next-line react-refresh/only-export-components
+export function handsFreeShouldForceKick(parkRetries: number): boolean {
+  return parkRetries >= HANDS_FREE_MAX_PARK_RETRIES;
+}
+
+/** Minimum token overlap (Jaccard) that marks a transcript as our own reply. */
+export const ECHO_JACCARD_THRESHOLD = 0.6;
+/** A partial capture this long relative to the reply is treated as echo. */
+export const ECHO_SUBSTRING_RATIO = 0.6;
+
+function transcriptTokens(normalized: string): Set<string> {
+  return new Set(normalized.split(" ").filter((token) => token.length > 0));
+}
+
+/**
+ * Reply-similarity guard for full duplex. Hardware AEC cannot remove every
+ * sample of JARVIS's own voice, so instead of muting the mic while speaking we
+ * compare the transcript with the last spoken reply: an exact/partial capture
+ * of it, or one sharing >=60% of its tokens, is echo and must be dropped.
+ * Genuine new sentences and loose paraphrases stay (they differ in tokens).
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function isEchoOfReply(transcript: string, reply: string): boolean {
+  const said = normalizeSttTranscript(transcript);
+  const spoken = normalizeSttTranscript(reply);
+  if (!said || !spoken) return false;
+  if (
+    said.length >= Math.floor(spoken.length * ECHO_SUBSTRING_RATIO) &&
+    (spoken.includes(said) || said.includes(spoken))
+  ) {
+    return true;
+  }
+  const saidTokens = transcriptTokens(said);
+  const spokenTokens = transcriptTokens(spoken);
+  let shared = 0;
+  saidTokens.forEach((token) => {
+    if (spokenTokens.has(token)) shared += 1;
+  });
+  const union = saidTokens.size + spokenTokens.size - shared;
+  return union > 0 && shared / union >= ECHO_JACCARD_THRESHOLD;
+}
+
+/** Mutable state tracked across the 100ms VAD frames of one clip. */
+export interface HandsFreeVadState {
+  heardSpeech: boolean;
+  voicedMs: number;
+  silenceMs: number;
+  noSpeechMs: number;
+  peakRms: number;
+}
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function initialHandsFreeVadState(): HandsFreeVadState {
+  return {
+    heardSpeech: false,
+    voicedMs: 0,
+    silenceMs: 0,
+    noSpeechMs: 0,
+    peakRms: 0,
+  };
+}
+
+/**
+ * One 100ms VAD frame of the hands-free monitor. "stop" ends the clip for
+ * submission, "discard" ends it without transcription.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function handsFreeVadFrame(
+  state: HandsFreeVadState,
+  rms: number,
+): { state: HandsFreeVadState; action: "continue" | "stop" | "discard" } {
+  const next: HandsFreeVadState = {
+    ...state,
+    peakRms: Math.max(state.peakRms, rms),
+  };
+  if (rms > HANDS_FREE_VOICED_RMS) {
+    next.heardSpeech = true;
+    next.voicedMs = state.voicedMs + 100;
+    next.silenceMs = 0;
+    return { state: next, action: "continue" };
+  }
+  if (state.heardSpeech) {
+    next.silenceMs = state.silenceMs + 100;
+    // Never end a clip that is still below the voiced minimum: the
+    // acceptance rule would throw it away and the turn would be lost
+    // silently. Keep listening so the user can finish their sentence.
+    if (
+      next.silenceMs >= HANDS_FREE_SILENCE_STOP_MS &&
+      state.voicedMs >= HANDS_FREE_MIN_VOICED_MS
+    ) {
+      return { state: next, action: "stop" };
+    }
+    // Abandoned clip: never enough speech, and the user has gone quiet.
+    if (next.silenceMs >= HANDS_FREE_ABANDON_MS) {
+      return { state: next, action: "stop" };
+    }
+    return { state: next, action: "continue" };
+  }
+  next.noSpeechMs = state.noSpeechMs + 100;
+  if (next.noSpeechMs >= HANDS_FREE_NO_SPEECH_MS) {
+    // Quiet mics may never cross the speech threshold: only discard when
+    // the window was truly silent.
+    return {
+      state: next,
+      action: next.peakRms < HANDS_FREE_QUIET_PEAK_RMS ? "discard" : "stop",
+    };
+  }
+  return { state: next, action: "continue" };
+}
+
+/**
+ * Acceptance rule for a finished hands-free clip: it may only be submitted
+ * for transcription when the VAD observed at least HANDS_FREE_MIN_VOICED_MS
+ * of cumulative voiced speech. Clips that overlapped TTS (discard flag) or
+ * that were too short/blippy are thrown away.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function handsFreeClipAccepted(
+  voicedMs: number,
+  vadRan: boolean,
+  discard: boolean,
+): boolean {
+  if (discard) return false;
+  if (vadRan && voicedMs < HANDS_FREE_MIN_VOICED_MS) return false;
+  return true;
+}
+
+/**
+ * Steady "listening" state for the left mic button. In continuous mode the
+ * per-clip record/stop cycle is an internal detail: tying the indicator to
+ * `isRecording` made it blink on every rejected clip and immediate restart.
+ * While the hands-free loop is armed the button stays lit across restarts.
+ */
+/** Record one voice-pipeline hop for the Diagnostics panel. */
+function voiceTrace(hop: string, detail?: string): void {
+  useAssistantStore.getState().pushVoiceTrace(hop, detail);
+}
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function micButtonListening(args: {
+  isListeningSTT: boolean;
+  isRecording: boolean;
+  continuousListening: boolean;
+  muted: boolean;
+  micPermissionGranted: boolean;
+  /** Authoritative state; when present it replaces the flag combination. */
+  voiceState?: VoiceState;
+}): boolean {
+  if (args.muted) return false;
+  if (args.voiceState !== undefined) {
+    return voiceStateShowsListening(args.voiceState);
+  }
+  if (args.isListeningSTT || args.isRecording) return true;
+  return args.continuousListening && args.micPermissionGranted;
+}
 
 export function LeftNav() {
   const { activeScreen, setActiveScreen, ollamaHealthy, micEnabled } =
@@ -123,11 +479,102 @@ export function TelemetryHeader({
     selectedModel,
     micEnabled,
     micPermissionGranted,
-    audioLevel,
+    audioLevelUser,
+    audioLevelAi,
+    inputDeviceId,
+    setAudioLevel,
+    setAudioLevelUser,
+    reducedMotion,
   } = useAssistantStore();
 
-  const level = Math.round(Math.min(1, Math.max(0, audioLevel)) * 100);
+  const levelUser = Math.round(Math.min(1, Math.max(0, audioLevelUser)) * 100);
+  const levelAi = Math.round(Math.min(1, Math.max(0, audioLevelAi)) * 100);
   const micReady = micPermissionGranted && micEnabled;
+
+  // Real microphone level: AnalyserNode RMS pushed to store.audioLevel.
+  useEffect(() => {
+    if (!micPermissionGranted || !micEnabled) {
+      setAudioLevel(0);
+      setAudioLevelUser(0);
+      return;
+    }
+    let stopped = false;
+    let rafId = 0;
+    let stream: MediaStream | null = null;
+    let ctx: AudioContext | null = null;
+    const teardown = () => {
+      stopped = true;
+      cancelAnimationFrame(rafId);
+      stream?.getTracks().forEach((t) => t.stop());
+      stream = null;
+      void ctx?.close().catch(() => undefined);
+      ctx = null;
+    };
+    const constraints: MediaStreamConstraints = {
+      audio: inputDeviceId ? { deviceId: { exact: inputDeviceId } } : true,
+    };
+    navigator.mediaDevices
+      ?.getUserMedia(constraints)
+      .then((s) => {
+        if (stopped) {
+          s.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        stream = s;
+        ctx = new AudioContext();
+        const src = ctx.createMediaStreamSource(s);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 1024;
+        src.connect(analyser);
+        const buf = new Uint8Array(analyser.fftSize);
+        let smoothed = 0;
+        let peak = 0;
+        let peakHold = 0;
+        let lastPush = 0;
+        const tick = () => {
+          if (stopped) return;
+          analyser.getByteTimeDomainData(buf);
+          let sum = 0;
+          for (let i = 0; i < buf.length; i++) {
+            const v = (buf[i] - 128) / 128;
+            sum += v * v;
+          }
+          const rawRms = Math.sqrt(sum / buf.length);
+          const rms = rawRms < 0.003 ? 0 : Math.min(1, rawRms * 2.2);
+          if (rms >= peak) {
+            peak = rms;
+            peakHold = 6;
+          } else if (peakHold > 0) {
+            peakHold -= 1;
+          } else {
+            peak = Math.max(rms, peak * 0.88);
+          }
+          const target = Math.max(rms, peak);
+          smoothed = smoothed * 0.6 + target * 0.4;
+          // Push to the store at ~10Hz, not per animation frame: every
+          // store write re-renders all whole-store subscribers (App).
+          const now = performance.now();
+          if (now - lastPush > 100) {
+            lastPush = now;
+            setAudioLevel(Number(smoothed.toFixed(3)));
+            setAudioLevelUser(Number(smoothed.toFixed(3)));
+          }
+          rafId = requestAnimationFrame(tick);
+        };
+        tick();
+      })
+      .catch(() => {
+        setAudioLevel(0);
+        setAudioLevelUser(0);
+      });
+    return teardown;
+  }, [
+    micPermissionGranted,
+    micEnabled,
+    inputDeviceId,
+    setAudioLevel,
+    setAudioLevelUser,
+  ]);
 
   return (
     <header
@@ -139,18 +586,71 @@ export function TelemetryHeader({
           {title}
         </h1>
         <p className="text-xs text-surface-panel">{subtitle}</p>
-        <div
-          className="mt-2 h-1 w-full max-w-xs overflow-hidden rounded bg-surface-deep"
-          role="meter"
-          aria-valuenow={level}
-          aria-valuemin={0}
-          aria-valuemax={100}
-          aria-label="Audio level"
-        >
+        <div className="mt-2 flex items-center gap-4" aria-label="Live voice">
+          <div className="flex items-center gap-2" aria-label="User audio">
+            <span
+              className="inline-block w-3 h-3 rounded-full bg-accent-cyan"
+              style={{
+                transform: `scale(${(1 + audioLevelUser * 0.8).toFixed(2)})`,
+                boxShadow: `0 0 ${Math.round(8 + audioLevelUser * 20)}px rgb(var(--accent) / ${(
+                  0.3 +
+                  audioLevelUser * 0.5
+                ).toFixed(2)})`,
+                animation: reducedMotion
+                  ? "none"
+                  : "pulse 1.2s ease-in-out infinite",
+              }}
+            />
+            <span className="text-[10px] text-surface-panel">
+              you {Math.round(audioLevelUser * 100)}%
+            </span>
+          </div>
+          <div className="flex items-center gap-2" aria-label="AI audio">
+            <span
+              className="inline-block w-3 h-3 rounded-full bg-accent-blue"
+              style={{
+                transform: `scale(${(1 + audioLevelAi * 0.8).toFixed(2)})`,
+                boxShadow: `0 0 ${Math.round(8 + audioLevelAi * 20)}px rgb(var(--accent) / ${(
+                  0.3 +
+                  audioLevelAi * 0.5
+                ).toFixed(2)})`,
+                animation: reducedMotion
+                  ? "none"
+                  : "pulse 1.2s ease-in-out infinite",
+              }}
+            />
+            <span className="text-[10px] text-surface-panel">
+              ai {Math.round(audioLevelAi * 100)}%
+            </span>
+          </div>
+        </div>
+        <div className="mt-2 flex gap-2 w-full max-w-xs">
           <div
-            className="h-full bg-accent-cyan transition-[width] duration-100"
-            style={{ width: `${level}%` }}
-          />
+            className="h-1 flex-1 overflow-hidden rounded bg-surface-deep"
+            role="meter"
+            aria-valuenow={levelUser}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label="Audio level user"
+          >
+            <div
+              className="h-full bg-accent-cyan transition-[width] duration-100"
+              style={{ width: `${levelUser}%` }}
+            />
+          </div>
+          <div
+            className="h-1 flex-1 overflow-hidden rounded bg-surface-deep"
+            role="meter"
+            aria-valuenow={levelAi}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label="Audio level ai"
+          >
+            <div
+              className="h-full bg-accent-blue transition-[width] duration-100"
+              style={{ width: `${levelAi}%` }}
+            />
+          </div>
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-2 text-xs">
@@ -183,8 +683,51 @@ function isListeningState(state: string): boolean {
   );
 }
 
+/**
+ * Hands-free auto-submits must never cancel the in-flight turn: each VAD
+ * blip submitting in interrupt mode silently killed the reply being
+ * generated ("sent but no response"). Queued mode keeps turns strictly
+ * sequential; only a real barge-in (loud sustained speech over TTS) may
+ * interrupt. Push-to-talk and typed sends keep the user's turnMode.
+ */
+export const HANDS_FREE_AUTO_SUBMIT_MODE: TurnMode = "queued";
+
+/**
+ * Hands-free listening always runs on the local sidecar path
+ * (MediaRecorder → /v1/transcribe), which works fully offline. Browser
+ * SpeechRecognition needs internet: with it enabled the local loop was
+ * disabled entirely and hands-free did nothing except show the
+ * "browser voice recognition lost its connection" error. Browser recognition
+ * stays available for the explicit push-to-talk button only.
+ */
+export const BROWSER_STT_DRIVES_HANDS_FREE = false;
+
+/**
+ * What a finished recording should do:
+ *   send   → submit the transcript as a turn immediately
+ *   insert → fill the composer so the user can review/edit before sending
+ */
+export type CaptureTarget = "send" | "insert";
+
+/**
+ * The one capture-pipeline decision: which target a clip has. Push-to-talk
+ * auto-sends by default (the user must never have to press Send); dictation
+ * mode is the only explicit opt-in to "insert". Hands-free and barge-in clips
+ * always send — a barge-in has to interrupt, and hands-free must stay
+ * conversational.
+ */
+// eslint-disable-next-line react-refresh/only-export-components
+export function selectCaptureTarget(args: {
+  handsFree: boolean;
+  bargeIn: boolean;
+  dictationMode: boolean;
+}): CaptureTarget {
+  if (args.handsFree || args.bargeIn) return "send";
+  return args.dictationMode ? "insert" : "send";
+}
+
 interface BottomDockProps {
-  onSendMessage: (text?: string) => void;
+  onSendMessage: (text?: string, opts?: { mode?: TurnMode }) => void;
   inputValue: string;
   onInputChange: (value: string) => void;
 }
@@ -208,7 +751,6 @@ export function BottomDock({
     setMicEnabled,
     setLastError,
     inputDeviceId,
-    setMicListening,
     continuousListening,
     setContinuousListening,
     muted,
@@ -218,13 +760,23 @@ export function BottomDock({
     isSpeaking,
     dictationMode,
     setLiveTranscript,
+    voiceState,
+    setVoiceState,
+    voiceStatus,
+    setVoiceStatus,
   } = useAssistantStore();
 
+  // One authoritative state drives the dock: the legacy `state` flags are
+  // only a fallback for paths that have not migrated yet.
   const isListening =
-    state === "recording" || state === "transcribing" || state === "speaking";
+    voiceState !== "off" ||
+    state === "recording" ||
+    state === "transcribing" ||
+    state === "speaking";
 
   const handleInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Enter") {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
       onSendMessage();
     }
   };
@@ -244,6 +796,10 @@ export function BottomDock({
   continuousListeningRef.current = continuousListening;
   const mutedRef = useRef(muted);
   mutedRef.current = muted;
+  const sidecarUrlRef = useRef(sidecarUrl);
+  sidecarUrlRef.current = sidecarUrl;
+  const authTokenRef = useRef(authToken);
+  authTokenRef.current = authToken;
 
   // Hands-free loop for the sidecar STT path (MediaRecorder → /v1/transcribe).
   const handsFreeStartRef = useRef<(() => void) | null>(null);
@@ -252,20 +808,98 @@ export function BottomDock({
     null,
   );
   const handsFreeAudioCtxRef = useRef<AudioContext | null>(null);
-  const handsFreeHeardSpeechRef = useRef(false);
-  const handsFreeSilenceMsRef = useRef(0);
-  const handsFreeNoSpeechMsRef = useRef(0);
-  const handsFreePeakRmsRef = useRef(0);
+  // Per-clip VAD state: cumulative voiced ms, trailing silence, etc.
+  const handsFreeVadRef = useRef<HandsFreeVadState>(initialHandsFreeVadState());
+  // True when the per-clip RMS monitor actually ran (analyser available).
+  const handsFreeVadRanRef = useRef(false);
+  // Consecutive hands-free clips recorded without a working analyser.
+  const handsFreeBlindClipRef = useRef(0);
+  // True when this clip started from a barge-in (user talked over TTS):
+  // that clip alone may interrupt the in-flight turn, the rest queue.
+  const handsFreeBargeInRef = useRef(false);
+
+  // Stop spoken output everywhere it can be interrupted (barge-in, mute,
+  // stop button) and tell the app to drop its pending-TTS buffer.
+  const stopSpeechOutput = () => {
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {
+      // Speech synthesis unavailable.
+    }
+    try {
+      // Mark speech as settled right here too (the app listener mirrors
+      // this): the echo gate must open again after a cancel even if Chrome
+      // leaves speechSynthesis.speaking stuck true.
+      useAssistantStore.getState().setSpeechSettledAt(Date.now());
+    } catch {
+      // ignore
+    }
+    try {
+      window.dispatchEvent(new CustomEvent("jarvis:speech-stopped"));
+    } catch {
+      // ignore
+    }
+  };
   const handsFreeDiscardRef = useRef(false);
   const handsFreeRestartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
+  // Consecutive parks while the echo gate blocks the restart. Bounded so a
+  // stuck synthesizer flag can delay the mic but never park it indefinitely.
+  const handsFreeParkRetriesRef = useRef(0);
 
   // Barge-in: listen while the assistant speaks so the user can interrupt.
   const bargeInStreamRef = useRef<MediaStream | null>(null);
   const bargeInCtxRef = useRef<AudioContext | null>(null);
   const bargeInTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const bargeInFramesRef = useRef(0);
+  const bargeInDuckedRef = useRef(false);
+
+  // Full duplex without muting: while the user talks over JARVIS, pause the
+  // synthesizer (the only reliable volume control in browsers) and resume it
+  // if the speech was not a real barge-in.
+  /**
+   * Ducking is trace-only now. WebView2's speechSynthesis pause()/resume() is
+   * unreliable: a pause that never resumes truncates the reply mid-sentence,
+   * which is exactly what users reported ("it covered two or three sentences
+   * and then the voice just stopped"). A real barge-in still stops speech
+   * outright through stopSpeechOutput().
+   */
+  const duckSpeechOutput = (ducked: boolean) => {
+    if (bargeInDuckedRef.current === ducked) return;
+    bargeInDuckedRef.current = ducked;
+    voiceTrace(ducked ? "tts_ducked" : "tts_resumed");
+  };
+
+  /**
+   * The single capture-pipeline sink. Browser SpeechRecognition and the
+   * MediaRecorder/sidecar path both end here with an explicit target, so
+   * "send" vs "insert" can never diverge between paths.
+   */
+  const submitTranscript = (
+    rawText: string,
+    target: CaptureTarget,
+    ctx: { handsFree: boolean; bargeIn: boolean },
+  ) => {
+    const text = rawText.trim();
+    if (!text) return;
+    voiceTrace(
+      "submit_target",
+      `target=${target} handsFree=${ctx.handsFree} bargeIn=${ctx.bargeIn} chars=${text.length}`,
+    );
+    if (target === "insert") {
+      onInputChange(text);
+      setLiveTranscript(text);
+      document.getElementById("jarvis-chat-input")?.focus();
+      return;
+    }
+    onSendMessage(
+      text,
+      ctx.handsFree
+        ? { mode: ctx.bargeIn ? "interrupt" : HANDS_FREE_AUTO_SUBMIT_MODE }
+        : undefined,
+    );
+  };
 
   const startListening = async () => {
     const w = window as unknown as {
@@ -297,12 +931,9 @@ export function BottomDock({
       }
       recognitionRef.current = null;
     }
-    // Barge-in: the user takes the floor — stop any ongoing speech first.
-    try {
-      window.speechSynthesis?.cancel();
-    } catch {
-      // Speech synthesis unavailable; continue to recognition.
-    }
+    // Barge-in: the user takes the floor - stop any ongoing speech first.
+    setVoiceState("arming", "capture");
+    stopSpeechOutput();
     // Open the selected mic for the audio-level meter + permission.
     try {
       const stream = await navigator.mediaDevices?.getUserMedia({
@@ -310,10 +941,11 @@ export function BottomDock({
       });
       stream?.getTracks().forEach((t) => t.stop());
       setMicPermissionGranted(true);
+      // Capture works — keep the mic status indicator truthful.
+      setMicEnabled(true);
     } catch {
       setMicPermissionGranted(false);
     }
-    setMicListening(true);
     try {
       const rec = new SR();
       recognitionRef.current = rec;
@@ -323,20 +955,35 @@ export function BottomDock({
       setIsListeningSTT(true);
       rec.onresult = (ev: SpeechRecognitionResultEvent) => {
         const transcript: string = ev?.results?.[0]?.[0]?.transcript ?? "";
-        if (transcript.trim()) {
-          if (dictationMode) {
-            onInputChange(transcript.trim());
-            setLiveTranscript(transcript.trim());
-          } else {
-            onSendMessage(transcript.trim());
-          }
-        } else
+        const trimmed = transcript.trim();
+        if (!trimmed) {
           setLastError({
             code: "heard_nothing",
             message:
               "No speech detected. Check microphone selection in Settings → Microphone and try again.",
             recoverable: true,
           });
+          setTimeout(() => {
+            useAssistantStore.getState().clearLastError();
+          }, 3000);
+          return;
+        }
+        if (isIgnorableTranscript(trimmed)) {
+          // Ignore noise / phantom transcripts.
+          voiceTrace("stt_ignorable", `text="${trimmed.slice(0, 40)}"`);
+          return;
+        }
+        // Push-to-talk never needs the Send button: the target helper sends
+        // unless dictation was explicitly enabled.
+        submitTranscript(
+          trimmed,
+          selectCaptureTarget({
+            handsFree: false,
+            bargeIn: false,
+            dictationMode,
+          }),
+          { handsFree: false, bargeIn: false },
+        );
       };
       rec.onerror = (ev: { error?: string }) => {
         const kind = ev?.error ?? "unknown";
@@ -366,13 +1013,14 @@ export function BottomDock({
       rec.onend = () => {
         recognitionRef.current = null;
         setIsListeningSTT(false);
-        setMicListening(false);
+        setVoiceState("off", "capture");
       };
       rec.start();
+      setVoiceState("listening", "capture");
     } catch {
       recognitionRef.current = null;
       setIsListeningSTT(false);
-      setMicListening(false);
+      setVoiceState("off", "capture");
       document.getElementById("jarvis-chat-input")?.focus();
     }
   };
@@ -402,6 +1050,8 @@ export function BottomDock({
     bargeInStreamRef.current?.getTracks().forEach((t) => t.stop());
     bargeInStreamRef.current = null;
     bargeInFramesRef.current = 0;
+    // Never leave the synthesizer paused after the monitor stops.
+    duckSpeechOutput(false);
     if (ctx) {
       void ctx.close().catch(() => undefined);
     }
@@ -410,15 +1060,16 @@ export function BottomDock({
   const startBargeInMonitor = () => {
     if (bargeInTimerRef.current || bargeInStreamRef.current) return;
     if (!continuousListeningRef.current || mutedRef.current) return;
+    // A full-duplex clip already monitors the mic for barge-in; a second
+    // stream would only duplicate work.
+    if (handsFreeRecordingRef.current) return;
     void (async () => {
       try {
         const stream = await navigator.mediaDevices.getUserMedia({
           audio: {
             echoCancellation: true,
             noiseSuppression: true,
-            ...(inputDeviceId
-              ? { deviceId: { exact: inputDeviceId } }
-              : {}),
+            ...(inputDeviceId ? { deviceId: { exact: inputDeviceId } } : {}),
           },
         });
         if (!isSpeakingRef.current) {
@@ -441,22 +1092,33 @@ export function BottomDock({
             sum += v * v;
           }
           const rms = Math.sqrt(sum / data.length);
-          if (rms > 0.06) {
+          // Barge-in requires sustained, clearly-loud speech. The old
+          // RMS>0.06 × 3 frames fired on ambient TV noise, cancelling the
+          // reply and handing the mic to the TV (echo loop feeder).
+          if (rms > BARGE_IN_RMS) {
             bargeInFramesRef.current += 1;
+            duckSpeechOutput(true);
           } else {
             bargeInFramesRef.current = 0;
+            duckSpeechOutput(false);
           }
-          if (bargeInFramesRef.current >= 3) {
-            try {
-              window.speechSynthesis?.cancel();
-            } catch {
-              // ignore
-            }
+          if (
+            MIC_BARGE_IN_ENABLED &&
+            bargeInFramesRef.current >= BARGE_IN_FRAMES &&
+            useAssistantStore.getState().voiceState === "speaking"
+          ) {
+            voiceTrace("barge_in", `rms=${rms.toFixed(3)} monitor=speech`);
+            stopSpeechOutput();
+            duckSpeechOutput(false);
             const store = useAssistantStore.getState();
             store.setIsSpeaking(false);
             if (store.state === "speaking") store.setState("idle");
             isSpeakingRef.current = false;
             cleanupBargeIn();
+            // A real barge-in takes the voice UI over from TTS and the next
+            // clip carries the user's interruption (target send, interrupt).
+            setVoiceState("capturing", "capture");
+            handsFreeBargeInRef.current = true;
             scheduleHandsFreeRestart(50);
           }
         }, 100);
@@ -466,8 +1128,11 @@ export function BottomDock({
     })();
   };
 
-  // Self-healing restart: keeps polling while the assistant is still
-  // thinking/speaking so hands-free always comes back after an answer.
+  // Self-healing restart for hands-free. Full duplex: the mic may reopen while
+  // JARVIS is still speaking (echo is dropped later by the reply-similarity
+  // guard), so only an already-running clip defers the restart. The post-speech
+  // settle cooldown is still honoured as a cheap guard against capturing the
+  // tail of an utterance.
   const scheduleHandsFreeRestart = (delayMs = 600) => {
     if (!continuousListeningRef.current || mutedRef.current) return;
     if (handsFreeRestartTimerRef.current) {
@@ -477,16 +1142,34 @@ export function BottomDock({
       handsFreeRestartTimerRef.current = null;
       if (!continuousListeningRef.current || mutedRef.current) return;
       if (
-        isSpeakingRef.current ||
         handsFreeRecordingRef.current ||
         mediaRecorderRef.current?.state === "recording"
       ) {
-        if (isSpeakingRef.current && !handsFreeRecordingRef.current) {
-          startBargeInMonitor();
-        }
-        scheduleHandsFreeRestart(500);
+        scheduleHandsFreeRestart(400);
         return;
       }
+      const speechJustSettled = isEchoUnsafe() && !isSpeakingRef.current;
+      if (speechJustSettled) {
+        // ~700ms cooldown after speech settles (or the synth is still
+        // pending) — restart shortly instead of opening over the tail.
+        handsFreeParkRetriesRef.current += 1;
+        if (handsFreeShouldForceKick(handsFreeParkRetriesRef.current)) {
+          // The gate has blocked long enough that it may be stuck; kick
+          // anyway. startRecording re-checks the gate, and any echo that
+          // slips through is dropped by the reply-similarity guard.
+          voiceTrace(
+            "hf_force_kick",
+            `parks=${handsFreeParkRetriesRef.current}`,
+          );
+          handsFreeParkRetriesRef.current = 0;
+          cleanupBargeIn();
+          handsFreeStartRef.current?.();
+          return;
+        }
+        scheduleHandsFreeRestart(250);
+        return;
+      }
+      handsFreeParkRetriesRef.current = 0;
       cleanupBargeIn();
       handsFreeStartRef.current?.();
     }, delayMs);
@@ -495,27 +1178,38 @@ export function BottomDock({
   const startRecording = async (handsFree = false) => {
     if (mediaRecorderRef.current?.state === "recording") return;
     if (!sidecarUrl || !authToken) {
-      setLastError({
-        code: "sidecar_disconnected",
-        message: "Sidecar is not connected yet.",
-        recoverable: true,
-      });
       if (handsFree) scheduleHandsFreeRestart(2000);
+      else {
+        setLastError({
+          code: "sidecar_disconnected",
+          message: "Sidecar is not connected yet.",
+          recoverable: true,
+        });
+        setTimeout(() => {
+          useAssistantStore.getState().clearLastError();
+        }, 3000);
+      }
       return;
     }
-    if (
-      handsFree &&
-      (isSpeakingRef.current || state === "thinking" || state === "speaking")
-    ) {
-      scheduleHandsFreeRestart(500);
-      return;
+    if (handsFree) {
+      // Full duplex: recording during TTS is allowed (hardware AEC + the
+      // reply-similarity guard keep our own voice out of the turn). Only a
+      // clip that is already running defers a new one.
+      if (isSpeakingRef.current) {
+        voiceTrace("capture_during_tts", "full-duplex capture");
+      } else if (isEchoUnsafe()) {
+        // Post-speech settle cooldown: too soon after our own voice.
+        voiceTrace("hf_gate_blocked", `echoUnsafe=true state=${state}`);
+        scheduleHandsFreeRestart(300);
+        return;
+      }
     }
-    // Barge-in: stop any ongoing speech.
-    try {
-      window.speechSynthesis?.cancel();
-    } catch {
-      // ignore
-    }
+    // A new user clip takes the floor: stop any ongoing speech. While TTS is
+    // speaking in full duplex the voice state stays "speaking" until the
+    // monitor confirms a real barge-in — and a hands-free clip must NOT cancel
+    // the reply it was started alongside.
+    if (!isSpeakingRef.current) setVoiceState("arming", "capture");
+    if (!handsFree) stopSpeechOutput();
     try {
       // Echo cancellation keeps JARVIS's own spoken replies out of the
       // recording, otherwise Whisper transcribes them as user speech.
@@ -529,6 +1223,9 @@ export function BottomDock({
         audio: audioConstraints,
       });
       setMicPermissionGranted(true);
+      // Capture demonstrably works — the mic status indicator must say so
+      // (micReady = permission && micEnabled was stuck "off" before).
+      setMicEnabled(true);
       recordedChunksRef.current = [];
       const mimeType = MediaRecorder.isTypeSupported("audio/webm")
         ? "audio/webm"
@@ -547,24 +1244,69 @@ export function BottomDock({
         handsFreeRecordingRef.current = false;
         mediaRecorderRef.current = null;
         setIsRecording(false);
-        setMicListening(false);
-        if (handsFree && handsFreeDiscardRef.current) {
-          handsFreeDiscardRef.current = false;
-          scheduleHandsFreeRestart(300);
-          return;
+        setVoiceState("transcribing", "capture");
+        if (handsFree) {
+          // Echo/VAD acceptance rule: clips that overlapped TTS (discard
+          // flag set by the monitor) or that never accumulated >=800ms of
+          // voiced audio are thrown away without transcription — phantom
+          // blips must not become turns. Never silently: every reject is
+          // traced and surfaced in the single voice status line.
+          if (
+            !handsFreeClipAccepted(
+              handsFreeVadRef.current.voicedMs,
+              handsFreeVadRanRef.current,
+              handsFreeDiscardRef.current,
+            )
+          ) {
+            voiceTrace(
+              "hf_clip_rejected",
+              `voiced=${handsFreeVadRef.current.voicedMs}ms vadRan=${
+                handsFreeVadRanRef.current
+              } discard=${handsFreeDiscardRef.current} peak=${handsFreeVadRef.current.peakRms.toFixed(
+                4,
+              )}`,
+            );
+            setVoiceStatus(
+              "Heard only a blip — still listening. Speak a full sentence.",
+            );
+            handsFreeDiscardRef.current = false;
+            setVoiceState("listening", "capture");
+            scheduleHandsFreeRestart(150);
+            return;
+          }
         }
         const blob = new Blob(recordedChunksRef.current, { type: blobType });
         recordedChunksRef.current = [];
         const suffix = blobType === "audio/mp4" ? ".mp4" : ".webm";
+        voiceTrace(
+          "clip_ready",
+          `bytes=${blob.size} handsFree=${handsFree} dictation=${dictationMode}`,
+        );
         if (blob.size < 1000) {
+          // Not silent any more: trace + status + immediate restart so the
+          // hands-free loop is never parked by a micro-clip.
+          voiceTrace("clip_too_small", `bytes=${blob.size}`);
+          if (handsFree) {
+            voiceTrace(
+              "hf_clip_rejected",
+              `reason=too_small bytes=${blob.size}`,
+            );
+          }
+          setVoiceStatus("Microphone clip was too short — still listening.");
+          if (handsFree) {
+            setVoiceState("listening", "capture");
+            scheduleHandsFreeRestart(100);
+            return;
+          }
           setLastError({
             code: "heard_nothing",
-            message: handsFree
-              ? "Nothing heard yet — keeping the mic open."
-              : "Recording too short — hold the mic longer.",
+            message: "Recording too short — hold the mic longer.",
             recoverable: true,
           });
-          if (handsFree) scheduleHandsFreeRestart(600);
+          setTimeout(() => {
+            useAssistantStore.getState().clearLastError();
+          }, 3000);
+          setVoiceState("off", "capture");
           return;
         }
         try {
@@ -578,24 +1320,79 @@ export function BottomDock({
           if (!res.ok) throw new Error(`transcribe HTTP ${res.status}`);
           const data = await res.json();
           const text = typeof data.text === "string" ? data.text.trim() : "";
-          if (text) {
-            // Hands-free always submits; dictation only applies to push-to-talk.
-            if (dictationMode && !handsFree) {
-              onInputChange(text);
-              setLiveTranscript(text);
-            } else {
-              onSendMessage(text);
-              if (handsFree) scheduleHandsFreeRestart(800);
+          voiceTrace(
+            "stt_result",
+            `chars=${text.length} error=${String(data.error ?? "none")}`,
+          );
+          const bargeIn = handsFree && handsFreeBargeInRef.current;
+          if (text && isIgnorableTranscript(text)) {
+            voiceTrace("stt_ignorable", `text="${text.slice(0, 40)}"`);
+            if (handsFree) {
+              voiceTrace("hf_clip_rejected", "reason=ignorable");
             }
+            setVoiceStatus("Ignored background noise — still listening.");
+            handsFreeBargeInRef.current = false;
+            setVoiceState(handsFree ? "listening" : "off", "capture");
+            if (handsFree) scheduleHandsFreeRestart(300);
+            return;
+          }
+          if (
+            text &&
+            isEchoOfReply(text, useAssistantStore.getState().lastSpokenReply)
+          ) {
+            // Self-talk guard: AEC leaves some of our own reply behind, so a
+            // transcript that matches it is dropped as echo (not muted).
+            voiceTrace(
+              "echo_dropped",
+              `chars=${text.length} replyChars=${
+                useAssistantStore.getState().lastSpokenReply.length
+              }`,
+            );
+            if (handsFree) {
+              voiceTrace("hf_clip_rejected", "reason=echo");
+            }
+            setVoiceStatus("Ignored my own reply — go ahead.");
+            handsFreeBargeInRef.current = false;
+            setVoiceState(handsFree ? "listening" : "off", "capture");
+            if (handsFree) scheduleHandsFreeRestart(150);
+            return;
+          }
+          if (text) {
+            handsFreeBargeInRef.current = false;
+            submitTranscript(
+              text,
+              selectCaptureTarget({ handsFree, bargeIn, dictationMode }),
+              { handsFree, bargeIn },
+            );
+            setVoiceState(handsFree ? "listening" : "off", "capture");
+            // Re-arm fast: the echo gate parks this again the moment the
+            // reply starts, so a long delay only dropped back-to-back commands.
+            if (handsFree) scheduleHandsFreeRestart(250);
           } else {
-            setLastError({
-              code: "heard_nothing",
-              message:
-                (typeof data.error === "string" && data.error) ||
-                "No speech detected. Try again or use typed input.",
-              recoverable: true,
-            });
-            if (handsFree) scheduleHandsFreeRestart(600);
+            voiceTrace("stt_empty", `error=${String(data.error ?? "none")}`);
+            if (handsFree) {
+              voiceTrace("hf_clip_rejected", "reason=empty_transcript");
+            }
+            const rawError = typeof data.error === "string" ? data.error : "";
+            const friendly =
+              rawError === "no_speech"
+                ? "No speech detected. Try again or use typed input."
+                : rawError ||
+                  "No speech detected. Try again or use typed input.";
+            setVoiceStatus(friendly);
+            handsFreeBargeInRef.current = false;
+            setVoiceState(handsFree ? "listening" : "off", "capture");
+            if (!handsFree) {
+              setLastError({
+                code: "heard_nothing",
+                message: friendly,
+                recoverable: true,
+              });
+              setTimeout(() => {
+                useAssistantStore.getState().clearLastError();
+              }, 3000);
+            }
+            if (handsFree) scheduleHandsFreeRestart(300);
           }
         } catch (err) {
           setLastError({
@@ -603,24 +1400,43 @@ export function BottomDock({
             message: `Transcription failed: ${err}`,
             recoverable: true,
           });
+          setVoiceStatus("Transcription failed — still listening.");
+          setVoiceState(handsFree ? "listening" : "off", "capture");
           if (handsFree) scheduleHandsFreeRestart(1500);
         }
       };
       mr.start();
+      voiceTrace("rec_start", `handsFree=${handsFree} state=${state}`);
       setIsRecording(true);
-      setMicListening(true);
+      if (isSpeakingRef.current) {
+        // Full duplex: keep "speaking" until sustained speech proves a real
+        // barge-in (the monitor then flips to "capturing").
+        voiceTrace("capture_duplex", "clip running while TTS speaks");
+      } else {
+        setVoiceState("capturing", "capture");
+      }
       if (handsFree) {
         handsFreeRecordingRef.current = true;
         handsFreeDiscardRef.current = false;
-        handsFreeHeardSpeechRef.current = false;
-        handsFreeSilenceMsRef.current = 0;
-        handsFreeNoSpeechMsRef.current = 0;
-        handsFreePeakRmsRef.current = 0;
+        handsFreeVadRef.current = initialHandsFreeVadState();
+        handsFreeVadRanRef.current = false;
         try {
           // Simple RMS monitor: auto-stop after speech + ~1.2s silence,
-          // or discard after 8s of pure silence (keeps the loop alive).
-          const ctx = new AudioContext();
+          // discard after 10s of pure silence (keeps the loop alive), and
+          // detect a real barge-in while JARVIS is speaking.
+          // Some WebView2 builds only expose the webkit-prefixed constructor
+          // and a suspended context reports all-zero samples.
+          const AudioCtor =
+            window.AudioContext ??
+            (
+              window as unknown as {
+                webkitAudioContext?: typeof AudioContext;
+              }
+            ).webkitAudioContext;
+          if (!AudioCtor) throw new Error("AudioContext unavailable");
+          const ctx = new AudioCtor();
           handsFreeAudioCtxRef.current = ctx;
+          if (ctx.state === "suspended") void ctx.resume();
           const source = ctx.createMediaStreamSource(stream);
           const analyser = ctx.createAnalyser();
           analyser.fftSize = 1024;
@@ -634,25 +1450,73 @@ export function BottomDock({
               sum += v * v;
             }
             const rms = Math.sqrt(sum / data.length);
-            if (rms > handsFreePeakRmsRef.current) handsFreePeakRmsRef.current = rms;
-            if (rms > 0.015) {
-              handsFreeHeardSpeechRef.current = true;
-              handsFreeSilenceMsRef.current = 0;
-            } else if (handsFreeHeardSpeechRef.current) {
-              handsFreeSilenceMsRef.current += 100;
-              if (handsFreeSilenceMsRef.current >= 1200) stopRecording();
-            } else {
-              handsFreeNoSpeechMsRef.current += 100;
-              if (handsFreeNoSpeechMsRef.current >= 10000) {
-                // Quiet mics may never cross the speech threshold: only
-                // discard when the window was truly silent.
-                handsFreeDiscardRef.current = handsFreePeakRmsRef.current < 0.006;
-                stopRecording();
-              }
+            const speakingNow =
+              useAssistantStore.getState().voiceState === "speaking";
+            if (speakingNow && rms > BARGE_IN_RMS) {
+              // Sustained user-level energy over TTS: duck it, and hand the
+              // floor over once it is clearly a barge-in.
+              bargeInFramesRef.current += 1;
+              duckSpeechOutput(true);
+            } else if (speakingNow) {
+              bargeInFramesRef.current = 0;
+              duckSpeechOutput(false);
+            }
+            if (
+              MIC_BARGE_IN_ENABLED &&
+              speakingNow &&
+              bargeInFramesRef.current >= BARGE_IN_FRAMES
+            ) {
+              voiceTrace("barge_in", `rms=${rms.toFixed(3)} monitor=clip`);
+              stopSpeechOutput();
+              duckSpeechOutput(false);
+              const store = useAssistantStore.getState();
+              store.setIsSpeaking(false);
+              if (store.state === "speaking") store.setState("idle");
+              isSpeakingRef.current = false;
+              handsFreeBargeInRef.current = true;
+              // This clip is the user's interruption: interrupt the stale
+              // turn instead of queueing behind it.
+              setVoiceState("capturing", "capture");
+              bargeInFramesRef.current = 0;
+            }
+            // While TTS is live, only loud user speech counts; echo bleed is
+            // ignored so a reply cannot keep a clip alive.
+            const vadRms =
+              speakingNow && (!MIC_BARGE_IN_ENABLED || rms <= BARGE_IN_RMS)
+                ? 0
+                : rms;
+            const frame = handsFreeVadFrame(handsFreeVadRef.current, vadRms);
+            handsFreeVadRef.current = frame.state;
+            if (frame.action === "discard") {
+              handsFreeDiscardRef.current = true;
+              stopRecording();
+            } else if (frame.action === "stop") {
+              stopRecording();
             }
           }, 100);
+          handsFreeVadRanRef.current = true;
+          handsFreeBlindClipRef.current = 0;
         } catch {
-          // Analyser unavailable: the recording cap still ends the turn.
+          // Without a live analyser we cannot tell speech from room tone.
+          // Recording anyway produced a blind 20s clip that STT rejected on
+          // every cycle, so the app looked like it was listening while
+          // capturing nothing. End this clip now and say so instead.
+          voiceTrace("hf_monitor_unavailable", "AudioContext/AnalyserNode failed");
+          handsFreeBlindClipRef.current += 1;
+          handsFreeDiscardRef.current = true;
+          if (handsFreeBlindClipRef.current >= 2) {
+            setVoiceStatus(
+              "Microphone audio is not reaching the analyser — check the input device.",
+            );
+            setLastError({
+              code: "mic_no_signal",
+              message:
+                "Hands-free cannot read the microphone signal. Choose another input device in Settings → Microphone, or use push-to-talk.",
+              recoverable: true,
+            });
+          }
+          // Deferred: stopRecording is declared after startRecording.
+          window.setTimeout(() => stopRecording(), 0);
         }
       }
       if (recordingTimerRef.current) clearTimeout(recordingTimerRef.current);
@@ -666,25 +1530,41 @@ export function BottomDock({
       );
     } catch (err) {
       setMicPermissionGranted(false);
+      setVoiceState("off", "capture");
       setLastError({
         code: "mic_access_failed",
         message: `Could not access microphone: ${err}`,
         recoverable: true,
       });
+      setVoiceStatus("Microphone unavailable — check the input device.");
       if (handsFree) scheduleHandsFreeRestart(3000);
     }
   };
 
   const handsFreeKick = () => {
     if (!continuousListeningRef.current || mutedRef.current) return;
-    if (
-      browserSttEnabled ||
-      handsFreeRecordingRef.current ||
-      isSpeakingRef.current
-    ) {
+    // Hands-free always uses the local sidecar path. Browser SpeechRecognition
+    // needs internet, so it must never block (or replace) offline HF listening;
+    // it stays available only for the explicit push-to-talk button.
+    const action = handsFreeKickAction({
+      recording: handsFreeRecordingRef.current,
+      speaking: isSpeakingRef.current,
+    });
+    if (action === "retry") {
+      voiceTrace("hf_kick_blocked", `recording=${handsFreeRecordingRef.current}`);
       scheduleHandsFreeRestart(500);
       return;
     }
+    if (action === "barge_in_monitor") {
+      // Recording over TTS only captured our own echo for the full 20s cap and
+      // transcribed to no_speech. Listen for a sustained barge-in instead, then
+      // record the user's actual interruption.
+      voiceTrace("hf_kick", "while speaking -> barge-in monitor");
+      startBargeInMonitor();
+      scheduleHandsFreeRestart(700);
+      return;
+    }
+    voiceTrace("hf_kick");
     void startRecording(true);
   };
   handsFreeStartRef.current = handsFreeKick;
@@ -699,6 +1579,50 @@ export function BottomDock({
     }
   };
 
+  // Hard timeouts: the voice state can never stick (arming > 5s,
+  // capturing > 20s, transcribing > 60s, thinking > 90s). The reducer is pure
+  // and unit-tested; this is the only place that acts on it.
+  useEffect(() => {
+    const watchdog = setInterval(() => {
+      const store = useAssistantStore.getState();
+      const now = Date.now();
+      if (store.voiceStatus !== null && now - store.voiceStatusAt > 8000) {
+        store.setVoiceStatus(null);
+      }
+      if (store.voiceStateEnteredAt === 0) return;
+      const action = voiceStateTimeout(
+        store.voiceState,
+        store.voiceStateEnteredAt,
+        now,
+      );
+      if (action.kind === "none") return;
+      voiceTrace("voicestate_timeout", action.reason);
+      if (action.kind === "force_stop") {
+        stopRecording();
+        store.setVoiceStatus(
+          "Recording hit the 20s limit — transcribing what was captured.",
+        );
+        store.setVoiceState(action.next, "capture");
+        return;
+      }
+      if (action.kind === "error") {
+        stopRecording();
+        store.setLastError({
+          code: action.code,
+          message: action.message,
+          recoverable: true,
+        });
+        store.setVoiceStatus(action.message);
+        store.setVoiceState(action.next, "capture");
+        return;
+      }
+      store.setVoiceStatus("Voice input timed out — ready when you are.");
+      store.setVoiceState("off", "capture");
+    }, 1000);
+    return () => clearInterval(watchdog);
+    // stopRecording only touches refs; the interval reads live store state.
+  }, []);
+
   // Continuous (hands-free) listening mode.
   const continuousRecRef = useRef<SpeechRecognitionInstance | null>(null);
   const accumulatedRef = useRef<string>("");
@@ -711,7 +1635,12 @@ export function BottomDock({
   const continuousRetryDelayRef = useRef(250);
 
   useEffect(() => {
-    if (!continuousListening || muted || !browserSttEnabled) {
+    if (
+      !BROWSER_STT_DRIVES_HANDS_FREE ||
+      !continuousListening ||
+      muted ||
+      !browserSttEnabled
+    ) {
       if (continuousRecRef.current) {
         try {
           continuousRecRef.current.stop?.();
@@ -728,7 +1657,7 @@ export function BottomDock({
         clearTimeout(continuousRestartTimerRef.current);
         continuousRestartTimerRef.current = null;
       }
-      setMicListening(false);
+      setVoiceState("off", "capture");
       return;
     }
 
@@ -749,9 +1678,18 @@ export function BottomDock({
 
     const startRec = () => {
       if (continuousRecRef.current) return;
-      // Don't listen while the assistant is speaking (avoid echo).
-      if (isSpeakingRef.current) return;
+      // Full duplex: opening the mic while JARVIS speaks is allowed; echo is
+      // dropped by isEchoOfReply after transcription. Only the post-speech
+      // settle cooldown is still respected.
+      if (isEchoUnsafe() && !isSpeakingRef.current) {
+        if (continuousRestartTimerRef.current) {
+          clearTimeout(continuousRestartTimerRef.current);
+        }
+        continuousRestartTimerRef.current = setTimeout(startRec, 400);
+        return;
+      }
       try {
+        setVoiceState("arming", "capture");
         const rec = new SR();
         continuousRecRef.current = rec;
         rec.lang = "en-US";
@@ -783,15 +1721,36 @@ export function BottomDock({
               const text = accumulatedRef.current.trim();
               accumulatedRef.current = "";
               if (!text) return;
+              // Ignore phantom short transcripts (noise, single chars).
+              if (isIgnorableTranscript(text)) {
+                voiceTrace("stt_ignorable", `text="${text.slice(0, 40)}"`);
+                voiceTrace(
+                  "hf_clip_rejected",
+                  "reason=ignorable source=browser",
+                );
+                setVoiceStatus("Ignored background noise — still listening.");
+                return;
+              }
+              // Self-talk guard: drop our own reply instead of muting the mic.
+              if (
+                isEchoOfReply(
+                  text,
+                  useAssistantStore.getState().lastSpokenReply,
+                )
+              ) {
+                voiceTrace(
+                  "echo_dropped",
+                  `chars=${text.length} source=browser`,
+                );
+                voiceTrace("hf_clip_rejected", "reason=echo source=browser");
+                setVoiceStatus("Ignored my own reply — go ahead.");
+                return;
+              }
               // Voice commands.
               const lower = text.toLowerCase();
               if (/\bmute\b/.test(lower) && !/\bunmute\b/.test(lower)) {
                 setMuted(true);
-                try {
-                  window.speechSynthesis?.cancel();
-                } catch {
-                  // ignore
-                }
+                stopSpeechOutput();
                 return;
               }
               if (/\bunmute\b/.test(lower)) {
@@ -806,7 +1765,12 @@ export function BottomDock({
                 setContinuousListening(true);
                 return;
               }
-              onSendMessage(text);
+              // Browser hands-free auto-submit always targets "send" and
+              // queues behind the in-flight turn (HANDS_FREE_AUTO_SUBMIT_MODE).
+              submitTranscript(text, "send", {
+                handsFree: true,
+                bargeIn: false,
+              });
             }, 1200);
           }
         };
@@ -837,22 +1801,20 @@ export function BottomDock({
         rec.onend = () => {
           continuousRecRef.current = null;
           // Auto-restart unless muted-off or disabled.
-          if (
-            continuousListeningRef.current &&
-            !mutedRef.current &&
-            !isSpeakingRef.current
-          ) {
+          if (continuousListeningRef.current && !mutedRef.current) {
+            // Full duplex: a restart during TTS is allowed; only the
+            // post-speech settle cooldown delays it.
+            const delay =
+              isEchoUnsafe() && !isSpeakingRef.current
+                ? 500
+                : continuousRetryDelayRef.current;
             if (continuousRestartTimerRef.current) {
               clearTimeout(continuousRestartTimerRef.current);
             }
-            continuousRestartTimerRef.current = setTimeout(
-              startRec,
-              continuousRetryDelayRef.current,
-            );
+            continuousRestartTimerRef.current = setTimeout(startRec, delay);
           }
         };
         // Open mic for level meter.
-        setMicListening(true);
         try {
           navigator.mediaDevices
             ?.getUserMedia({
@@ -866,8 +1828,10 @@ export function BottomDock({
           // ignore
         }
         rec.start();
+        setVoiceState("listening", "capture");
       } catch {
         continuousRecRef.current = null;
+        setVoiceState("off", "capture");
         // "already started" / transient failures: retry instead of dying.
         if (
           continuousListeningRef.current &&
@@ -899,16 +1863,36 @@ export function BottomDock({
         clearTimeout(continuousRestartTimerRef.current);
         continuousRestartTimerRef.current = null;
       }
-      setMicListening(false);
+      setVoiceState("off", "capture");
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [continuousListening, muted, browserSttEnabled]);
 
   // Hands-free loop for the sidecar STT path (MediaRecorder → /v1/transcribe).
+  // This is the only hands-free engine: it is local, so it works offline and
+  // does not depend on the browser-recognition setting.
   useEffect(() => {
-    if (!continuousListening || muted || browserSttEnabled) return;
+    if (!continuousListening || muted) {
+      setVoiceState("off", "capture");
+      return;
+    }
     handsFreeStartRef.current?.();
+    // Self-healing watchdog: state-transition effects can leave the mic
+    // parked forever if a backend state never returns to idle. Re-kick only
+    // when nothing is recording, so this cannot open a second MediaRecorder.
+    // Full duplex means speaking does not block a kick.
+    const watchdog = setInterval(() => {
+      if (!continuousListeningRef.current || mutedRef.current) return;
+      if (!sidecarUrlRef.current || !authTokenRef.current) return;
+      if (
+        !handsFreeRecordingRef.current &&
+        mediaRecorderRef.current?.state !== "recording"
+      ) {
+        handsFreeStartRef.current?.();
+      }
+    }, 1500);
     return () => {
+      clearInterval(watchdog);
       if (handsFreeRestartTimerRef.current) {
         clearTimeout(handsFreeRestartTimerRef.current);
         handsFreeRestartTimerRef.current = null;
@@ -922,36 +1906,36 @@ export function BottomDock({
       cleanupHandsFreeMonitor();
       cleanupBargeIn();
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [continuousListening, muted, browserSttEnabled]);
 
   // Pause/resume continuous listening around assistant speech.
   useEffect(() => {
-    isSpeakingRef.current =
-      isSpeaking ||
-      state === "speaking" ||
-      state === "thinking" ||
-      state === "transcribing";
-    if (!isSpeakingRef.current) cleanupBargeIn();
-    if (!continuousListening) return;
+    // Only block the mic for actual TTS output. During thinking/transcribing
+    // the user must still be able to speak (barge-in / interrupt), otherwise
+    // hands-free stays parked for the whole model inference (30-120s).
+    isSpeakingRef.current = isSpeaking || state === "speaking";
+    // Mirror the backend turn machine into the authoritative voice state.
+    // The resolve rules keep capture states intact, so this never fights a
+    // clip that is running in full duplex.
     if (isSpeakingRef.current) {
-      if (continuousRecRef.current) {
-        try {
-          continuousRecRef.current.stop?.();
-        } catch {
-          // ignore
-        }
-        continuousRecRef.current = null;
-      }
-    } else if (browserSttEnabled) {
-      if (!continuousRecRef.current) {
-        // restart after speech ends
-        const t = setTimeout(() => {
-          continuousStartRef.current?.();
-        }, 400);
-        return () => clearTimeout(t);
-      }
+      setVoiceState("speaking", "speech");
+    } else if (
+      state === "thinking" ||
+      state === "proposing_action" ||
+      state === "executing"
+    ) {
+      setVoiceState("thinking", "speech");
     } else {
-      // Sidecar hands-free: resume listening once the answer is done.
+      setVoiceState("off", "speech");
+    }
+    if (!isSpeakingRef.current) cleanupBargeIn();
+    // The browser STT loop runs continuously; the sidecar loop restarts per
+    // clip, so it is kicked explicitly. Neither is stopped during TTS any
+    // more (full duplex), only barge-in is armed as a fallback.
+    if (continuousListening && isSpeakingRef.current) {
+      startBargeInMonitor();
+    } else if (continuousListening) {
       scheduleHandsFreeRestart(400);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -1006,8 +1990,25 @@ export function BottomDock({
             else void startRecording();
           }}
           disabled={muted || isListeningSTT}
-          listening={isListeningSTT || isRecording}
+          listening={micButtonListening({
+            isListeningSTT,
+            isRecording,
+            continuousListening,
+            muted,
+            micPermissionGranted,
+            voiceState,
+          })}
         />
+        {voiceStatus ? (
+          <span
+            className="max-w-[16rem] truncate text-xs text-status-idle"
+            role="status"
+            aria-live="polite"
+            title={voiceStatus}
+          >
+            {voiceStatus}
+          </span>
+        ) : null}
       </div>
 
       {/* Center: typed input + model indicator */}
@@ -1080,11 +2081,7 @@ export function BottomDock({
           variant="danger"
           size="sm"
           onClick={() => {
-            try {
-              speechSynthesis.cancel();
-            } catch {
-              // no-op
-            }
+            stopSpeechOutput();
           }}
           disabled={!isListening}
           title="Stop"
@@ -1288,11 +2285,28 @@ export function RightPanel() {
 }
 
 export function HomeDashboard() {
-  const { state, ollamaHealthy, micEnabled, micPermissionGranted } =
-    useAssistantStore();
+  const {
+    state,
+    ollamaHealthy,
+    micEnabled,
+    micPermissionGranted,
+    audioLevelUser,
+    audioLevelAi,
+    reducedMotion,
+  } = useAssistantStore();
 
   return (
     <div className="p-6 space-y-6">
+      <style>{`
+        @keyframes jarvis-voice-float {
+          0%, 100% { transform: translateY(0); }
+          50% { transform: translateY(-8px); }
+        }
+        @keyframes jarvis-bar-bounce {
+          0%, 100% { transform: scaleY(0.35); }
+          50% { transform: scaleY(1); }
+        }
+      `}</style>
       <div>
         <h1 className="text-2xl font-bold text-light">Home</h1>
         <p className="text-surface-panel">
@@ -1300,8 +2314,32 @@ export function HomeDashboard() {
         </p>
       </div>
 
-      <div className="hud-panel flex items-center justify-center py-6">
-        <VoiceOrb />
+      <div className="hud-panel flex flex-col items-center justify-center py-6 gap-4">
+        <div
+          style={{
+            animation: reducedMotion
+              ? "none"
+              : "jarvis-voice-float 2.4s ease-in-out infinite",
+          }}
+        >
+          <VoiceOrb />
+        </div>
+        <div className="flex flex-col sm:flex-row items-center justify-center gap-6 w-full">
+          <div className="flex flex-col items-center gap-1">
+            <span className="text-xs text-surface-panel">You</span>
+            <LiveVoiceWave
+              audioLevel={audioLevelUser}
+              reducedMotion={reducedMotion}
+            />
+          </div>
+          <div className="flex flex-col items-center gap-1">
+            <span className="text-xs text-surface-panel">JARVIS</span>
+            <LiveVoiceWave
+              audioLevel={audioLevelAi}
+              reducedMotion={reducedMotion}
+            />
+          </div>
+        </div>
       </div>
 
       <Card padding="lg">
@@ -1397,6 +2435,51 @@ export function HomeDashboard() {
           <li>"Search my knowledge base for project notes"</li>
         </ul>
       </div>
+    </div>
+  );
+}
+
+function LiveVoiceWave({
+  audioLevel,
+  reducedMotion,
+}: {
+  audioLevel: number;
+  reducedMotion: boolean;
+}) {
+  const bars = 12;
+  return (
+    <div
+      className="flex items-end justify-center gap-1 h-12"
+      aria-label="Live voice level"
+      role="meter"
+      aria-valuenow={Math.round(audioLevel * 100)}
+      aria-valuemin={0}
+      aria-valuemax={100}
+    >
+      {Array.from({ length: bars }).map((_, i) => {
+        const phase = (i / bars) * Math.PI * 2;
+        const h = Math.max(
+          4,
+          Math.round(
+            4 +
+              audioLevel * 44 * (0.5 + 0.5 * Math.sin(phase + audioLevel * 4)),
+          ),
+        );
+        return (
+          <span
+            key={i}
+            className="wave-bar w-1.5 rounded-full bg-accent-cyan/80"
+            style={{
+              height: `${h}px`,
+              animation: reducedMotion
+                ? "none"
+                : `jarvis-bar-bounce ${0.6 + (i % 3) * 0.15}s ease-in-out infinite`,
+              animationDelay: `${i * 0.05}s`,
+              opacity: 0.4 + audioLevel * 0.6,
+            }}
+          />
+        );
+      })}
     </div>
   );
 }

@@ -1,4 +1,8 @@
-import { useAssistantStore } from "../../stores/assistant";
+import { useEffect, useState } from "react";
+import {
+  useAssistantStore,
+  voiceStateShowsListening,
+} from "../../stores/assistant";
 import { Badge } from "../common/Badge";
 
 interface VoiceOrbProps {
@@ -6,15 +10,50 @@ interface VoiceOrbProps {
 }
 
 export function VoiceOrb({ className = "" }: VoiceOrbProps) {
-  const { state, audioLevel, micEnabled, reducedMotion } = useAssistantStore();
+  const {
+    state,
+    audioLevel,
+    micEnabled,
+    reducedMotion,
+    voiceState,
+    voiceStatus,
+  } = useAssistantStore();
 
+  // The orb reads the one authoritative voice state; the legacy turn machine
+  // is only a fallback for paths that have not migrated to voiceState yet.
+  const legacyState = voiceState === "off" ? state : null;
   const isListening =
-    state === "recording" ||
-    state === "wake_word_listening" ||
-    state === "transcribing";
-  const isSpeaking = state === "speaking";
-  const isThinking = state === "thinking" || state === "proposing_action";
+    voiceStateShowsListening(voiceState) ||
+    legacyState === "recording" ||
+    legacyState === "wake_word_listening" ||
+    legacyState === "transcribing";
+  const isSpeaking = voiceState === "speaking" || legacyState === "speaking";
+  const isThinking =
+    voiceState === "thinking" ||
+    legacyState === "thinking" ||
+    legacyState === "proposing_action";
   const isError = state === "error";
+  const label =
+    voiceState !== "off"
+      ? voiceState
+      : state === "proposing_action"
+        ? "thinking"
+        : state;
+
+  // Elapsed-time counter while thinking, so the user sees progress even when
+  // the model takes 30-120s to emit the first token.
+  const [thinkingElapsed, setThinkingElapsed] = useState(0);
+  useEffect(() => {
+    if (!isThinking) {
+      setThinkingElapsed(0);
+      return;
+    }
+    const start = Date.now();
+    const id = setInterval(() => {
+      setThinkingElapsed(Math.floor((Date.now() - start) / 1000));
+    }, 500);
+    return () => clearInterval(id);
+  }, [isThinking]);
 
   // Base size scales with audio level when listening; scale + glow follow
   // the live level while speaking. Sizes go through inline style because
@@ -63,7 +102,7 @@ export function VoiceOrb({ className = "" }: VoiceOrbProps) {
           boxShadow: glow,
         }}
         role="status"
-        aria-label={`JARVIS voice orb, state: ${state}`}
+        aria-label={`JARVIS voice orb, state: ${label}`}
         aria-live="polite"
       >
         {/* Inner pulse ring */}
@@ -88,16 +127,31 @@ export function VoiceOrb({ className = "" }: VoiceOrbProps) {
               ? "error"
               : isListening || isSpeaking
                 ? "ok"
-                : state === "idle"
+                : voiceState === "off" && state === "idle"
                   ? "idle"
                   : "warn"
           }
         >
-          {state
+          {label
             .replace(/_/g, " ")
             .replace(/\b\w/g, (c: string) => c.toUpperCase())}
+          {isThinking && thinkingElapsed > 0 ? ` · ${thinkingElapsed}s` : ""}
         </Badge>
       </div>
+      {voiceStatus ? (
+        <p
+          className="max-w-[20rem] text-center text-xs text-status-idle"
+          role="status"
+          aria-live="polite"
+        >
+          {voiceStatus}
+        </p>
+      ) : null}
+      {isThinking && (
+        <p className="text-xs text-status-idle">
+          Generating reply… (large models can take 30-120s)
+        </p>
+      )}
       {!micEnabled && (
         <p className="text-xs text-status-idle">Microphone disabled</p>
       )}

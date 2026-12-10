@@ -5,8 +5,13 @@ and the end-to-end pipeline using deterministic mock providers.
 """
 
 import asyncio
+import io
+import wave
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
+from typing import Any
 
+import httpx
 import pytest
 
 import jarvis.audio.devices as devmod
@@ -23,20 +28,20 @@ from jarvis.providers.base import MockSTTProvider, MockTTSProvider
 
 # ── VAD tests ──────────────────────────────────────────────────────────
 
-def test_vad_detects_speech_above_threshold():
+def test_vad_detects_speech_above_threshold() -> None:
     vad = VoiceActivityDetector(threshold=0.01)
     # Loud 16-bit PCM chunk (near max amplitude)
     loud = b"\xff\x7f" * 100  # ~16384 amplitude
     assert vad.is_speech(loud) is True
 
 
-def test_vad_rejects_silence_below_threshold():
+def test_vad_rejects_silence_below_threshold() -> None:
     vad = VoiceActivityDetector(threshold=0.5)
     silent = b"\x00\x00" * 100
     assert vad.is_speech(silent) is False
 
 
-def test_vad_threshold_clamping():
+def test_vad_threshold_clamping() -> None:
     vad = VoiceActivityDetector(threshold=0.02)
     vad.set_threshold(2.0)  # above 1.0 → clamped
     assert vad.threshold_value == 1.0
@@ -66,13 +71,13 @@ async def test_buffer_close_unblocks_consumer():
 
 # ── Device tests ───────────────────────────────────────────────────────
 
-def test_audio_device_dataclass():
+def test_audio_device_dataclass() -> None:
     d = AudioDevice(id="0", name="Mic", is_input=True, sample_rate=16000, channels=1)
     assert d.id == "0"
     assert d.is_input is True
 
 
-def test_device_manager_no_backend(monkeypatch):
+def test_device_manager_no_backend(monkeypatch: pytest.MonkeyPatch) -> None:
     # Force sounddevice to be unavailable
     monkeypatch.setattr(devmod, "_sd", None)
     mgr = AudioDeviceManager()
@@ -84,13 +89,13 @@ def test_device_manager_no_backend(monkeypatch):
 
 # ── Provider availability tests ────────────────────────────────────────
 
-def test_faster_whisper_available_flag():
+def test_faster_whisper_available_flag() -> None:
     stt = FasterWhisperSTT()
     # available is True/False depending on install; just check it's a bool
     assert isinstance(stt.available, bool)
 
 
-def test_piper_available_flag():
+def test_piper_available_flag() -> None:
     tts = PiperTTS()
     assert isinstance(tts.available, bool)
 
@@ -201,7 +206,7 @@ class _UnhealthyWakeWordProvider:
         return False
 
 
-def test_openwakeword_available_flag():
+def test_openwakeword_available_flag() -> None:
     ww = OpenWakeWordProvider()
     assert isinstance(ww.available, bool)
 
@@ -324,7 +329,7 @@ async def test_wake_word_disabled_uses_mock():
 
 # ── E2: lazy provider wiring tests ─────────────────────────────────────
 
-def test_e2_stt_lazy_init_never_downloads():
+def test_e2_stt_lazy_init_never_downloads() -> None:
     """Construction must not load models or require packages."""
     stt = FasterWhisperSTT()
     assert stt.model_name == settings.stt_model
@@ -373,7 +378,7 @@ async def test_e2_tts_synthesize_without_package_yields_nothing(monkeypatch):
     assert out == []
 
 
-def test_e2_audio_status_shape():
+def test_e2_audio_status_shape() -> None:
     """get_audio_status reports provider names + install flags, no secrets."""
     status = get_audio_status()
     assert set(status) == {
@@ -396,7 +401,7 @@ async def test_e2_pipeline_warm_up_never_raises():
     assert set(results) == {"stt", "tts"}
 
 
-def test_e2_pipeline_defaults_follow_settings():
+def test_e2_pipeline_defaults_follow_settings() -> None:
     """Default providers follow settings selection (E2: faster_whisper/piper)."""
     orig_stt = settings.stt_provider
     orig_tts = settings.tts_provider
@@ -411,3 +416,296 @@ def test_e2_pipeline_defaults_follow_settings():
     finally:
         settings.stt_provider = orig_stt
         settings.tts_provider = orig_tts
+
+
+# ── STT evidence-gating tests ──────────────────────────────────────────
+def test_is_hallucinated_catches_phantom_phrases() -> None:
+    phantoms = [
+        "the",
+        "So,",
+        "Thank you.",
+        "I love you.",
+        "Sorry.",
+        "Oh, I can't believe it",
+        "I'm unable to plan that action right now",
+    ]
+    for phrase in phantoms:
+        assert provmod._is_hallucinated(phrase), phrase
+
+
+def test_is_hallucinated_keeps_real_speech() -> None:
+    assert provmod._is_hallucinated("hello jarvis") is False
+    assert provmod._is_hallucinated("what is the weather today") is False
+
+
+def test_transcribe_samples_without_model_returns_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(provmod, "WhisperModel", None)
+    stt = FasterWhisperSTT()
+    assert stt._transcribe_samples([]) == ""
+
+
+# ── STT confidence-gating tests (avg_logprob, stubbed model) ────────────
+
+
+@dataclass
+class _FakeSegment:
+    """Mimics a faster-whisper segment: text plus confidence fields."""
+
+    text: str
+    no_speech_prob: float
+    avg_logprob: float
+    start: float
+    end: float
+
+
+class _StubWhisperModel:
+    """Model stub returning canned segments per call — never downloads."""
+
+    def __init__(self, responses: list[list[_FakeSegment]]) -> None:
+        self._responses = list(responses)
+        self.calls: list[dict[str, Any]] = []
+
+    def transcribe(self, samples: Any, **kwargs: Any) -> tuple[list[_FakeSegment], Any]:
+        self.calls.append(dict(kwargs))
+        segments = self._responses.pop(0) if self._responses else []
+        return segments, None
+
+
+def _stt_with_stub(
+    monkeypatch: pytest.MonkeyPatch, responses: list[list[_FakeSegment]]
+) -> FasterWhisperSTT:
+    """FasterWhisperSTT wired to the stub model; energy gate bypassed so
+    the tests never depend on numpy being installed."""
+    stt = FasterWhisperSTT()
+    stt._model = _StubWhisperModel(responses)
+    monkeypatch.setattr(stt, "_has_audible_energy", lambda samples, duration_s: True)
+    return stt
+
+
+def _seg(
+    text: str,
+    avg_logprob: float,
+    no_speech_prob: float = 0.1,
+    start: float = 0.0,
+    end: float = 1.0,
+) -> _FakeSegment:
+    return _FakeSegment(
+        text=text,
+        no_speech_prob=no_speech_prob,
+        avg_logprob=avg_logprob,
+        start=start,
+        end=end,
+    )
+
+
+# 1s of audible-looking samples (content is irrelevant: the model is stubbed).
+_SAMPLES = [0.5] * 16000
+
+
+def test_confident_named_phantom_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A confident decode of the known 'You and the journalist' loop must die."""
+    stt = _stt_with_stub(monkeypatch, [[_seg("You and the journalist", avg_logprob=-0.3)]])
+    assert stt._transcribe_samples(_SAMPLES) == ""
+
+
+def test_confident_in_sentence_repeat_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """'the end the end' repeats a phrase twice in one sentence → phantom."""
+    stt = _stt_with_stub(monkeypatch, [[_seg("the end the end", avg_logprob=-0.3)]])
+    assert stt._transcribe_samples(_SAMPLES) == ""
+
+
+def test_confident_repeated_char_gibberish_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """'AHHHHHHH' is a single word of repeated characters, never real speech."""
+    stt = _stt_with_stub(monkeypatch, [[_seg("AHHHHHHH", avg_logprob=-0.3)]])
+    assert stt._transcribe_samples(_SAMPLES) == ""
+
+
+def test_confidence_gate_rejects_noise_like_segment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """avg_logprob -1.2 with a healthy no_speech_prob is noise → dropped.
+
+    This is the live phantom: "You and the journalist" sailed through every
+    no_speech_prob/energy/length gate; only the logprob floor stops it.
+    """
+    stt = _stt_with_stub(monkeypatch, [[_seg("you and the journalist", avg_logprob=-1.2)]])
+    assert stt._transcribe_samples(_SAMPLES) == ""
+
+
+def test_confidence_gate_accepts_speech_like_segment(monkeypatch: pytest.MonkeyPatch) -> None:
+    """avg_logprob -0.3 is confident speech → transcript kept."""
+    stt = _stt_with_stub(monkeypatch, [[_seg("hello jarvis what time is it", avg_logprob=-0.3)]])
+    assert stt._transcribe_samples(_SAMPLES) == "hello jarvis what time is it"
+
+
+def test_confidence_gate_drops_only_noise_segments(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A hallucinated segment never leaks into an otherwise real clip."""
+    stt = _stt_with_stub(
+        monkeypatch,
+        [
+            [
+                _seg(" the end", avg_logprob=-1.2),
+                _seg(" turn on the lights", avg_logprob=-0.3),
+            ]
+        ],
+    )
+    assert stt._transcribe_samples(_SAMPLES) == "turn on the lights"
+
+
+def test_uncertain_short_transcript_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No segment >= -0.5 and only two short words → treated as no-speech."""
+    stt = _stt_with_stub(monkeypatch, [[_seg("okay bye", avg_logprob=-0.6)]])
+    assert stt._transcribe_samples(_SAMPLES) == ""
+
+
+def test_uncertain_substantial_transcript_accepted(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An uncertain decode of clearly substantial speech is still accepted."""
+    stt = _stt_with_stub(
+        monkeypatch,
+        [[_seg("please turn the volume down", avg_logprob=-0.6)]],
+    )
+    assert stt._transcribe_samples(_SAMPLES) == "please turn the volume down"
+
+
+def test_lenient_fallback_applies_confidence_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lenient pass must reject noise too (same avg_logprob floor)."""
+    # Bypass the numpy guard so the fallback path always runs.
+    monkeypatch.setattr(provmod, "_np", object())
+    stt = _stt_with_stub(
+        monkeypatch,
+        [
+            [],  # strict VAD pass finds nothing
+            [_seg("the end of the show", no_speech_prob=0.7, avg_logprob=-1.5)],
+        ],
+    )
+    assert stt._transcribe_samples(_SAMPLES) == ""
+
+
+def test_lenient_fallback_accepts_confident_quiet_speech(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Quiet-but-real speech still gets through the lenient fallback."""
+    monkeypatch.setattr(provmod, "_np", object())
+    stt = _stt_with_stub(
+        monkeypatch,
+        [
+            [],
+            [_seg("could you repeat that please", no_speech_prob=0.7, avg_logprob=-0.4)],
+        ],
+    )
+    out = stt._transcribe_samples(_SAMPLES)
+    # Strict pass ran with VAD, the fallback without it.
+    model = stt._model
+    assert model.calls[0]["vad_filter"] is True
+    assert model.calls[1]["vad_filter"] is False
+    assert out == "could you repeat that please"
+
+
+def test_lenient_fallback_uncertain_short_rejected(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Uncertain fallback text below the 10-char/3-word floor → dropped."""
+    monkeypatch.setattr(provmod, "_np", object())
+    stt = _stt_with_stub(
+        monkeypatch,
+        [
+            [],
+            [_seg("okay bye", no_speech_prob=0.7, avg_logprob=-0.6)],
+        ],
+    )
+    assert stt._transcribe_samples(_SAMPLES) == ""
+
+
+def test_meets_uncertain_floor_thresholds() -> None:
+    assert provmod._meets_uncertain_floor("please turn it down") is True
+    assert provmod._meets_uncertain_floor("okay bye") is False
+    assert provmod._meets_uncertain_floor("ahhhhhhh") is False
+
+
+# ── Ollama audio STT (lfm3-audio) ──────────────────────────────────────
+
+def test_ollama_audio_stt_uses_openai_transcriptions_endpoint() -> None:
+    """lfm3-audio is transcribed through Ollama's OpenAI-compatible endpoint."""
+    seen: dict[str, str] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen["url"] = str(request.url)
+        seen["body"] = request.content.decode("utf-8", "ignore")
+        return httpx.Response(200, json={"text": "open the browser please"})
+
+    stt = provmod.OllamaAudioSTT(
+        model_name="lfm3-audio:latest",
+        base_url="http://127.0.0.1:11434",
+        transport=httpx.MockTransport(handler),
+    )
+    out = asyncio.run(stt.transcribe_audio(b"fake-webm-bytes", suffix=".webm"))
+    assert out == "open the browser please"
+    assert seen["url"] == "http://127.0.0.1:11434/v1/audio/transcriptions"
+    # Multipart form carries the model id and the audio payload.
+    assert "lfm3-audio:latest" in seen["body"]
+    assert "fake-webm-bytes" in seen["body"]
+
+
+def test_ollama_audio_stt_returns_empty_when_the_server_fails() -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": "boom"})
+
+    stt = provmod.OllamaAudioSTT(
+        model_name="lfm3-audio:latest",
+        base_url="http://127.0.0.1:11434",
+        transport=httpx.MockTransport(handler),
+    )
+    assert asyncio.run(stt.transcribe_audio(b"audio", suffix=".webm")) == ""
+
+
+def test_ollama_audio_stt_drops_degenerate_repeats() -> None:
+    """A pure tone decodes as one repeated character; that is not speech."""
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"text": "o" * 80})
+
+    stt = provmod.OllamaAudioSTT(
+        model_name="lfm3-audio:latest",
+        base_url="http://127.0.0.1:11434",
+        transport=httpx.MockTransport(handler),
+    )
+    assert asyncio.run(stt.transcribe_audio(b"audio", suffix=".webm")) == ""
+
+
+def test_resilient_stt_falls_back_when_primary_yields_nothing() -> None:
+    """Voice must keep working when the preferred model is unavailable."""
+    class _Empty:
+        async def transcribe_audio(self, audio: bytes, suffix: str = ".webm") -> str:
+            return ""
+
+    class _Good:
+        async def transcribe_audio(self, audio: bytes, suffix: str = ".webm") -> str:
+            return "turn on the lights"
+
+    stt = provmod.ResilientSTT([_Empty(), _Good()])
+    assert asyncio.run(stt.transcribe_audio(b"audio")) == "turn on the lights"
+
+
+def test_ollama_audio_warmup_clip_is_long_enough_to_load_the_model() -> None:
+    """Ollama rejects sub-second audio with HTTP 400, which left the model
+    unloaded (an empty ``ollama ps``). The warm-up clip must be accepted."""
+    with wave.open(io.BytesIO(provmod._WARMUP_WAV), "rb") as clip:
+        seconds = clip.getnframes() / clip.getframerate()
+    assert seconds >= 1.0
+    assert provmod._WARMUP_WAV[:4] == b"RIFF"
+
+
+def test_ollama_audio_warmup_reports_false_when_the_clip_is_rejected() -> None:
+    """A rejected warm-up must not claim the model is loaded."""
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(400, json={"error": "audio too short"})
+
+    stt = provmod.OllamaAudioSTT(
+        model_name="lfm3-audio:latest",
+        base_url="http://127.0.0.1:11434",
+        transport=httpx.MockTransport(handler),
+    )
+    assert asyncio.run(stt.warm_up()) is False
+
+
+def test_quiet_real_speech_passes_audible_energy_gate() -> None:
+    """Normal speech measured ~0.007-0.010 RMS on the real mic; must not be rejected."""
+    stt = FasterWhisperSTT.__new__(FasterWhisperSTT)
+    quiet_speech = [0.009] * 1600  # ~0.1s at 16 kHz
+    assert stt._has_audible_energy(quiet_speech, duration_s=0.1) is True
+    digital_silence = [0.0005] * 1600
+    assert stt._has_audible_energy(digital_silence, duration_s=0.1) is False

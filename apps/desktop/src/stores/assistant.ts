@@ -5,6 +5,233 @@ import type {
   ToolSchema,
 } from "../../../../packages/contracts/src/index.ts";
 
+/** "interrupt" cancels the running turn; "queued" waits for it to finish. */
+export type TurnMode = "interrupt" | "queued";
+
+/** localStorage key holding the conversation the next turn belongs to. */
+export const SESSION_STORAGE_KEY = "jarvis.sessionId";
+
+/** One row in the Conversations screen, served by GET /v1/conversations. */
+export interface ConversationSession {
+  id: string;
+  title: string;
+  updatedAt: string;
+  messageCount: number;
+}
+
+/**
+ * Read the persisted conversation id, creating and storing one on first run.
+ * A session id must survive a full app restart, so it lives in localStorage
+ * next to `jarvis.turnMode` rather than only in memory.
+ */
+export function loadOrCreateSessionId(): string {
+  try {
+    const existing = window.localStorage.getItem(SESSION_STORAGE_KEY);
+    if (existing) return existing;
+    const created = crypto.randomUUID();
+    window.localStorage.setItem(SESSION_STORAGE_KEY, created);
+    return created;
+  } catch {
+    // Private mode / blocked storage: still give this run a usable session.
+    return crypto.randomUUID();
+  }
+}
+
+/** WebSocket `user_input` frame; exported so the payload is unit-testable. */
+export interface UserInputPayload {
+  type: "user_input";
+  text: string;
+  conversation_id: string;
+  request_id: string;
+  model?: string;
+  mode: TurnMode;
+}
+
+/** Build the WS turn frame, always scoped to the active conversation id. */
+export function buildUserInputPayload(
+  text: string,
+  conversationId: string,
+  requestId: string,
+  model: string | null | undefined,
+  mode: TurnMode,
+): UserInputPayload {
+  return {
+    type: "user_input",
+    text,
+    conversation_id: conversationId,
+    request_id: requestId,
+    ...(model ? { model } : {}),
+    mode,
+  };
+}
+
+
+/**
+ * Authoritative voice-pipeline state. Exactly one value describes what the
+ * voice stack is doing; the orb, mic button and audio meter read this instead
+ * of composing ad-hoc flags (`isRecording || micListening`), which used to
+ * leave the orb floating while no turn was ever accepted.
+ *
+ *   off          nothing is capturing or speaking
+ *   arming       mic/permission is being opened, capture has not started yet
+ *   listening    mic is open (hands-free waiting, or capture in progress)
+ *   capturing    a clip is actively being recorded
+ *   transcribing the clip is being turned into text
+ *   thinking     the turn was submitted and the model is working
+ *   speaking     JARVIS's own TTS output is audible
+ */
+export type VoiceState =
+  | "off"
+  | "arming"
+  | "listening"
+  | "capturing"
+  | "transcribing"
+  | "thinking"
+  | "speaking";
+
+/** Which pipeline owns a voice-state transition. */
+export type VoiceStateSource = "capture" | "speech";
+
+/** States where a microphone pipeline owns the voice UI. */
+export function isCaptureVoiceState(state: VoiceState): boolean {
+  return (
+    state === "arming" ||
+    state === "listening" ||
+    state === "capturing" ||
+    state === "transcribing"
+  );
+}
+
+/** States where the assistant's own output owns the voice UI. */
+export function isSpeechVoiceState(state: VoiceState): boolean {
+  return state === "speaking" || state === "thinking";
+}
+
+/** True while a microphone stream should be treated as open. */
+export function voiceStateMicOpen(state: VoiceState): boolean {
+  return state === "listening" || state === "capturing";
+}
+
+/** States the mic indicator / orb should render as "listening". */
+export function voiceStateShowsListening(state: VoiceState): boolean {
+  return isCaptureVoiceState(state);
+}
+
+/**
+ * Resolve a requested transition. The capture pipeline owns the pipeline, so
+ * it may always take the voice UI (barge-in turns "speaking" into
+ * "capturing"). The speech pipeline may start/stop speaking and thinking, but
+ * must never clobber an in-flight capture; it also may not clear a steady
+ * hands-free "listening" state (the mic is genuinely still open).
+ */
+export function resolveVoiceState(
+  current: VoiceState,
+  next: VoiceState,
+  source: VoiceStateSource,
+): VoiceState {
+  if (next === current) return current;
+  if (source === "capture") return next;
+  if (
+    current === "arming" ||
+    current === "capturing" ||
+    current === "transcribing"
+  ) {
+    return current;
+  }
+  if (next === "off" && current === "listening") return current;
+  return next;
+}
+
+/** Hard ceilings so the voice UI can never stick in a transient state. */
+export const VOICE_STATE_TIMEOUTS: Record<VoiceState, number> = {
+  off: 0,
+  // Hands-free listening is intentionally open-ended.
+  listening: 0,
+  // "speaking" is bounded by the App's speech safety net.
+  speaking: 0,
+  arming: 5_000,
+  capturing: 20_000,
+  transcribing: 60_000,
+  thinking: 90_000,
+};
+
+export type VoiceStateTimeoutAction =
+  | { kind: "none" }
+  | { kind: "off"; reason: string }
+  | { kind: "force_stop"; next: VoiceState; reason: string }
+  | {
+      kind: "error";
+      next: VoiceState;
+      code: string;
+      message: string;
+      reason: string;
+    };
+
+/**
+ * Pure timeout policy: given the current voice state and how long it has been
+ * held, decide what the watchdog must do. Never mutates anything, so it can be
+ * unit-tested without timers.
+ */
+export function voiceStateTimeout(
+  state: VoiceState,
+  enteredAtMs: number,
+  nowMs: number,
+): VoiceStateTimeoutAction {
+  const limit = VOICE_STATE_TIMEOUTS[state];
+  if (limit === 0) return { kind: "none" };
+  const heldMs = nowMs - enteredAtMs;
+  if (heldMs < limit) return { kind: "none" };
+  const reason = `state=${state} heldMs=${Math.max(0, Math.round(heldMs))}`;
+  if (state === "capturing") {
+    return { kind: "force_stop", next: "transcribing", reason };
+  }
+  if (state === "thinking") {
+    return {
+      kind: "error",
+      next: "off",
+      code: "voice_state_timeout",
+      message:
+        "JARVIS did not finish thinking within 90s. Voice turned off — try again or type.",
+      reason,
+    };
+  }
+  return { kind: "off", reason };
+}
+
+/** Debounce window for the single non-blocking voice status line. */
+export const VOICE_STATUS_DEDUPE_MS = 4_000;
+
+/**
+ * True when a new status line is worth publishing. Identical messages are
+ * always suppressed (hands-free clips reject constantly); a different message
+ * is only suppressed when it arrives within the debounce window, so a flapping
+ * loop cannot rewrite the status field on every VAD blip.
+ */
+export function shouldPublishVoiceStatus(
+  current: string | null,
+  currentAtMs: number,
+  next: string | null,
+  nowMs: number,
+): boolean {
+  if (next === current) return false;
+  if (next === null) return current !== null;
+  if (current === null) return true;
+  return nowMs - currentAtMs >= VOICE_STATUS_DEDUPE_MS;
+}
+
+/** One diagnostic hop in the voice pipeline (see store.voiceTrace). */
+export interface VoiceTraceEntry {
+  /** Epoch ms when the hop happened. */
+  at: number;
+  /** Short hop name, e.g. "hf_kick", "vad_reject", "ws_send", "turn_done". */
+  hop: string;
+  /** Free-form context: counts, reasons, byte sizes, ids. */
+  detail?: string;
+}
+
+/** Cap the in-memory trace so a long session cannot grow unbounded. */
+const VOICE_TRACE_LIMIT = 80;
+
 export type AssistantStateStrict =
   | "booting"
   | "checking_dependencies"
@@ -95,8 +322,22 @@ interface AssistantStore {
   setSpeechEnabled: (enabled: boolean) => void;
   isSpeaking: boolean;
   setIsSpeaking: (speaking: boolean) => void;
+  /**
+   * Epoch ms of the last moment speechSynthesis became fully quiet
+   * (speaking and pending both false). 0 = speech is live (or was never
+   * queued). Updated by the App speech pipeline; the hands-free echo gate
+   * reads it because the isSpeaking flag flickers between queued
+   * utterances.
+   */
+  speechSettledAt: number;
+  setSpeechSettledAt: (at: number) => void;
+  speechCancelled: boolean;
+  setSpeechCancelled: (cancelled: boolean) => void;
   continuousListening: boolean;
   setContinuousListening: (enabled: boolean) => void;
+  /** How a new turn is handled while a previous one is still running. */
+  turnMode: TurnMode;
+  setTurnMode: (mode: TurnMode) => void;
   browserSttEnabled: boolean;
   setBrowserSttEnabled: (enabled: boolean) => void;
   dictationMode: boolean;
@@ -104,15 +345,53 @@ interface AssistantStore {
   muted: boolean;
   setMuted: (muted: boolean) => void;
 
+  /**
+   * Ordered record of the last voice hops (capture → transcript → submit →
+   * socket → turn → render). Purely diagnostic: it lets a failing run name
+   * the exact hop that dropped the turn instead of "heard nothing".
+   */
+  voiceTrace: VoiceTraceEntry[];
+  pushVoiceTrace: (hop: string, detail?: string) => void;
+  clearVoiceTrace: () => void;
+
   // Mic / audio
   micEnabled: boolean;
   setMicEnabled: (enabled: boolean) => void;
   micPermissionGranted: boolean;
   setMicPermissionGranted: (granted: boolean) => void;
+  /**
+   * Authoritative voice-pipeline state (see VoiceState). Every mic/TTS
+   * transition writes it through setVoiceState so the orb and mic button can
+   * never disagree with the real pipeline.
+   */
+  voiceState: VoiceState;
+  /** Epoch ms when voiceState was last entered (drives hard timeouts). */
+  voiceStateEnteredAt: number;
+  /** Pipeline that last wrote voiceState. */
+  voiceStateSource: VoiceStateSource | null;
+  setVoiceState: (state: VoiceState, source?: VoiceStateSource) => void;
+  /**
+   * Single, debounced, non-blocking status line for the voice pipeline
+   * ("Voice clip discarded", "Still listening…"). Hands-free never toasts.
+   */
+  voiceStatus: string | null;
+  voiceStatusAt: number;
+  setVoiceStatus: (message: string | null) => void;
+  /** Last reply handed to TTS, used by the echo-similarity guard. */
+  lastSpokenReply: string;
+  setLastSpokenReply: (text: string) => void;
+  /**
+   * Backwards-compatible mirror of "a mic stream is open". Kept in lock-step
+   * by setVoiceState; prefer reading voiceState in new code.
+   */
   micListening: boolean;
   setMicListening: (listening: boolean) => void;
   audioLevel: number;
   setAudioLevel: (level: number) => void;
+  audioLevelUser: number;
+  setAudioLevelUser: (level: number) => void;
+  audioLevelAi: number;
+  setAudioLevelAi: (level: number) => void;
   inputDeviceId: string | null;
   setInputDeviceId: (id: string | null) => void;
   outputDeviceId: string | null;
@@ -128,6 +407,20 @@ interface AssistantStore {
   streamingText: string;
   setStreamingText: (text: string) => void;
   appendStreamingText: (delta: string) => void;
+
+  // Persisted conversation sessions (Phase 5)
+  activeConversationId: string;
+  setActiveConversationId: (id: string) => void;
+  conversationSessions: ConversationSession[];
+  setConversationSessions: (sessions: ConversationSession[]) => void;
+  /** Inline error for the Conversations screen; never thrown at the UI. */
+  conversationsError: string | null;
+  /** Start a brand-new persisted session (new id, empty transcript). */
+  startNewSession: () => void;
+  /** Refresh the session list from GET /v1/conversations. */
+  loadConversationSessions: () => Promise<void>;
+  /** Resume a session: replace messages with its persisted history. */
+  loadConversation: (id: string) => Promise<void>;
 
   // Transcript (live)
   liveTranscript: string;
@@ -176,6 +469,48 @@ interface AssistantStore {
   processEvent: (event: AssistantEvent) => void;
 }
 
+function parseConversationSession(value: unknown): ConversationSession | null {
+  if (!value || typeof value !== "object") return null;
+  const row = value as Record<string, unknown>;
+  if (typeof row.id !== "string" || row.id === "") return null;
+  return {
+    id: row.id,
+    title:
+      typeof row.title === "string" && row.title.trim()
+        ? row.title
+        : "Untitled conversation",
+    updatedAt: typeof row.updated_at === "string" ? row.updated_at : "",
+    messageCount:
+      typeof row.message_count === "number" ? row.message_count : 0,
+  };
+}
+
+function parseConversationMessage(value: unknown): Message | null {
+  if (!value || typeof value !== "object") return null;
+  const row = value as Record<string, unknown>;
+  if (
+    row.role !== "user" &&
+    row.role !== "assistant" &&
+    row.role !== "system"
+  ) {
+    return null;
+  }
+  if (typeof row.text !== "string" || row.text === "") return null;
+  return {
+    id:
+      typeof row.id === "string" && row.id !== ""
+        ? row.id
+        : crypto.randomUUID(),
+    role: row.role,
+    text: row.text,
+    timestamp:
+      typeof row.timestamp === "string"
+        ? row.timestamp
+        : new Date().toISOString(),
+    is_final: true,
+  };
+}
+
 export const useAssistantStore = create<AssistantStore>((set, get) => ({
   // Connection
   sidecarConnected: false,
@@ -209,8 +544,39 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
   setSpeechEnabled: (enabled) => set({ speechEnabled: enabled }),
   isSpeaking: false,
   setIsSpeaking: (speaking) => set({ isSpeaking: speaking }),
+  speechSettledAt: 0,
+  setSpeechSettledAt: (at) => set({ speechSettledAt: at }),
+  speechCancelled: false,
+  setSpeechCancelled: (cancelled) => set({ speechCancelled: cancelled }),
   continuousListening: false,
   setContinuousListening: (enabled) => set({ continuousListening: enabled }),
+  turnMode: ((): TurnMode => {
+    try {
+      return window.localStorage.getItem("jarvis.turnMode") === "queued"
+        ? "queued"
+        : "interrupt";
+    } catch {
+      return "interrupt";
+    }
+  })(),
+  setTurnMode: (mode) => {
+    set({ turnMode: mode });
+    try {
+      window.localStorage.setItem("jarvis.turnMode", mode);
+    } catch {
+      // ignore
+    }
+  },
+  voiceTrace: [],
+  pushVoiceTrace: (hop, detail) => {
+    const entry: VoiceTraceEntry = { at: Date.now(), hop, detail };
+    set((prev) => ({
+      voiceTrace: [...prev.voiceTrace, entry].slice(-VOICE_TRACE_LIMIT),
+    }));
+    // Also mirror to the console so a run can be captured without the UI.
+    console.info(`[voice] ${hop}`, detail ?? "");
+  },
+  clearVoiceTrace: () => set({ voiceTrace: [] }),
   browserSttEnabled: ((): boolean => {
     try {
       return window.localStorage.getItem("jarvis.browserSttEnabled") === "true";
@@ -249,10 +615,50 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
   setMicEnabled: (enabled) => set({ micEnabled: enabled }),
   micPermissionGranted: false,
   setMicPermissionGranted: (granted) => set({ micPermissionGranted: granted }),
+  voiceState: "off",
+  voiceStateEnteredAt: 0,
+  voiceStateSource: null,
+  setVoiceState: (state, source = "capture") => {
+    const prev = get();
+    const resolved = resolveVoiceState(prev.voiceState, state, source);
+    if (resolved === prev.voiceState) return;
+    set({
+      voiceState: resolved,
+      voiceStateEnteredAt: Date.now(),
+      voiceStateSource: source,
+      micListening: voiceStateMicOpen(resolved),
+    });
+  },
+  voiceStatus: null,
+  voiceStatusAt: 0,
+  setVoiceStatus: (message) => {
+    const prev = get();
+    const now = Date.now();
+    if (
+      !shouldPublishVoiceStatus(
+        prev.voiceStatus,
+        prev.voiceStatusAt,
+        message,
+        now,
+      )
+    ) {
+      return;
+    }
+    set({ voiceStatus: message, voiceStatusAt: now });
+  },
+  lastSpokenReply: "",
+  setLastSpokenReply: (text) => set({ lastSpokenReply: text }),
   micListening: false,
   setMicListening: (listening) => set({ micListening: listening }),
   audioLevel: 0,
-  setAudioLevel: (level) => set({ audioLevel: level }),
+  setAudioLevel: (level) =>
+    set({ audioLevel: Math.min(1, Math.max(0, level)) }),
+  audioLevelUser: 0,
+  setAudioLevelUser: (level) =>
+    set({ audioLevelUser: Math.min(1, Math.max(0, level)) }),
+  audioLevelAi: 0,
+  setAudioLevelAi: (level) =>
+    set({ audioLevelAi: Math.min(1, Math.max(0, level)) }),
   inputDeviceId: ((): string | null => {
     try {
       return window.localStorage.getItem("jarvis.inputDeviceId");
@@ -276,6 +682,111 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
   setStreamingText: (text) => set({ streamingText: text }),
   appendStreamingText: (delta) =>
     set((prev) => ({ streamingText: prev.streamingText + delta })),
+
+  // Persisted conversation sessions (Phase 5)
+  activeConversationId: loadOrCreateSessionId(),
+  setActiveConversationId: (id) => {
+    set({ activeConversationId: id });
+    try {
+      window.localStorage.setItem(SESSION_STORAGE_KEY, id);
+    } catch {
+      // ignore
+    }
+  },
+  conversationSessions: [],
+  setConversationSessions: (sessions) =>
+    set({ conversationSessions: sessions }),
+  conversationsError: null,
+  startNewSession: () => {
+    const id = crypto.randomUUID();
+    set({
+      activeConversationId: id,
+      messages: [],
+      streamingText: "",
+      liveTranscript: "",
+      conversationsError: null,
+    });
+    try {
+      window.localStorage.setItem(SESSION_STORAGE_KEY, id);
+    } catch {
+      // ignore
+    }
+  },
+  loadConversationSessions: async () => {
+    const { sidecarUrl, authToken } = get();
+    if (!sidecarUrl || !authToken) {
+      set({
+        conversationsError:
+          "Sidecar is not connected, so saved conversations cannot load.",
+      });
+      return;
+    }
+    try {
+      const res = await fetch(`${sidecarUrl}/v1/conversations`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (!res.ok) throw new Error(`history HTTP ${res.status}`);
+      const data: unknown = await res.json();
+      const rows =
+        data && typeof data === "object" && "conversations" in data
+          ? (data as { conversations?: unknown }).conversations
+          : [];
+      const sessions: ConversationSession[] = Array.isArray(rows)
+        ? rows.flatMap((row) => {
+            const session = parseConversationSession(row);
+            return session ? [session] : [];
+          })
+        : [];
+      set({ conversationSessions: sessions, conversationsError: null });
+    } catch (err) {
+      set({
+        conversationsError: `Could not load saved conversations: ${String(err)}`,
+      });
+    }
+  },
+  loadConversation: async (id) => {
+    const { sidecarUrl, authToken } = get();
+    if (!sidecarUrl || !authToken) {
+      set({
+        conversationsError:
+          "Sidecar is not connected, so this conversation cannot load.",
+      });
+      return;
+    }
+    try {
+      const res = await fetch(
+        `${sidecarUrl}/v1/conversations/${encodeURIComponent(id)}`,
+        { headers: { Authorization: `Bearer ${authToken}` } },
+      );
+      if (!res.ok) throw new Error(`history HTTP ${res.status}`);
+      const data: unknown = await res.json();
+      const rows =
+        data && typeof data === "object" && "messages" in data
+          ? (data as { messages?: unknown }).messages
+          : [];
+      const messages: Message[] = Array.isArray(rows)
+        ? rows.flatMap((row) => {
+            const message = parseConversationMessage(row);
+            return message ? [message] : [];
+          })
+        : [];
+      set({
+        messages,
+        streamingText: "",
+        activeConversationId: id,
+        conversationsError: null,
+      });
+      try {
+        window.localStorage.setItem(SESSION_STORAGE_KEY, id);
+      } catch {
+        // ignore
+      }
+    } catch (err) {
+      set({
+        conversationsError: `Could not load this conversation: ${String(err)}`,
+      });
+    }
+  },
 
   // Transcript
   liveTranscript: "",
@@ -315,6 +826,10 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
   // Event processing
   processEvent: (event: AssistantEvent) => {
     const state = get();
+    // Voice turns can arrive with a backend turn_id that differs from the
+    // optimistic local one. Fall back to text+time dedupe so the same spoken
+    // sentence is not rendered twice. Short window keeps genuine repeats.
+    const TRANSCRIPT_DEDUPE_WINDOW_MS = 8000;
     switch (event.type) {
       case "state_transition":
         set({
@@ -324,19 +839,42 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
         break;
       case "transcript":
         if (event.role === "user" && event.is_final) {
+          // The frontend echoes the user's message locally at send time
+          // (turn_id = request_id) so typed input is visible immediately
+          // even when the backend's serial WS loop is busy; skip the
+          // duplicate here when the backend confirms the same turn.
+          const echoedTurnId = event.turn_id ?? "";
+          const normalizedText = event.text.trim().toLowerCase();
+          const now = Date.now();
+          const alreadyEchoedLocally =
+            (echoedTurnId !== "" &&
+              state.messages.some(
+                (m) => m.role === "user" && m.turn_id === echoedTurnId,
+              )) ||
+            (normalizedText !== "" &&
+              state.messages.some(
+                (m) =>
+                  m.role === "user" &&
+                  m.text.trim().toLowerCase() === normalizedText &&
+                  now - Date.parse(m.timestamp) < TRANSCRIPT_DEDUPE_WINDOW_MS,
+              ));
           set({
             liveTranscript: event.text,
-            messages: [
-              ...state.messages,
-              {
-                id: crypto.randomUUID(),
-                role: "user",
-                text: event.text,
-                timestamp: new Date().toISOString(),
-                turn_id: event.turn_id,
-                is_final: true,
-              },
-            ],
+            ...(alreadyEchoedLocally
+              ? {}
+              : {
+                  messages: [
+                    ...state.messages,
+                    {
+                      id: crypto.randomUUID(),
+                      role: "user",
+                      text: event.text,
+                      timestamp: new Date().toISOString(),
+                      turn_id: event.turn_id,
+                      is_final: true,
+                    },
+                  ],
+                }),
             streamingText: "",
           });
         } else if (event.role === "assistant" && event.is_final) {
@@ -428,7 +966,10 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
         });
         break;
       case "audio_level":
-        set({ audioLevel: event.level });
+        set({
+          audioLevel: event.level,
+          audioLevelUser: event.level,
+        });
         break;
       case "latency_metric":
         set((prev) => ({

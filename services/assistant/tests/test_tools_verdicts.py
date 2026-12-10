@@ -11,8 +11,10 @@ only tested against the allowlist gate + delegation verdict, never launched).
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
+import jarvis.tools.registry as registry_module
 from jarvis.orchestration.orchestrator import Orchestrator
 from jarvis.policy.engine import PolicyEngine, RiskLevel
 from jarvis.providers.base import MockOllamaProvider as MockOllama
@@ -82,8 +84,6 @@ def test_memory_stub_verdict_unverified() -> None:
 
 
 def test_clipboard_read_is_real_or_unsupported() -> None:
-    import os
-
     registry = build_default_registry()
     result = registry.execute("get_clipboard_text", {})
     if os.name == "nt":
@@ -107,6 +107,34 @@ def test_open_url_rejects_non_http_scheme() -> None:
     result = registry.execute("open_url", {"url": "file:///etc/passwd"})
     assert result.ok is False
     assert result.error_code == "invalid_scheme"
+
+
+def test_open_url_reports_done_when_the_browser_accepted_it(monkeypatch: Any) -> None:
+    """webbrowser.open returning True IS the success signal for this tool."""
+    registry = build_default_registry()
+    monkeypatch.setattr(registry_module.webbrowser, "open", lambda *a, **k: True)
+    result = registry.execute("open_url", {"url": "https://example.com"})
+    assert result.ok is True
+    assert result.verdict == "done"
+
+
+def test_open_url_reports_failed_when_the_browser_rejected_it(monkeypatch: Any) -> None:
+    registry = build_default_registry()
+    monkeypatch.setattr(registry_module.webbrowser, "open", lambda *a, **k: False)
+    result = registry.execute("open_url", {"url": "https://example.com"})
+    assert result.ok is False
+    assert result.verdict == "failed"
+
+
+def test_open_application_does_not_report_unverified_when_it_cannot_look_it_up(
+    monkeypatch: Any,
+) -> None:
+    """A shell URI handler (ms-settings:) has no process to poll; the launch is real."""
+    registry = build_default_registry()
+    monkeypatch.setattr(registry_module.subprocess, "Popen", lambda *a, **k: None)
+    result = registry.execute("open_application", {"name": "settings"})
+    assert result.ok is True
+    assert result.verdict == "done"
 
 
 def test_notification_stub_verdict_started() -> None:

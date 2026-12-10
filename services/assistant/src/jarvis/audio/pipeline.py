@@ -30,9 +30,10 @@ import time
 from collections.abc import AsyncIterator
 from typing import Any
 
+import jarvis.audio.providers as provmod
 from jarvis.audio.buffer import BoundedAudioBuffer
 from jarvis.audio.devices import AudioDeviceManager
-from jarvis.audio.providers import FasterWhisperSTT, PiperTTS
+from jarvis.audio.providers import PiperTTS, build_stt
 from jarvis.audio.vad import VoiceActivityDetector
 from jarvis.audio.wake_word import OpenWakeWordProvider
 from jarvis.config import settings
@@ -43,7 +44,6 @@ from jarvis.orchestration.events import (
     TranscriptEvent,
 )
 from jarvis.providers.base import (
-    MockSTTProvider,
     MockTTSProvider,
     MockWakeWordProvider,
 )
@@ -98,9 +98,8 @@ class VoicePipeline:
     # ── provider defaults ------------------------------------------------
 
     def _default_stt(self) -> Any:
-        if settings.stt_provider == "faster_whisper":
-            return FasterWhisperSTT(model_name=settings.stt_model)
-        return MockSTTProvider()
+        # Shared factory: keeps the API path and the pipeline on one rule.
+        return build_stt()
 
     def _default_tts(self) -> Any:
         if settings.tts_provider == "piper":
@@ -233,7 +232,7 @@ class VoicePipeline:
 
     # ── core turn --------------------------------------------------------
 
-    async def _run_turn_from_buffer(self) -> None:
+    async def _run_turn_from_buffer(self) -> None:  # noqa: PLR0911, PLR0912, PLR0915
         """Drain the audio buffer, transcribe, orchestrate, synthesize, play."""
         try:
             # ── Collect audio from buffer until silence or cancel ---------
@@ -275,6 +274,10 @@ class VoicePipeline:
             if not transcript or not transcript.strip():
                 self.state.transition(IDLE)
                 return
+            # Reject phantom / too-short transcripts before sending to the orchestrator.
+            if provmod._is_hallucinated(transcript):
+                self.state.transition(IDLE)
+                return
 
             # Emit final transcript.
             self._emit_event(TranscriptEvent(role="user", text=transcript, is_final=True))
@@ -308,25 +311,25 @@ class VoicePipeline:
             self.state.transition(IDLE)
             raise
         except Exception as exc:  # noqa: BLE001 — pipeline safety net
-            self._emit_event(AssistantErrorEvent(
-                code="pipeline_error",
-                message=str(exc),
-                recoverable=True,
-                retry_available=True,
-                conversation_id="voice-turn",
-            ))
+            self._emit_event(
+                AssistantErrorEvent(
+                    code="pipeline_error",
+                    message=str(exc),
+                    recoverable=True,
+                    retry_available=True,
+                    conversation_id="voice-turn",
+                )
+            )
             self.state.transition(IDLE)
 
     async def _transcribe(self, audio_chunks: list[bytes]) -> str:
         """Run STT over collected audio chunks."""
+
         async def _chunks() -> AsyncIterator[bytes]:
             for c in audio_chunks:
                 yield c
 
-        text_parts = [
-            partial
-            async for partial in self.stt.transcribe_stream(_chunks())
-        ]
+        text_parts = [partial async for partial in self.stt.transcribe_stream(_chunks())]
         return " ".join(text_parts).strip()
 
     async def _speak(self, text: str) -> None:

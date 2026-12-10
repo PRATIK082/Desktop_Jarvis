@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator, Awaitable, Callable
 from typing import Any, cast
 
@@ -29,6 +30,29 @@ HTTP_BAD_REQUEST = 400
 # includes the original attempt, so max_attempts=3 => 1 initial + 2 retries.
 MAX_RETRY_ATTEMPTS = 3
 BACKOFF_BASE_S = 0.5
+# Keep models resident between voice turns; a cold reload stalls the first
+# token for tens of seconds.
+DEFAULT_KEEP_ALIVE = "30m"
+
+
+def _partial_tag_suffix(text: str, tag: str) -> int:
+    '''Length of the longest suffix of ``text`` that is a prefix of ``tag``.'''
+    max_len = min(len(text), len(tag) - 1)
+    for i in range(max_len, 0, -1):
+        if text.endswith(tag[:i]):
+            return i
+    return 0
+
+
+def _entry_matches_model(entry: object, name: str) -> bool:
+    """True when an ``/api/ps`` entry refers to ``name`` (tags optional)."""
+    if not isinstance(entry, dict):
+        return False
+    loaded = str(entry.get("name") or entry.get("model") or "")
+    if not loaded:
+        return False
+    base = name.split(":", maxsplit=1)[0]
+    return loaded == name or loaded.split(":", maxsplit=1)[0] == base
 
 
 class OllamaError(LLMProviderError):
@@ -157,22 +181,86 @@ class OllamaClient:
             raise OllamaMalformedOutputError(_non_object)
         return data
 
+    async def is_model_loaded(self, model: str | None = None) -> bool:
+        """True when Ollama reports the model already resident (``/api/ps``).
+
+        Used only as a cheap metric hint (cold vs. warm first token); any
+        failure is reported as not-loaded instead of raising.
+        """
+        name = model or settings.ollama_chat_model
+        if not name:
+            return False
+        try:
+            resp = await self._client.get("/api/ps", timeout=2.0)
+        except httpx.HTTPError:
+            return False
+        if resp.status_code != HTTP_OK:
+            return False
+        try:
+            data: dict[str, object] = resp.json()
+        except ValueError:
+            return False
+        models = data.get("models", [])
+        if not isinstance(models, list):
+            return False
+        return any(_entry_matches_model(entry, name) for entry in models)
+
+    async def warm_up(
+        self,
+        model: str | None = None,
+        keep_alive: str = DEFAULT_KEEP_ALIVE,
+    ) -> bool:
+        """Load a model into memory now so the first turn is not cold.
+
+        Sends a one-token chat request with ``keep_alive``. Best-effort:
+        returns False instead of raising when Ollama is down or rejects it.
+        """
+        name = model or settings.ollama_chat_model
+        if not name:
+            return False
+        payload: dict[str, object] = {
+            "model": name,
+            "messages": [{"role": "user", "content": "hi"}],
+            "stream": False,
+            "think": False,
+            "keep_alive": keep_alive,
+            "options": {"temperature": 0.0, "num_predict": 1, "think": False},
+        }
+        try:
+            resp = await self._client.post("/api/chat", json=payload)
+        except httpx.HTTPError:
+            return False
+        return resp.status_code == HTTP_OK
+
     # ── chat -------------------------------------------------------------
 
-    async def chat_stream(
+    async def chat_stream(  # noqa: PLR0915
         self,
         messages: list[dict[str, object]],
         model: str | None = None,
-        temperature: float = 0.2,
-    ) -> AsyncIterator[str]:
-        """Stream chat tokens from Ollama. Raises OllamaError subclasses on failure."""
+        temperature: float = 0.3,
+    ) -> AsyncIterator[str]:  # noqa: PLR0912, PLR0915
+        """Stream chat tokens from Ollama. Raises OllamaError subclasses on failure.
 
-        async def _stream() -> AsyncIterator[str]:
+        Disables Qwen3-style <think> reasoning blocks (``think: false``) and
+        caps ``num_predict`` so replies stay short and fast. Any <think> blocks
+        that still arrive are stripped before yielding.
+        """
+
+        async def _stream() -> AsyncIterator[str]:  # noqa: PLR0912, PLR0915
             payload: dict[str, object] = {
                 "model": model or settings.ollama_chat_model,
                 "messages": messages,
                 "stream": True,
-                "options": {"temperature": temperature},
+                "think": False,
+                # Keep the model resident between voice turns; a cold reload
+                # stalls first token for tens of seconds.
+                "keep_alive": DEFAULT_KEEP_ALIVE,
+                "options": {
+                    "temperature": temperature,
+                    "num_predict": 512,
+                    "think": False,
+                },
             }
             async with self._client.stream(
                 "POST", "/api/chat", json=payload, timeout=self.timeout_s
@@ -186,6 +274,8 @@ class OllamaClient:
                         raise OllamaContextLengthError(text)
                     raise OllamaMalformedOutputError(text)
                 resp.raise_for_status()
+                buffer = ""
+                in_think = False
                 async for line in resp.aiter_lines():
                     if not line.strip():
                         continue
@@ -197,12 +287,52 @@ class OllamaClient:
                         if isinstance(content_val, str):
                             content = content_val
                     if content:
-                        yield content
+                        buffer += content
+                        while True:
+                            if in_think:
+                                close_idx = buffer.find("</think>")
+                                if close_idx == -1:
+                                    hold = _partial_tag_suffix(buffer, "</think>")
+                                    if hold:
+                                        buffer = buffer[-hold:]
+                                    else:
+                                        buffer = ""
+                                    break
+                                buffer = buffer[close_idx + len("</think>") :]
+                                in_think = False
+                            else:
+                                open_idx = buffer.find("<think>")
+                                if open_idx == -1:
+                                    hold = _partial_tag_suffix(buffer, "<think>")
+                                    if hold:
+                                        safe = buffer[:-hold]
+                                        if safe:
+                                            yield safe
+                                        buffer = buffer[-hold:]
+                                    else:
+                                        if buffer:
+                                            yield buffer
+                                        buffer = ""
+                                    break
+                                if open_idx > 0:
+                                    yield buffer[:open_idx]
+                                buffer = buffer[open_idx + len("<think>") :]
+                                in_think = True
                     if obj.get("done"):
+                        if not in_think and buffer:
+                            hold = _partial_tag_suffix(buffer, "<think>")
+                            if hold:
+                                safe = buffer[:-hold]
+                                if safe:
+                                    yield safe
+                            else:
+                                yield buffer
+                            buffer = ""
                         return
 
         async for chunk in _stream():
-            yield chunk
+            if chunk:
+                yield chunk
 
     async def chat_structured(
         self,
@@ -224,7 +354,14 @@ class OllamaClient:
                 "messages": messages,
                 "stream": False,
                 "format": schema,
-                "options": {"temperature": temperature},
+                "think": False,
+                # Same warm-model guarantee for tool-proposal generations.
+                "keep_alive": DEFAULT_KEEP_ALIVE,
+                "options": {
+                    "temperature": temperature,
+                    "num_predict": 512,
+                    "think": False,
+                },
             }
             resp = await self._client.post("/api/chat", json=payload, timeout=self.timeout_s)
             if resp.status_code == HTTP_NOT_FOUND:
@@ -242,6 +379,10 @@ class OllamaClient:
                 _msg = "chat response missing message object"
                 raise OllamaMalformedOutputError(_msg)
             content = message.get("content", "")
+            if isinstance(content, str):
+                content = re.sub(
+                    r"<think>.*?</think>", "", content, flags=re.DOTALL | re.IGNORECASE
+                ).strip()
             if not isinstance(content, str) or not content.strip():
                 _msg = "chat response missing text content"
                 raise OllamaMalformedOutputError(_msg)

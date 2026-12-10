@@ -4,6 +4,8 @@ Exposes:
 - GET /health            (authenticated) — sidecar + Ollama health, uptime
 - WebSocket /events      (authenticated) — streamed assistant events to UI
 - POST /v1/chat          (authenticated) — typed chat entry point (Phase 3)
+- GET /v1/conversations  (authenticated) — persisted conversation sessions
+- GET /v1/conversations/{id} (authenticated) — ordered messages for one session
 - POST /v1/shutdown      (authenticated) — graceful shutdown
 - POST /v1/restart       (authenticated) — restart sidecar + re-check deps
 - GET /v1/logs           (authenticated) — recent sanitized logs
@@ -15,10 +17,14 @@ Sidecar binds to 127.0.0.1 only; never exposes an unauthenticated network servic
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import secrets
-import threading
+import time
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
+from typing import Any, Generic, TypeVar
 
 from fastapi import (
     Depends,
@@ -42,10 +48,11 @@ from jarvis.api.security import (
 )
 from jarvis.audio.providers import get_audio_status
 from jarvis.config import settings
+from jarvis.conversations import get_conversation, list_conversations
 from jarvis.engines import get_engine_status
 from jarvis.lifecycle import lifecycle
 from jarvis.orchestration import Orchestrator, event_to_dict
-from jarvis.orchestration.events import AssistantErrorEvent
+from jarvis.orchestration.events import AssistantErrorEvent, AssistantEvent
 from jarvis.policy.engine import PolicyEngine
 from jarvis.providers.manager import CloudProviderManager
 from jarvis.telemetry.logger import get_logger, log_event
@@ -59,6 +66,137 @@ _policy: PolicyEngine | None = None  # noqa: PLW0603 — module-level singleton
 _orchestrator: Orchestrator | None = None  # noqa: PLW0603 — module-level singleton
 _stt_provider: object | None = None  # noqa: PLW0603 — module-level singleton
 _cloud_provider_manager: CloudProviderManager | None = None  # noqa: PLW0603 — module-level singleton
+
+# Startup warm-up: load chat/STT models before the first turn so the cold-load
+# cost never lands on a live request. Bounded so a wedged server cannot keep
+# the daemon task alive forever.
+WARMUP_KEEP_ALIVE = "30m"
+WARMUP_TIMEOUT_S = 90.0
+
+
+async def _warm_once(
+    name: str,
+    model: str,
+    call: Callable[[], Awaitable[object]],
+) -> bool:
+    """Run one warm-up call, log elapsed ms, and never raise."""
+    started = time.monotonic()
+    try:
+        ready = bool(await asyncio.wait_for(call(), timeout=WARMUP_TIMEOUT_S))
+    except Exception as exc:  # noqa: BLE001 — warm-up is best-effort
+        log_event(
+            "jarvis.api",
+            "warmup_failed",
+            level="warning",
+            duration_ms=(time.monotonic() - started) * 1000.0,
+            details={"provider": name, "model": model, "error": str(exc)},
+        )
+        return False
+    log_event(
+        "jarvis.api",
+        "warmup_complete" if ready else "warmup_failed",
+        level="info" if ready else "warning",
+        duration_ms=(time.monotonic() - started) * 1000.0,
+        details={"provider": name, "model": model},
+    )
+    return ready
+
+
+def _chat_warmup_call(ollama: object, model: str) -> Callable[[], Awaitable[object]]:
+    warm = getattr(ollama, "warm_up", None)
+    if not callable(warm):
+        async def _unsupported() -> object:
+            _msg = "chat provider does not support warm-up"
+            raise RuntimeError(_msg)
+
+        return _unsupported
+
+    async def _call() -> object:
+        return await warm(model, keep_alive=WARMUP_KEEP_ALIVE)
+
+    return _call
+
+
+def _stt_warmup_call(stt: object | None) -> Callable[[], Awaitable[object]] | None:
+    if stt is None:
+        return None
+    warm = getattr(stt, "warm_up", None)
+    if not callable(warm):
+        return None
+
+    async def _call() -> object:
+        return await warm()
+
+    return _call
+
+
+async def preload_models(ollama: object, stt: object | None) -> dict[str, bool]:
+    """Warm the chat and STT models off the request path. Never raises.
+
+    Each provider is attempted exactly once (concurrently); failures are
+    logged and reported as ``False`` so a missing Ollama server cannot break
+    startup.
+    """
+    model = settings.ollama_chat_model.strip() or settings.ollama_audio_model
+    jobs: list[tuple[str, str, Callable[[], Awaitable[object]]]] = [
+        ("chat", model, _chat_warmup_call(ollama, model)),
+    ]
+    stt_call = _stt_warmup_call(stt)
+    if stt_call is not None:
+        jobs.append(("stt", settings.ollama_audio_model, stt_call))
+    outcomes = await asyncio.gather(*(_warm_once(name, m, call) for name, m, call in jobs))
+    results = {
+        name: ok
+        for (name, _model, _call), ok in zip(jobs, outcomes, strict=True)
+    }
+    results.setdefault("stt", False)
+    return results
+
+
+async def _warm_tts() -> None:
+    """Preserve the previous voice-pipeline TTS warm-up (best-effort)."""
+    if settings.tts_provider != "piper":
+        return
+    from jarvis.audio.providers import PiperTTS  # noqa: PLC0415
+
+    await PiperTTS(model_path=settings.tts_voice).warm_up()
+
+
+async def _startup_warmup() -> None:
+    try:
+        await preload_models(_get_ollama(), _get_stt())
+    except Exception as exc:  # noqa: BLE001 — startup must never fail on warm-up
+        log_event(
+            "jarvis.api",
+            "warmup_failed",
+            level="warning",
+            details={"error": str(exc)},
+        )
+    try:
+        await _warm_tts()
+    except Exception as exc:  # noqa: BLE001 — TTS warm-up is best-effort
+        log_event(
+            "jarvis.api",
+            "audio_warmup_skipped",
+            level="debug",
+            details={"error": str(exc)},
+        )
+
+
+def _schedule_startup_warmup(app: FastAPI) -> None:
+    """Start warm-up once per app instance without blocking startup."""
+    if getattr(app.state, "warmup_started", False):
+        return
+    app.state.warmup_started = True
+    app.state.warmup_task = asyncio.create_task(_startup_warmup())
+
+
+async def _cancel_startup_warmup(app: FastAPI) -> None:
+    task = getattr(app.state, "warmup_task", None)
+    if isinstance(task, asyncio.Task) and not task.done():
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
 
 
 class ChatRequest(BaseModel):
@@ -134,9 +272,9 @@ def _get_stt() -> object | None:
     global _stt_provider  # noqa: PLW0603 — module-level singleton
     if _stt_provider is None:
         try:
-            from jarvis.audio.providers import FasterWhisperSTT  # noqa: PLC0415
+            from jarvis.audio.providers import build_stt  # noqa: PLC0415
 
-            _stt_provider = FasterWhisperSTT(model_name=settings.stt_model)
+            _stt_provider = build_stt()
         except Exception:  # noqa: BLE001 — STT is optional
             _stt_provider = None
     return _stt_provider
@@ -184,6 +322,7 @@ def create_app() -> FastAPI:
     _configure_health(app)
     _configure_events(app)
     _configure_chat(app)
+    _configure_conversations(app)
     _configure_models(app)
     _configure_internal_cloud_provider(app)
     app.state.cloud_provider_manager = _get_cloud_provider_manager()
@@ -236,21 +375,13 @@ def _configure_startup(app: FastAPI) -> None:
                 details={"to": result.to_state, "error": result.error_code},
             )
 
-        # Warm up STT/TTS providers off the request path (first-use latency).
-        def _warm_up() -> None:
-            try:
-                from jarvis.audio.pipeline import VoicePipeline  # noqa: PLC0415
+        # Preload chat/STT/TTS models in the background so startup never waits
+        # on a cold model (and never fails when Ollama is down).
+        _schedule_startup_warmup(app)
 
-                asyncio.run(VoicePipeline(_get_orchestrator()).warm_up_providers())
-            except Exception as exc:  # noqa: BLE001 — warm-up is best-effort
-                log_event(
-                    "jarvis.api",
-                    "audio_warmup_skipped",
-                    level="debug",
-                    details={"error": str(exc)},
-                )
-
-        threading.Thread(target=_warm_up, daemon=True).start()
+    @app.on_event("shutdown")
+    async def _shutdown_warmup() -> None:
+        await _cancel_startup_warmup(app)
 
 
 def _configure_health(app: FastAPI) -> None:
@@ -275,17 +406,140 @@ def _configure_health(app: FastAPI) -> None:
         return summary
 
 
+_EventT = TypeVar("_EventT")
+
+
+TURN_MODE_INTERRUPT = "interrupt"
+TURN_MODE_QUEUED = "queued"
+
+
+@dataclass(frozen=True)
+class _PendingTurn:
+    user_input: str
+    conversation_id: str
+    request_id: str
+    model: str | None
+
+
+class _TurnDispatcher(Generic[_EventT]):
+    """Dispatch socket turns in one of two runtime modes.
+
+    ``interrupt`` (default): the newest user turn wins — a turn still in
+    flight is cancelled. A phantom/stalled turn must never block typed input.
+
+    ``queued``: strict request→reply. A turn arriving while one is in flight
+    waits its turn; events of different turns never interleave.
+
+    Sends are serialised in both modes so frames never overlap.
+    """
+
+    def __init__(
+        self,
+        run_turn: Callable[..., AsyncIterator[_EventT]],
+        send: Callable[[_EventT], Awaitable[None]],
+    ) -> None:
+        self._run_turn = run_turn
+        self._send = send
+        self._send_lock = asyncio.Lock()
+        self.active: asyncio.Task[None] | None = None
+        self._queue: asyncio.Queue[_PendingTurn] = asyncio.Queue()
+        self._worker: asyncio.Task[None] | None = None
+
+    async def submit(
+        self,
+        *,
+        user_input: str,
+        conversation_id: str,
+        request_id: str,
+        model: str | None,
+        mode: str = TURN_MODE_INTERRUPT,
+    ) -> None:
+        pending = _PendingTurn(
+            user_input=user_input,
+            conversation_id=conversation_id,
+            request_id=request_id,
+            model=model,
+        )
+        if mode == TURN_MODE_QUEUED:
+            await self._queue.put(pending)
+            if self._worker is None or self._worker.done():
+                self._worker = asyncio.create_task(self._drain_queue())
+            return
+        if self.active is not None and not self.active.done():
+            self.active.cancel()
+        self.active = asyncio.create_task(
+            self._drive(pending, clear_active=True)
+        )
+
+    async def _drain_queue(self) -> None:
+        try:
+            while True:
+                try:
+                    pending = self._queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    return
+                # Awaited inline: the next turn cannot start until this one's
+                # events have all been sent.
+                await self._drive(pending)
+        finally:
+            if self._worker is asyncio.current_task():
+                self._worker = None
+
+    async def _drive(
+        self,
+        pending: _PendingTurn,
+        *,
+        clear_active: bool = False,
+    ) -> None:
+        try:
+            async for event in self._run_turn(
+                user_input=pending.user_input,
+                conversation_id=pending.conversation_id,
+                request_id=pending.request_id,
+                model=pending.model,
+            ):
+                async with self._send_lock:
+                    await self._send(event)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — per-turn safety net, logged below
+            logger.exception("ws_turn_failed")
+        finally:
+            if clear_active and self.active is asyncio.current_task():
+                self.active = None
+
+    async def close(self) -> None:
+        """Cancel in-flight work and drain it on socket teardown."""
+        tasks = [
+            task
+            for task in (self.active, self._worker)
+            if task is not None and not task.done()
+        ]
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        self.active = None
+        self._worker = None
+
+
 def _configure_events(app: FastAPI) -> None:
     @app.websocket("/events")
     async def events(websocket: WebSocket, token: str | None = None) -> None:
         _verify_token(token)
         await websocket.accept()
         orchestrator = _get_orchestrator()
+
+        async def send_event(event: AssistantEvent) -> None:
+            await websocket.send_text(json.dumps(event_to_dict(event)))
+
+        dispatcher = _TurnDispatcher(orchestrator.run_turn, send_event)
         try:
             while True:
                 raw = await websocket.receive_text()
                 try:
-                    msg = json.loads(raw)
+                    msg: Any = json.loads(raw)
                 except (ValueError, TypeError):
                     continue
                 if not isinstance(msg, dict):
@@ -297,17 +551,23 @@ def _configure_events(app: FastAPI) -> None:
                     request_id = str(msg.get("request_id", ""))
                     if not text.strip() or not request_id:
                         continue
-                    try:
-                        ws_model = msg.get("model")
-                        async for event in orchestrator.run_turn(
-                            user_input=text,
-                            conversation_id=conversation_id,
-                            request_id=request_id,
-                            model=str(ws_model) if ws_model else None,
-                        ):
-                            await websocket.send_text(json.dumps(event_to_dict(event)))
-                    except Exception:  # noqa: BLE001 — per-turn safety net, logged below
-                        logger.exception("ws_turn_failed")
+                    ws_model = msg.get("model")
+                    # A client may request strict sequential turns. Never let
+                    # arbitrary strings reach the dispatcher: unknown values
+                    # fall back to the current interrupt behaviour.
+                    ws_mode = msg.get("mode")
+                    mode = (
+                        TURN_MODE_QUEUED
+                        if ws_mode == TURN_MODE_QUEUED
+                        else TURN_MODE_INTERRUPT
+                    )
+                    await dispatcher.submit(
+                        user_input=text,
+                        conversation_id=conversation_id,
+                        request_id=request_id,
+                        model=str(ws_model) if ws_model else None,
+                        mode=mode,
+                    )
                 elif mtype == "approval":
                     try:
                         orchestrator.set_approval(
@@ -318,6 +578,8 @@ def _configure_events(app: FastAPI) -> None:
                         continue
         except WebSocketDisconnect:
             return
+        finally:
+            await dispatcher.close()
 
 
 def _configure_chat(app: FastAPI) -> None:
@@ -365,6 +627,57 @@ def _configure_chat(app: FastAPI) -> None:
             "request_id": body.request_id,
             "events": events,
             "count": len(events),
+        }
+
+
+def _configure_conversations(app: FastAPI) -> None:
+    """Expose the persisted JSONL turn history so the UI can resume sessions."""
+
+    @app.get("/v1/conversations")
+    async def conversations(
+        token: str | None = Depends(_auth_token),
+    ) -> dict[str, object]:
+        _verify_token(token)
+        summaries = list_conversations()
+        return {
+            "conversations": [
+                {
+                    "id": summary.id,
+                    "title": summary.title,
+                    "updated_at": summary.updated_at,
+                    "message_count": summary.message_count,
+                }
+                for summary in summaries
+            ],
+            "count": len(summaries),
+        }
+
+    @app.get("/v1/conversations/{conversation_id}")
+    async def conversation(
+        conversation_id: str,
+        token: str | None = Depends(_auth_token),
+    ) -> dict[str, object]:
+        _verify_token(token)
+        detail = get_conversation(conversation_id)
+        if detail is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail="conversation not found",
+            )
+        return {
+            "conversation_id": detail.id,
+            "title": detail.title,
+            "updated_at": detail.updated_at,
+            "messages": [
+                {
+                    "id": message.id,
+                    "role": message.role,
+                    "text": message.text,
+                    "timestamp": message.timestamp,
+                }
+                for message in detail.messages
+            ],
+            "count": len(detail.messages),
         }
 
 
@@ -476,7 +789,7 @@ def _configure_transcribe(app: FastAPI) -> None:
             return {
                 "text": "",
                 "ok": False,
-                "error": "no speech detected — check microphone and speak clearly",
+                "error": "no_speech",
             }
         return {"text": text.strip(), "ok": True, "error": None}
 

@@ -30,7 +30,15 @@ class Settings(BaseSettings):
 
     # Ollama
     ollama_base_url: str = Field("http://127.0.0.1:11434", description="Ollama base URL")
-    ollama_chat_model: str = Field("", description="User-selected chat model")
+    ollama_chat_model: str = Field(
+        "qwen2.5:3b",
+        description=(
+            "Chat model used when the user has not selected one. A small text "
+            "model answers far faster and more coherently than an audio model. "
+            "Override with JARVIS_OLLAMA_CHAT_MODEL or the Models screen; an "
+            "explicit empty value auto-picks the first installed chat model."
+        ),
+    )
     ollama_embedding_model: str = Field("", description="User-selected embedding model")
     ollama_timeout_s: float = Field(120.0, description="Ollama request timeout (seconds)")
 
@@ -64,7 +72,20 @@ class Settings(BaseSettings):
 
     # STT / TTS provider selection (E2: real local providers are the default;
     # both degrade gracefully when their package/model is not installed)
-    stt_provider: str = Field("faster_whisper", description="STT provider: faster_whisper or mock")
+    stt_provider: str = Field(
+        "auto",
+        description=(
+            "STT provider: auto (Ollama audio model, then faster-whisper), "
+            "ollama_audio, faster_whisper or mock"
+        ),
+    )
+    ollama_audio_model: str = Field(
+        "lfm3-audio:latest",
+        description="Ollama audio model used when stt_provider is ollama_audio/auto",
+    )
+    ollama_audio_timeout_s: float = Field(
+        60.0, description="Timeout for one Ollama audio transcription request"
+    )
     stt_model: str = Field(
         "small.en", description="faster-whisper model size (tiny/base/small/medium)"
     )
@@ -85,6 +106,12 @@ class Settings(BaseSettings):
     # VAD
     vad_enabled: bool = Field(True, description="Enable voice activity detection")
     vad_threshold: float = Field(0.02, description="VAD energy threshold (0.0-1.0)")
+
+    # Conversation history (one JSONL file of completed turns per session)
+    conversations_dir: str = Field(
+        "~/.jarvis/conversations",
+        description="Directory for per-conversation JSONL turn history",
+    )
 
     # Memory / RAG
     memory_db_path: str = Field(

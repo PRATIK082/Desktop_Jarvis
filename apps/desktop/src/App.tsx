@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useAssistantStore } from "./stores/assistant";
+import { useAssistantStore, buildUserInputPayload } from "./stores/assistant";
+import type { TurnMode } from "./stores/assistant";
 import {
   LeftNav,
   BottomDock,
@@ -41,6 +42,8 @@ export default function App() {
     speechEnabled,
     muted,
     setIsSpeaking,
+    setSpeechSettledAt,
+    setSpeechCancelled,
     setMicPermissionGranted,
     setMicEnabled,
     setState,
@@ -51,9 +54,13 @@ export default function App() {
     setStreamingText,
     setLiveTranscript,
     setCurrentTurnId,
+    addMessage,
     activeScreen,
     pendingApproval,
     setPendingApproval,
+    turnMode,
+    setVoiceState,
+    setLastSpokenReply,
   } = useAssistantStore();
 
   const wsRef = useRef<WebSocket | null>(null);
@@ -71,35 +78,217 @@ export default function App() {
   }, []);
 
   const [inputValue, setInputValue] = useState("");
-
-  // Single place that speaks assistant replies (WS stream and REST fallback).
-  const speakReply = useCallback(
-    (text: string) => {
-      try {
-        if (!text || !speechEnabled || muted || !("speechSynthesis" in window)) {
-          setIsSpeaking(false);
-          return;
-        }
-        speechSynthesis.cancel();
-        setIsSpeaking(true);
-        const utterance = new SpeechSynthesisUtterance(text);
-        utterance.onend = () => setIsSpeaking(false);
-        utterance.onerror = () => setIsSpeaking(false);
-        speechSynthesis.speak(utterance);
-      } catch {
-        setIsSpeaking(false);
-      }
-    },
-    [speechEnabled, muted, setIsSpeaking],
-  );
+  const inputValueRef = useRef(inputValue);
+  inputValueRef.current = inputValue;
+  // Keep the ref in lock-step with the setter. Dictation inserts a transcript
+  // and the user may hit Enter before React re-renders; without this the send
+  // handler reads a stale ref and transmits the previous (often empty) text.
+  const onInputChange = useCallback((value: string) => {
+    inputValueRef.current = value;
+    setInputValue(value);
+  }, []);
 
   // Values used inside the websocket handlers. They change often, so they are
   // read through refs: depending on them directly would close the socket
   // mid-turn and drop the answer.
   const selectedModelRef = useRef(selectedModel);
   selectedModelRef.current = selectedModel;
-  const speakReplyRef = useRef(speakReply);
-  speakReplyRef.current = speakReply;
+
+  // ── Speech output ─────────────────────────────────────────────
+  // Utterances are queued sentence by sentence so the answer is heard while
+  // it is still streaming, not after the whole reply finishes.
+  // Every transition is mirrored into store.speechSettledAt (epoch ms when
+  // the synthesizer went fully quiet; 0 while speech is live) so the
+  // hands-free echo gate in Layout never opens the mic over our own TTS.
+  const ttsBufferRef = useRef("");
+  const ttsStreamedRef = useRef(false);
+  const speechSafetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
+
+  // Single place that settles the speech state, so the staging timestamp,
+  // buffers and cancel flag stay consistent across every exit path.
+  const settleSpeech = useCallback(
+    (cancelled: boolean) => {
+      if (speechSafetyTimerRef.current) {
+        clearTimeout(speechSafetyTimerRef.current);
+        speechSafetyTimerRef.current = null;
+      }
+      ttsBufferRef.current = "";
+      ttsStreamedRef.current = false;
+      setIsSpeaking(false);
+      setSpeechSettledAt(Date.now());
+      setSpeechCancelled(cancelled);
+      // Speech pipeline hands the voice UI back. The resolver ignores this
+      // while a capture owns the state (full duplex), and never clears a
+      // steady hands-free "listening".
+      setVoiceState("off", "speech");
+      useAssistantStore.getState().setAudioLevelAi(0);
+    },
+    [setIsSpeaking, setSpeechSettledAt, setSpeechCancelled, setVoiceState],
+  );
+
+  const stopSpeech = useCallback(() => {
+    try {
+      window.speechSynthesis?.cancel();
+    } catch {
+      // ignore
+    }
+    settleSpeech(true);
+  }, [settleSpeech]);
+
+  const enqueueSpeech = useCallback(
+    (text: string) => {
+      const clean = text
+        .replace(/<think>[\s\S]*?<\/think>/gi, "")
+        .replace(/<\/?think>/gi, "")
+        .trim();
+      if (!clean || !speechEnabled || muted || !("speechSynthesis" in window))
+        return;
+      try {
+        setIsSpeaking(true);
+        setSpeechSettledAt(0);
+        setSpeechCancelled(false);
+        // TTS owns the voice UI while it is audible; capture states outrank
+        // it, so a full-duplex clip is never hidden by this write.
+        setVoiceState("speaking", "speech");
+        // Remember what JARVIS actually says: the reply-similarity guard uses
+        // it to drop our own voice captured by the mic.
+        setLastSpokenReply(clean);
+        const utterance = new SpeechSynthesisUtterance(clean);
+        const settle = () => {
+          // Only settle once every queued utterance is done; speaking or
+          // pending stays true between sentences of one reply.
+          if (!speechSynthesis.speaking && !speechSynthesis.pending) {
+            settleSpeech(false);
+          }
+        };
+        utterance.onend = settle;
+        utterance.onerror = settle;
+        speechSynthesis.speak(utterance);
+      } catch {
+        settleSpeech(true);
+      }
+    },
+    [
+      speechEnabled,
+      muted,
+      setIsSpeaking,
+      settleSpeech,
+      setSpeechSettledAt,
+      setSpeechCancelled,
+      setVoiceState,
+      setLastSpokenReply,
+    ],
+  );
+
+  // Safety net for stalls: 5s after the last speech activity, release the
+  // speaking flag only if the synthesizer is actually quiet; if the flags
+  // claim busy for another 10s assume the synth hung (Chrome bug on long
+  // utterances) and force-release so hands-free listening can resume.
+  const armSpeechSafety = useCallback(() => {
+    if (speechSafetyTimerRef.current) {
+      clearTimeout(speechSafetyTimerRef.current);
+    }
+    speechSafetyTimerRef.current = setTimeout(() => {
+      const synth = window.speechSynthesis;
+      if (!synth || (!synth.speaking && !synth.pending)) {
+        settleSpeech(false);
+        return;
+      }
+      speechSafetyTimerRef.current = setTimeout(() => {
+        // Never record over a live synthesizer: cancel the hung queue first,
+        // then settle and explicitly mark the cancel so the echo gate knows
+        // a stuck `speaking` flag is stale.
+        try {
+          synth.cancel();
+        } catch {
+          // ignore
+        }
+        settleSpeech(true);
+      }, 10000);
+    }, 5000);
+  }, [settleSpeech]);
+
+  // Feed streamed answer deltas: every completed sentence is spoken at once.
+  const feedSpeechStream = useCallback(
+    (delta: string) => {
+      const cleanDelta = delta
+        .replace(/<think>[\s\S]*?<\/think>/gi, "")
+        .replace(/<\/?think>/gi, "");
+      if (!cleanDelta) return;
+      ttsStreamedRef.current = true;
+      ttsBufferRef.current += cleanDelta;
+      const buf = ttsBufferRef.current;
+      const boundary = /[.!?](?=\s|$)|\n/g;
+      let lastEnd = -1;
+      let match: RegExpExecArray | null;
+      while ((match = boundary.exec(buf)) !== null) lastEnd = match.index + 1;
+      if (lastEnd > 0) {
+        ttsBufferRef.current = buf.slice(lastEnd);
+        enqueueSpeech(buf.slice(0, lastEnd));
+      }
+      armSpeechSafety();
+    },
+    [enqueueSpeech, armSpeechSafety],
+  );
+
+  // Flush the last partial sentence; if nothing streamed (REST fallback),
+  // speak the final text as one utterance.
+  const finishSpeechStream = useCallback(
+    (fullText: string) => {
+      if (speechSafetyTimerRef.current) {
+        clearTimeout(speechSafetyTimerRef.current);
+        speechSafetyTimerRef.current = null;
+      }
+      const streamed = ttsStreamedRef.current;
+      ttsStreamedRef.current = false;
+      const tail = ttsBufferRef.current;
+      ttsBufferRef.current = "";
+      const cleanFull = fullText
+        .replace(/<think>[\s\S]*?<\/think>/gi, "")
+        .replace(/<\/?think>/gi, "");
+      // The whole reply is the reference text for the echo guard, not just
+      // the last streamed sentence.
+      if (cleanFull.trim()) setLastSpokenReply(cleanFull);
+      if (tail.trim()) enqueueSpeech(tail);
+      else if (!streamed) enqueueSpeech(cleanFull);
+      // The tail utterance still needs its own stall safety net.
+      armSpeechSafety();
+    },
+    [enqueueSpeech, armSpeechSafety, setLastSpokenReply],
+  );
+
+  const speakReply = useCallback(
+    (text: string) => {
+      stopSpeech();
+      enqueueSpeech(text);
+    },
+    [stopSpeech, enqueueSpeech],
+  );
+
+  const speechRef = useRef({
+    speakReply,
+    feedSpeechStream,
+    finishSpeechStream,
+    stopSpeech,
+  });
+  speechRef.current = {
+    speakReply,
+    feedSpeechStream,
+    finishSpeechStream,
+    stopSpeech,
+  };
+
+  // Speech was interrupted elsewhere (barge-in, mute, stop button): the
+  // utterance queue is already cancelled, so just drop our pending buffer.
+  useEffect(() => {
+    const onStopped = () => {
+      settleSpeech(true);
+    };
+    window.addEventListener("jarvis:speech-stopped", onStopped);
+    return () => window.removeEventListener("jarvis:speech-stopped", onStopped);
+  }, [settleSpeech]);
 
   const connectWebSocket = useCallback(
     (url: string, token: string) => {
@@ -196,15 +385,32 @@ export default function App() {
             ? (payload as AssistantEvent[])
             : [payload as AssistantEvent];
           for (const ev of events) {
+            useAssistantStore
+              .getState()
+              .pushVoiceTrace(
+                "event",
+                `${ev.type}${ev.type === "transcript" ? `/${ev.role}` : ""}${
+                  ev.type === "transcript" && ev.role === "assistant"
+                    ? ` chars=${(ev.text ?? "").length}`
+                    : ""
+                }`,
+              );
             processEvent(ev);
-            // Speak the final assistant reply as soon as it streams in.
+            // Speak as the answer streams: each completed sentence is queued
+            // immediately, so voice starts within a second of the first one.
+            if (ev.type === "stream_chunk" && ev.delta) {
+              speechRef.current.feedSpeechStream(ev.delta);
+            }
             if (
               ev.type === "transcript" &&
               ev.role === "assistant" &&
               ev.is_final &&
               ev.text
             ) {
-              speakReplyRef.current(ev.text);
+              speechRef.current.finishSpeechStream(ev.text);
+              // A turn just completed: refresh the saved-session list so the
+              // Conversations screen reflects the new message count.
+              void useAssistantStore.getState().loadConversationSessions();
             }
           }
         } catch (_) {
@@ -344,37 +550,71 @@ export default function App() {
   };
 
   const handleSend = useCallback(
-    async (textOverride?: string) => {
-      const text = (textOverride ?? inputValue).trim();
-      if (!text) return;
-      // Barge-in: stop any ongoing speech before sending.
-      try {
-        window.speechSynthesis?.cancel();
-      } catch {
-        // ignore
+    async (textOverride?: string, opts?: { mode?: TurnMode }) => {
+      const text = (textOverride ?? inputValueRef.current).trim();
+      const trace = useAssistantStore.getState().pushVoiceTrace;
+      trace(
+        "handle_send",
+        `chars=${text.length} mode=${opts?.mode ?? turnMode}`,
+      );
+      if (!text) {
+        trace("handle_send_empty", "no text to send");
+        return;
       }
+      // Barge-in: stop any ongoing speech before sending.
+      speechRef.current.stopSpeech();
+      // A new turn invalidates the previous reply as echo reference.
+      setLastSpokenReply("");
       const turnId = crypto.randomUUID();
       setCurrentTurnId(turnId);
       setStreamingText("");
       setLiveTranscript(text);
-      setInputValue("");
+      // Echo the user's message locally right away. The sidecar processes
+      // WS turns serially, so the backend confirmation (transcript event
+      // with turn_id === turnId) can lag behind in-flight turns; the store
+      // dedupes it against this optimistic copy. Without this, typed
+      // input looked like it was "not taken" while the queue drained.
+      addMessage({
+        id: `local-${turnId}`,
+        role: "user",
+        text,
+        timestamp: new Date().toISOString(),
+        turn_id: turnId,
+        is_final: true,
+      });
+      if (textOverride === undefined) setInputValue("");
       // Prefer the streaming WebSocket path: exactly one turn, events arrive
       // live. The REST call below is only a fallback when the socket is down.
+      trace(
+        "ws_state",
+        `open=${wsRef.current?.readyState === WebSocket.OPEN} readyState=${String(
+          wsRef.current?.readyState ?? "null",
+        )}`,
+      );
       if (wsRef.current?.readyState === WebSocket.OPEN) {
         try {
           wsRef.current.send(
-            JSON.stringify({
-              type: "user_input",
-              text,
-              conversation_id: "web-turn",
-              request_id: turnId,
-            }),
+            JSON.stringify(
+              buildUserInputPayload(
+                text,
+                useAssistantStore.getState().activeConversationId,
+                turnId,
+                selectedModel,
+                // Hands-free auto-submits pass mode "queued" so a VAD blip
+                // never cancels the reply being generated; user-initiated
+                // sends (typed, push-to-talk) use the Settings turnMode.
+                opts?.mode ?? turnMode,
+              ),
+            ),
           );
+          trace("ws_sent", `turn=${turnId.slice(0, 8)}`);
           return;
-        } catch {
+        } catch (err) {
+          trace("ws_send_failed", String(err));
           // fall through to REST
         }
       }
+      trace("rest_fallback", `sidecar=${sidecarUrl ?? "null"}`);
       // Authoritative fallback: POST /v1/chat, then feed returned events
       // through the same store reducer the WS path uses.
       try {
@@ -396,7 +636,8 @@ export default function App() {
             },
             body: JSON.stringify({
               user_input: text,
-              conversation_id: "web-turn",
+              conversation_id:
+                useAssistantStore.getState().activeConversationId,
               request_id: turnId,
               model: selectedModel ?? undefined,
             }),
@@ -419,10 +660,15 @@ export default function App() {
             // fall through to the status check below with the original 401
           }
         }
-        if (!res.ok) throw new Error(`chat HTTP ${res.status}`);
+        if (!res.ok) {
+          trace("rest_http_error", `status=${res.status}`);
+          throw new Error(`chat HTTP ${res.status}`);
+        }
         const data = await res.json();
         const events = Array.isArray(data.events) ? data.events : [];
+        trace("rest_ok", `events=${events.length}`);
         for (const ev of events) processEvent(ev as AssistantEvent);
+        void useAssistantStore.getState().loadConversationSessions();
         // Iron-Man touch: speak the assistant's final reply out loud.
         const reply = [...events]
           .reverse()
@@ -441,19 +687,21 @@ export default function App() {
       }
     },
     [
-      inputValue,
       sidecarUrl,
       authToken,
       selectedModel,
+      turnMode,
       setSidecarUrl,
       setAuthToken,
       setCurrentTurnId,
       setStreamingText,
       setLiveTranscript,
+      addMessage,
       processEvent,
       setLastError,
       setIsSpeaking,
       speakReply,
+      setLastSpokenReply,
     ],
   );
 
@@ -568,7 +816,7 @@ export default function App() {
       <BottomDock
         onSendMessage={handleSend}
         inputValue={inputValue}
-        onInputChange={setInputValue}
+        onInputChange={onInputChange}
       />
     </div>
   );
@@ -626,59 +874,136 @@ export default function App() {
 }
 
 /* ---- Screen placeholders ---- */
+function relativeTime(iso: string): string {
+  const then = Date.parse(iso);
+  if (Number.isNaN(then)) return "";
+  const diffMs = Date.now() - then;
+  if (diffMs < 60_000) return "just now";
+  const minutes = Math.floor(diffMs / 60_000);
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 7) return `${days}d ago`;
+  return new Date(then).toLocaleDateString();
+}
+
 function ConversationsScreen() {
   const messages = useAssistantStore((s) => s.messages);
   const streamingText = useAssistantStore((s) => s.streamingText);
   const liveTranscript = useAssistantStore((s) => s.liveTranscript);
+  const activeConversationId = useAssistantStore(
+    (s) => s.activeConversationId,
+  );
+  const conversationSessions = useAssistantStore((s) => s.conversationSessions);
+  const conversationsError = useAssistantStore((s) => s.conversationsError);
+  const loadConversationSessions = useAssistantStore(
+    (s) => s.loadConversationSessions,
+  );
+  const loadConversation = useAssistantStore((s) => s.loadConversation);
+  const startNewSession = useAssistantStore((s) => s.startNewSession);
+
+  useEffect(() => {
+    void loadConversationSessions();
+  }, [loadConversationSessions]);
+
   return (
     <Card>
       <CardHeader title="Conversations" subtitle="Your conversation history" />
-      <div className="p-4 space-y-2 text-sm max-h-[60vh] overflow-y-auto">
-        {messages.length === 0 && !streamingText && !liveTranscript ? (
-          <p className="text-surface-panel">
-            No messages yet. Type below or use push-to-talk.
-          </p>
-        ) : (
-          messages.map((m) => (
-            <div
-              key={m.id}
-              className={m.role === "user" ? "text-right" : "text-left"}
-            >
-              <span
-                className={
-                  m.role === "user"
-                    ? "inline-block bg-accent-blue/20 rounded-lg px-3 py-1.5 text-light"
-                    : "inline-block bg-surface-deep border border-surface-panel rounded-lg px-3 py-1.5 text-light"
-                }
+      <div className="p-4 grid gap-4 md:grid-cols-[16rem_1fr]">
+        {/* Saved sessions — persisted by the sidecar, reopenable after restart. */}
+        <div className="space-y-2">
+          <Button
+            type="button"
+            variant="primary"
+            size="sm"
+            className="w-full"
+            onClick={startNewSession}
+          >
+            New session
+          </Button>
+          {conversationsError ? (
+            <p className="text-xs text-status-error" role="status">
+              {conversationsError}
+            </p>
+          ) : null}
+          <ul className="space-y-1 max-h-[60vh] overflow-y-auto">
+            {conversationSessions.length === 0 && !conversationsError ? (
+              <li className="text-xs text-surface-panel">
+                No saved sessions yet.
+              </li>
+            ) : null}
+            {conversationSessions.map((session) => (
+              <li key={session.id}>
+                <button
+                  type="button"
+                  onClick={() => void loadConversation(session.id)}
+                  className={`w-full rounded-lg px-3 py-2 text-left text-sm transition-colors ${
+                    session.id === activeConversationId
+                      ? "bg-accent-blue/20 text-light"
+                      : "text-light hover:bg-surface-panel hover:text-accent-cyan"
+                  }`}
+                  title={session.title}
+                >
+                  <span className="block truncate">{session.title}</span>
+                  <span className="block text-[11px] text-surface-panel">
+                    {relativeTime(session.updatedAt)}
+                    {session.messageCount > 0
+                      ? ` · ${session.messageCount} messages`
+                      : ""}
+                  </span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </div>
+        <div className="p-4 space-y-2 text-sm max-h-[60vh] overflow-y-auto">
+          {messages.length === 0 && !streamingText && !liveTranscript ? (
+            <p className="text-surface-panel">
+              No messages yet. Type below or use push-to-talk.
+            </p>
+          ) : (
+            messages.map((m) => (
+              <div
+                key={m.id}
+                className={m.role === "user" ? "text-right" : "text-left"}
               >
-                {m.text}
-              </span>
-              <button
-                type="button"
-                onClick={() => {
-                  try {
-                    navigator.clipboard?.writeText(m.text);
-                  } catch {
-                    // ignore
+                <span
+                  className={
+                    m.role === "user"
+                      ? "inline-block bg-accent-blue/20 rounded-lg px-3 py-1.5 text-light"
+                      : "inline-block bg-surface-deep border border-surface-panel rounded-lg px-3 py-1.5 text-light"
                   }
-                }}
-                className="ml-2 text-xs text-surface-panel hover:text-accent-cyan"
-                title="Copy"
-                aria-label="Copy message text"
-              >
-                ⎘
-              </button>
+                >
+                  {m.text}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    try {
+                      navigator.clipboard?.writeText(m.text);
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  className="ml-2 text-xs text-surface-panel hover:text-accent-cyan"
+                  title="Copy"
+                  aria-label="Copy message text"
+                >
+                  ⎘
+                </button>
+              </div>
+            ))
+          )}
+          {streamingText ? (
+            <div className="text-left">
+              <span className="inline-block bg-surface-deep border border-surface-panel rounded-lg px-3 py-1.5 text-light opacity-80">
+                {streamingText}
+                <span className="typing-cursor" aria-hidden="true" />
+              </span>
             </div>
-          ))
-        )}
-        {streamingText ? (
-          <div className="text-left">
-            <span className="inline-block bg-surface-deep border border-surface-panel rounded-lg px-3 py-1.5 text-light opacity-80">
-              {streamingText}
-              <span className="typing-cursor" aria-hidden="true" />
-            </span>
-          </div>
-        ) : null}
+          ) : null}
+        </div>
       </div>
     </Card>
   );
@@ -1180,6 +1505,8 @@ function SettingsScreen() {
     setBrowserSttEnabled,
     dictationMode,
     setDictationMode,
+    turnMode,
+    setTurnMode,
   } = useAssistantStore();
   const { prefs: layoutPrefs, update: updateLayout } = useLayoutPrefs();
   const [micDevices, setMicDevices] = useState<MediaDeviceInfo[]>([]);
@@ -1339,6 +1666,28 @@ function SettingsScreen() {
               aria-label="Browser voice recognition"
             />
           </label>
+          <label className="flex items-center justify-between gap-4">
+            <span className="text-light">
+              Reply mode
+              <span className="block text-xs text-surface-panel">
+                Interrupt: a new question cancels the current answer. Queued:
+                answers finish strictly one at a time.
+              </span>
+            </span>
+            <select
+              value={turnMode}
+              onChange={(e) =>
+                setTurnMode(
+                  e.target.value === "queued" ? "queued" : "interrupt",
+                )
+              }
+              aria-label="Reply mode"
+              className="rounded border border-surface-panel bg-surface-deep px-2 py-1 text-light"
+            >
+              <option value="interrupt">Interrupt</option>
+              <option value="queued">Queued</option>
+            </select>
+          </label>
         </div>
       </Card>
       <Card>
@@ -1407,6 +1756,8 @@ function SettingsScreen() {
                   });
                   stream.getTracks().forEach((t) => t.stop());
                   setMicPermissionGranted(true);
+                  // Capture works, so the mic status indicator must say so.
+                  setMicEnabled(true);
                 } catch {
                   setMicPermissionGranted(false);
                 }
@@ -1449,8 +1800,9 @@ function SettingsScreen() {
             <span className="text-light">
               Dictation mode (voice → text)
               <span className="block text-xs text-surface-panel">
-                Transcribed speech fills the input box instead of being sent to
-                the assistant. Copy the text anywhere.
+                Off by default: push-to-talk auto-sends your sentence, no Send
+                press needed. Turn this on to fill the input box for review
+                instead. Hands-free always sends.
               </span>
             </span>
             <input
@@ -1460,6 +1812,7 @@ function SettingsScreen() {
               aria-label="Dictation mode"
             />
           </label>
+          <VoiceTracePanel />
         </div>
       </Card>
       <CredentialSettings />
@@ -1475,6 +1828,56 @@ function SettingsScreen() {
           </p>
         </div>
       </Card>
+    </div>
+  );
+}
+
+/**
+ * Voice pipeline diagnostics. Shows the last hops of the capture → transcript
+ * → submit → socket → turn chain so a failed voice run names the exact step
+ * that dropped the turn instead of ending in silence.
+ */
+function VoiceTracePanel() {
+  const voiceTrace = useAssistantStore((s) => s.voiceTrace);
+  const clearVoiceTrace = useAssistantStore((s) => s.clearVoiceTrace);
+  const base = voiceTrace[0]?.at ?? 0;
+
+  return (
+    <div className="flex flex-col gap-2 border-t border-surface-panel pt-3">
+      <div className="flex items-center justify-between gap-4">
+        <span className="text-light">
+          Voice diagnostics
+          <span className="block text-xs text-surface-panel">
+            Last {voiceTrace.length} hops of the voice pipeline. Reproduce the
+            problem, then read the last line — it names where it stopped.
+          </span>
+        </span>
+        <Button variant="ghost" size="sm" onClick={clearVoiceTrace}>
+          Clear
+        </Button>
+      </div>
+      <ol
+        className="max-h-56 overflow-auto rounded-lg bg-surface-deep p-2 font-mono text-[11px] leading-5 text-light"
+        aria-label="Voice diagnostics trace"
+      >
+        {voiceTrace.length === 0 ? (
+          <li className="text-surface-panel">
+            No voice activity recorded yet.
+          </li>
+        ) : (
+          voiceTrace.map((entry, index) => (
+            <li key={`${entry.at}-${index}`} className="flex gap-2">
+              <span className="shrink-0 text-accent-cyan">
+                +{String(entry.at - base).padStart(5, "0")}ms
+              </span>
+              <span className="shrink-0 text-light">{entry.hop}</span>
+              {entry.detail ? (
+                <span className="text-surface-panel">{entry.detail}</span>
+              ) : null}
+            </li>
+          ))
+        )}
+      </ol>
     </div>
   );
 }

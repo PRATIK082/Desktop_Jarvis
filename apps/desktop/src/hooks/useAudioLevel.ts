@@ -14,17 +14,14 @@ const TALKING_STATES = new Set([
 ]);
 
 /**
- * useAudioLevel — drives store.audioLevel from a real source.
+ * useAudioLevel — drives store.audioLevelUser / audioLevelAi from a real source.
  *
  * - While the assistant is listening: opens the microphone via
- *   getUserMedia + AnalyserNode and publishes smoothed RMS (~10 Hz).
- * - While the assistant is speaking/thinking: publishes a gentle
- *   synthetic pulse (static mid value when reduced-motion is on).
- * - Otherwise: decays the level to 0.
- *
- * Mic stream + AudioContext are torn down on every state change and on
- * unmount (StrictMode-safe). Failures are silent by design: the orb and
- * waveform simply rest at 0. Raw audio is never stored.
+ *   getUserMedia + AnalyserNode and publishes smoothed RMS with peak hold
+ *   + decay (~10 Hz).
+ * - While the assistant is speaking/thinking: publishes a gentle synthetic
+ *   envelope on audioLevelAi.
+ * - Otherwise: decays both levels to 0.
  */
 export function useAudioLevel() {
   const state = useAssistantStore((s) => s.state);
@@ -32,9 +29,12 @@ export function useAudioLevel() {
   const reducedMotion = useAssistantStore((s) => s.reducedMotion);
   const inputDeviceId = useAssistantStore((s) => s.inputDeviceId);
   const micListening = useAssistantStore((s) => s.micListening);
+  const isSpeaking = useAssistantStore((s) => s.isSpeaking);
+  const voiceState = useAssistantStore((s) => s.voiceState);
 
   useEffect(() => {
-    const { setAudioLevel } = useAssistantStore.getState();
+    const { setAudioLevel, setAudioLevelUser, setAudioLevelAi } =
+      useAssistantStore.getState();
     let stopped = false;
     let rafId = 0;
     let pulseId: ReturnType<typeof setInterval> | null = null;
@@ -54,13 +54,27 @@ export function useAudioLevel() {
       ctx = null;
     };
 
-    const listening = LISTENING_STATES.has(state) || micListening;
+    // The authoritative voice state decides what the meter reflects. The
+    // legacy turn flags are only a fallback while voiceState is still "off"
+    // (paths that have not migrated yet).
+    const voiceActive = voiceState !== "off";
+    const listening =
+      voiceState === "listening" ||
+      voiceState === "capturing" ||
+      (!voiceActive && (LISTENING_STATES.has(state) || micListening));
+    const talking =
+      voiceState === "speaking" ||
+      voiceState === "thinking" ||
+      (!voiceActive && (TALKING_STATES.has(state) || isSpeaking));
     if (listening && micPermissionGranted) {
       if (!navigator.mediaDevices?.getUserMedia) {
         setAudioLevel(0);
+        setAudioLevelUser(0);
         return teardown;
       }
       let smoothed = 0;
+      let peak = 0;
+      let peakHold = 0;
       let lastPush = 0;
       const constraints: MediaStreamConstraints = {
         audio: inputDeviceId ? { deviceId: { exact: inputDeviceId } } : true,
@@ -87,35 +101,67 @@ export function useAudioLevel() {
               const v = (buf[i] - 128) / 128;
               sum += v * v;
             }
-            const rms = Math.min(1, Math.sqrt(sum / buf.length) * 2.2);
-            smoothed = smoothed * 0.65 + rms * 0.35;
+            const rawRms = Math.sqrt(sum / buf.length);
+            // Lower noise floor threshold so quiet mics still register.
+            const rms = rawRms < 0.003 ? 0 : Math.min(1, rawRms * 2.2);
+            // Peak hold + decay.
+            if (rms >= peak) {
+              peak = rms;
+              peakHold = 6;
+            } else if (peakHold > 0) {
+              peakHold -= 1;
+            } else {
+              peak = Math.max(rms, peak * 0.88);
+            }
+            const target = Math.max(rms, peak);
+            smoothed = smoothed * 0.6 + target * 0.4;
             const now = performance.now();
             if (now - lastPush > 100) {
               lastPush = now;
-              setAudioLevel(Number(smoothed.toFixed(3)));
+              const value = Number(smoothed.toFixed(3));
+              setAudioLevel(value);
+              setAudioLevelUser(value);
             }
             rafId = requestAnimationFrame(tick);
           };
           tick();
         })
-        .catch(() => setAudioLevel(0));
+        .catch(() => {
+          setAudioLevel(0);
+          setAudioLevelUser(0);
+        });
       return teardown;
     }
 
-    if (TALKING_STATES.has(state)) {
+    if (talking) {
       if (reducedMotion) {
+        setAudioLevelAi(0.4);
         setAudioLevel(0.4);
       } else {
         pulseId = setInterval(() => {
           if (stopped) return;
           const level = 0.45 + 0.35 * Math.sin(Date.now() / 300);
-          setAudioLevel(Number(level.toFixed(3)));
+          const value = Number(level.toFixed(3));
+          setAudioLevelAi(value);
+          setAudioLevel(value);
         }, 120);
       }
+      // Decay user level while assistant speaks.
+      setAudioLevelUser(0);
       return teardown;
     }
 
     setAudioLevel(0);
+    setAudioLevelUser(0);
+    setAudioLevelAi(0);
     return teardown;
-  }, [state, micPermissionGranted, reducedMotion, inputDeviceId, micListening]);
+  }, [
+    state,
+    micPermissionGranted,
+    reducedMotion,
+    inputDeviceId,
+    micListening,
+    isSpeaking,
+    voiceState,
+  ]);
 }
