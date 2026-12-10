@@ -41,6 +41,7 @@ from jarvis.orchestration.events import (
     AssistantErrorEvent,
     AssistantEvent,
     LatencyMetricEvent,
+    SessionEvent,
     StateTransitionEvent,
     StreamChunkEvent,
     ToolProposalEvent,
@@ -302,6 +303,45 @@ def spoken_tool_success(message: str | None) -> str:
     if detail[0].islower():
         detail = detail[0].upper() + detail[1:]
     return detail if detail.endswith((".", "!", "?")) else f"{detail}."
+
+
+# A model with no tool behind it still narrates success: "I have already
+# searched for AI learning videos on YouTube" while no browser was ever
+# touched, and the user went looking for a window that did not exist. A
+# completion claim with no tool result is a lie, so it is replaced with the
+# truth instead of being spoken.
+_COMPLETION_CLAIM = re.compile(
+    r"\bi (?:have|'ve)\s+(?:already\s+)?(?:opened|searched|refreshed|created|updated|"
+    r"checked|done|played|started|written|saved|moved|closed|deleted|typed|clicked)\b"
+    r"|\bi (?:opened|searched|refreshed|played|created|updated|saved|moved|closed)\b"
+    r"|\b(?:it|that) (?:is|'s) done\b",
+    re.IGNORECASE,
+)
+_UNVERIFIED_ACTION_REPLY = (
+    "Nothing was actually run, so nothing changed. Say it again and I will do it."
+)
+
+
+def _guard_completion_claim(
+    turn: TurnRecord, final_response: str, request_id: str
+) -> str:
+    """Replace a claimed action that never ran with the truth.
+
+    `turn.tool_results` only grows after a tool actually executed, so an empty
+    list plus a completion claim means the sentence was invented.
+    """
+    if not final_response or turn.tool_results:
+        return final_response
+    if not _COMPLETION_CLAIM.search(final_response):
+        return final_response
+    log_event(
+        "jarvis.orchestration.orchestrator",
+        "unverified_completion_claim",
+        level="warning",
+        details={"chars": len(final_response), "turn_id": request_id},
+    )
+    turn.final_response = _UNVERIFIED_ACTION_REPLY
+    return _UNVERIFIED_ACTION_REPLY
 
 
 # A tool message is a human sentence, not a traceback: cut exception tails and
@@ -610,14 +650,19 @@ def _requested_news_count(text: str) -> int:
     return max(1, min(requested, MAX_NEWS_ITEMS_REQUEST))
 
 
-def _requested_app(text: str) -> str | None:
-    """Return the allowlisted application named after an open/launch verb."""
-    if not _OPEN_APP_VERB.search(text):
-        return None
+def _named_app(text: str) -> str | None:
+    """Return the allowlisted application named anywhere in the sentence."""
     for name in _APP_NAMES_BY_LENGTH:
         if re.search(rf"\b{re.escape(name)}\b", text):
             return name
     return None
+
+
+def _requested_app(text: str) -> str | None:
+    """Return the allowlisted application named after an open/launch verb."""
+    if not _OPEN_APP_VERB.search(text):
+        return None
+    return _named_app(text)
 
 
 # "open blender" used to be dropped entirely: only the seventeen hardcoded
@@ -867,6 +912,71 @@ def _system_intent(user_input: str, text: str) -> DirectIntent | None:  # noqa: 
     return None
 
 
+# Moving a window is the one desktop action people phrase without naming
+# anything: "move this to the other screen", "put it on the left half". The
+# window in front is the target, and "the other screen" is resolved at run time
+# because it is not a number the user knows.
+_WINDOW_VERB = re.compile(r"\b(?:move|put|send|shift|drag|snap|arrange|throw)\b", re.IGNORECASE)
+_OTHER_SCREEN = re.compile(r"\b(?:other|another)\s+(?:screen|monitor|display)\b", re.IGNORECASE)
+_ORDINAL_SCREEN = re.compile(
+    r"\b(second|2nd|third|3rd|fourth|4th)\s+(?:screen|monitor|display)\b",
+    re.IGNORECASE,
+)
+_NUMBERED_SCREEN = re.compile(r"\b(?:screen|monitor|display)\s+(\d)\b", re.IGNORECASE)
+_SCREEN_ORDINALS = {"second": 1, "2nd": 1, "third": 2, "3rd": 2, "fourth": 3, "4th": 3}
+_MAXIMIZE_REQUEST = re.compile(
+    r"\b(?:maximi[sz]e|full ?screen|make it (?:bigger|full))\b", re.IGNORECASE
+)
+_MINIMIZE_REQUEST = re.compile(r"\b(?:minimi[sz]e|hide (?:it|this window))\b", re.IGNORECASE)
+_RESTORE_REQUEST = re.compile(r"\b(?:restore|unmaximi[sz]e)\b", re.IGNORECASE)
+_CENTER_REQUEST = re.compile(r"\bcent(?:er|re) (?:it|this|the window)\b", re.IGNORECASE)
+_SNAP_LEFT_REQUEST = re.compile(
+    r"\b(?:left (?:half|side)|to the left|on the left|snap (?:it )?left)\b", re.IGNORECASE
+)
+_SNAP_RIGHT_REQUEST = re.compile(
+    r"\b(?:right (?:half|side)|to the right|on the right|snap (?:it )?right)\b", re.IGNORECASE
+)
+
+
+def _window_intent(text: str) -> DirectIntent | None:  # noqa: PLR0911
+    """Arrange the window the user means, even when they never name it."""
+    if _QUESTION_LEAD.match(text):
+        return None
+    title = _named_app(text) or ""
+    # A screen move needs a movement verb ("move this to the other screen"),
+    # while maximize/minimize/snap are verbs on their own ("maximize this").
+    if _WINDOW_VERB.search(text):
+        if _OTHER_SCREEN.search(text):
+            return DirectIntent(
+                "arrange_window", {"action": "monitor", "title": title, "monitor": -2}
+            )
+        ordinal = _ORDINAL_SCREEN.search(text)
+        if ordinal:
+            index = _SCREEN_ORDINALS.get(ordinal.group(1).lower(), 1)
+            return DirectIntent(
+                "arrange_window", {"action": "monitor", "title": title, "monitor": index}
+            )
+        numbered = _NUMBERED_SCREEN.search(text)
+        if numbered:
+            index = max(int(numbered.group(1)) - 1, 0)
+            return DirectIntent(
+                "arrange_window", {"action": "monitor", "title": title, "monitor": index}
+            )
+    if _MAXIMIZE_REQUEST.search(text):
+        return DirectIntent("arrange_window", {"action": "maximize", "title": title})
+    if _MINIMIZE_REQUEST.search(text):
+        return DirectIntent("arrange_window", {"action": "minimize", "title": title})
+    if _RESTORE_REQUEST.search(text):
+        return DirectIntent("arrange_window", {"action": "restore", "title": title})
+    if _CENTER_REQUEST.search(text):
+        return DirectIntent("arrange_window", {"action": "center", "title": title})
+    if _SNAP_LEFT_REQUEST.search(text):
+        return DirectIntent("arrange_window", {"action": "left", "title": title})
+    if _SNAP_RIGHT_REQUEST.search(text):
+        return DirectIntent("arrange_window", {"action": "right", "title": title})
+    return None
+
+
 # Site search URLs. "Open YouTube and search the Indian news" used to run the
 # news tool, because nothing in the pipeline knew that a site name plus a
 # search verb means "show me that site's results page".
@@ -941,13 +1051,44 @@ def _browser_search_intent(user_input: str) -> DirectIntent | None:
     if not query:
         return None
     template = _SEARCH_URLS.get(site, _SEARCH_URLS["google"])
-    return DirectIntent("open_url", {"url": template.format(query=quote_plus(query))})
+    # browse_to reuses the browser window the user already has open, so a
+    # second search replaces the page in that window instead of opening
+    # another YouTube and leaving the first one behind.
+    return DirectIntent("browse_to", {"url": template.format(query=quote_plus(query))})
 
 
 def _desktop_inventory_intent(text: str) -> DirectIntent | None:
     """'What is open on my desktop' is answered by listing windows, not a model."""
     if _DESKTOP_INVENTORY.search(text):
         return DirectIntent("list_windows")
+    return None
+
+
+_NEW_SESSION_REQUEST = re.compile(
+    r"\b(?:start|begin|open|create)\s+(?:a\s+|the\s+)?new\s+"
+    r"(?:session|conversation|chat)\b"
+    r"|\bnew\s+(?:session|conversation|chat)\b"
+    r"|\bstart\s+over\b|\bfresh\s+(?:session|conversation|start)\b",
+    re.IGNORECASE,
+)
+_RESUME_SESSION_REQUEST = re.compile(
+    r"\b(?:go\s+back\s+to|return\s+to|switch\s+to|open|resume|continue)\b[^.]{0,30}"
+    r"\b(?:previous|last|earlier|old|another)\b[^.]{0,20}"
+    r"\b(?:session|conversation|chat)\b"
+    r"|\b(?:resume|continue|pick\s+up)\b[^.]{0,20}"
+    r"\b(?:where\s+we\s+left\s+off|previous\s+session|last\s+session)\b",
+    re.IGNORECASE,
+)
+
+
+def _session_intent(text: str) -> str | None:
+    """Detect a request to start a fresh session or return to an older one."""
+    if _QUESTION_LEAD.match(text):
+        return None
+    if _NEW_SESSION_REQUEST.search(text):
+        return "new"
+    if _RESUME_SESSION_REQUEST.search(text):
+        return "resume"
     return None
 
 
@@ -1051,6 +1192,9 @@ def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
     system_intent = _system_intent(user_input, text)
     if system_intent:
         return system_intent
+    window_intent = _window_intent(text)
+    if window_intent:
+        return window_intent
     inventory = _desktop_inventory_intent(text)
     if inventory:
         return inventory
@@ -1083,7 +1227,7 @@ _SEQUENCE_SPLIT = re.compile(
 
 # A search or news request carries its payload in the whole sentence, so
 # splitting it would cut the query in half.
-_ATOMIC_TOOL_IDS = frozenset({"open_url", "get_top_news", "web_search"})
+_ATOMIC_TOOL_IDS = frozenset({"browse_to", "open_url", "get_top_news", "web_search"})
 
 # Two actions is the smallest thing worth calling a sequence.
 _MIN_SEQUENCE_STEPS = 2
@@ -1209,6 +1353,7 @@ def format_direct_result(  # noqa: PLR0911, PLR0912
         "open_in_editor",
         "run_coding_agent",
         "open_url",
+        "browse_to",
     ):
         detail = _humanize_tool_message(result.message)
         return f"{detail}." if detail else "Done."
@@ -1335,6 +1480,31 @@ class Orchestrator:
                 turn_id=request_id,
             )
 
+            # ── Step 1b: session control -----------------------------------
+            # The desktop owns the active conversation id, so switching
+            # sessions is a request to the UI, not a sidecar write.
+            session_action = _session_intent(user_input)
+            if session_action:
+                turn.category = CATEGORY_CONVERSATION
+                turn.final_response = (
+                    "Starting a new session."
+                    if session_action == "new"
+                    else "Picking up the previous session."
+                )
+                yield SessionEvent(action=session_action, conversation_id=conversation_id)
+                yield TranscriptEvent(
+                    role="assistant",
+                    text=turn.final_response,
+                    is_final=True,
+                    turn_id=request_id,
+                )
+                turn.completed_at = datetime.now(UTC).isoformat()
+                self._persist_turn(turn)
+                yield self._turn_latency(turn_started, request_id)
+                async for event in self._emit_idle_transition(request_id, conversation_id):
+                    yield event
+                return
+
             # ── Step 2: classify request ----------------------------------
             category = self._classify(user_input)
             turn.category = category
@@ -1372,6 +1542,9 @@ class Orchestrator:
             else:
                 turn.final_response = direct_response
                 final_response = direct_response
+
+            # Nothing may claim an action that never ran.
+            final_response = _guard_completion_claim(turn, final_response, request_id)
 
             # ── Step 10 (cont.): produce final response -------------------
             if final_response:

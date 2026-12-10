@@ -1,0 +1,632 @@
+"""Send an address to the browser window that is already open.
+
+``OpenUrl`` in the registry hands every address to ``webbrowser.open(url,
+new=2)``, which always makes a new tab and can spawn a whole new browser
+window. So a second spoken search landed somewhere else and the page the user
+was looking at was left behind. This module navigates the window that is
+already on screen instead: focus it, Ctrl+L, paste the address, Enter.
+
+The shape matches the rest of the Windows action layer:
+
+* Every tool is one fixed PowerShell program. The URL and the window title are
+  *values* that arrive as JSON on stdin, never script text.
+* User32 is reached through ``Add-Type``/P/Invoke, the same way
+  ``win.windows`` and ``win.input`` do it.
+* Verification is honest. A keystroke is fire-and-forget, so the verdict is
+  only ``done`` when the foreground window title proves the page loaded; if the
+  title never changes the answer is ``unverified``, not success.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import time
+from collections.abc import Sequence
+from typing import Any, Literal
+from urllib.parse import urlsplit
+
+from jarvis.policy.engine import RiskLevel
+from jarvis.tools.registry import Tool, ToolDefinition, ToolRegistry, ToolResult
+from jarvis.tools.win.common import PowerShellError, ps_quote, run_powershell, run_powershell_json
+
+_Verdict = Literal["done", "unverified", "failed", "ask", "started"]
+
+# The tool budget is 30 s; the browse script needs a couple of seconds for the
+# focus, the keystrokes and the page load, and verification gets a further 6 s.
+_READ_TIMEOUT_S = 8.0
+_LAUNCH_TIMEOUT_S = 15.0
+
+# How long a page gets to show its title before we stop believing it loaded.
+_VERIFY_TIMEOUT_S = 6.0
+_VERIFY_POLL_S = 0.4
+
+# A window title that contains one of these is a browser as far as we care.
+_BROWSER_NAMES = ("chrome", "edge", "firefox", "brave", "opera", "vivaldi")
+
+# A URL query can repeat a word forever; a handful of tokens is plenty.
+_MAX_QUERY_TOKENS = 8
+
+# Shorter fragments match too much ("co", "uk") to prove anything about a page.
+_MIN_TOKEN_LENGTH = 3
+
+# The script's own words for "there was no browser window to navigate".
+_DETAIL_NO_WINDOW = "no_browser_window"
+
+# The bridge can fail as PowerShellError, a subprocess timeout, or an OSError
+# when the host refuses to start PowerShell at all.
+_BRIDGE_ERRORS = (PowerShellError, subprocess.SubprocessError, OSError)
+
+
+# ── fixed PowerShell programs (never model-provided code) ────────────────
+
+
+# Enumerate visible windows exactly like win/windows.py, then pick a browser,
+# focus it and drive the address bar through real key events.
+_BROWSE_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+
+if (-not ('JarvisBrowserApi' -as [type])) {
+Add-Type -TypeDefinition @"
+using System;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public class JarvisBrowserApi
+{
+    public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsWindowVisible(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool IsIconic(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    public static extern bool ShowWindow(IntPtr hWnd, int cmdShow);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetWindowTextW(IntPtr hWnd, StringBuilder text, int count);
+
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
+
+    [DllImport("user32.dll")]
+    private static extern uint MapVirtualKey(uint code, uint mapType);
+
+    public static string TitleOf(IntPtr hWnd)
+    {
+        StringBuilder buffer = new StringBuilder(1024);
+        GetWindowTextW(hWnd, buffer, buffer.Capacity);
+        return buffer.ToString();
+    }
+
+    public static IntPtr[] VisibleWindows()
+    {
+        List<IntPtr> handles = new List<IntPtr>();
+        EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
+        {
+            if (IsWindowVisible(hWnd) && TitleOf(hWnd).Length > 0)
+            {
+                handles.Add(hWnd);
+            }
+            return true;
+        }, IntPtr.Zero);
+        return handles.ToArray();
+    }
+
+    public static void Down(int vk) { Press(vk, false); }
+
+    public static void Up(int vk) { Press(vk, true); }
+
+    private static void Press(int vk, bool up)
+    {
+        uint flags = up ? 0x0002u : 0u;
+        keybd_event((byte)vk, (byte)MapVirtualKey((uint)vk, 0u), flags, UIntPtr.Zero);
+    }
+}
+"@
+}
+
+$payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$url = [string]$payload.url
+$titleNeedle = ([string]$payload.title).Trim().ToLowerInvariant()
+$hostNeedle = ([string]$payload.host).Trim().ToLowerInvariant()
+$browserNeedles = @('chrome', 'edge', 'firefox', 'brave', 'opera', 'vivaldi')
+
+# The host without "www." and without its TLD: a window title shows "YouTube",
+# not "youtube.com", so the short form is what can actually be matched.
+$hostLabel = $hostNeedle
+if ($hostLabel.StartsWith('www.')) { $hostLabel = $hostLabel.Substring(4) }
+$dot = $hostLabel.IndexOf('.')
+if ($dot -gt 0) { $hostLabel = $hostLabel.Substring(0, $dot) }
+
+function Get-BrowserName([string]$text) {
+    $lower = $text.ToLowerInvariant()
+    foreach ($needle in $browserNeedles) {
+        if ($lower.Contains($needle)) { return $needle }
+    }
+    return ''
+}
+
+# EnumWindows returns windows in z-order, so the first candidate is the topmost
+# one: for a person that is the browser they used most recently.
+$candidates = @()
+foreach ($handle in [JarvisBrowserApi]::VisibleWindows()) {
+    $windowTitle = [JarvisBrowserApi]::TitleOf($handle)
+    $name = Get-BrowserName $windowTitle
+    if ($titleNeedle.Length -gt 0) {
+        if (-not $windowTitle.ToLowerInvariant().Contains($titleNeedle)) { continue }
+    } elseif ($name.Length -eq 0) {
+        continue
+    }
+    $candidates += [pscustomobject]@{
+        handle = $handle
+        title = $windowTitle
+        browser = $name
+    }
+}
+
+if ($candidates.Count -eq 0) {
+    [ordered]@{
+        ok = $false
+        detail = 'no_browser_window'
+        browser = ''
+        before_title = ''
+        after_title = ''
+        url = $url
+    } | ConvertTo-Json -Compress
+    exit 0
+}
+
+# A window already showing the host is the one the user means; otherwise the
+# topmost candidate wins.
+$picked = $null
+foreach ($candidate in $candidates) {
+    $lower = $candidate.title.ToLowerInvariant()
+    if ($hostNeedle.Length -gt 0 -and $lower.Contains($hostNeedle)) {
+        $picked = $candidate
+        break
+    }
+    if ($hostLabel.Length -gt 0 -and $lower.Contains($hostLabel)) {
+        $picked = $candidate
+        break
+    }
+}
+if ($null -eq $picked) { $picked = $candidates[0] }
+
+# The clipboard must hold the address before a single key is pressed: a paste
+# of the previous address would be worse than doing nothing.
+try {
+    Set-Clipboard -Value $url
+} catch {
+    [ordered]@{
+        ok = $false
+        detail = 'clipboard_unavailable'
+        browser = [string]$picked.browser
+        before_title = [string]$picked.title
+        after_title = [string]$picked.title
+        url = $url
+    } | ConvertTo-Json -Compress
+    exit 0
+}
+
+$beforeTitle = [string]$picked.title
+$windowHandle = [IntPtr]$picked.handle
+if ([JarvisBrowserApi]::IsIconic($windowHandle)) {
+    # SW_RESTORE: a minimised window ignores keystrokes.
+    [void][JarvisBrowserApi]::ShowWindow($windowHandle, 9)
+}
+[void][JarvisBrowserApi]::SetForegroundWindow($windowHandle)
+Start-Sleep -Milliseconds 250
+
+# Ctrl+L: focus the address bar of the window the user already has open.
+[JarvisBrowserApi]::Down(0x11)
+[JarvisBrowserApi]::Down(0x4C)
+[JarvisBrowserApi]::Up(0x4C)
+[JarvisBrowserApi]::Up(0x11)
+Start-Sleep -Milliseconds 150
+
+# Ctrl+V: paste the new address into this same tab.
+[JarvisBrowserApi]::Down(0x11)
+[JarvisBrowserApi]::Down(0x56)
+[JarvisBrowserApi]::Up(0x56)
+[JarvisBrowserApi]::Up(0x11)
+Start-Sleep -Milliseconds 120
+
+# Enter: go there.
+[JarvisBrowserApi]::Down(0x0D)
+[JarvisBrowserApi]::Up(0x0D)
+Start-Sleep -Milliseconds 250
+
+[ordered]@{
+    ok = $true
+    browser = [string]$picked.browser
+    before_title = $beforeTitle
+    after_title = [JarvisBrowserApi]::TitleOf($windowHandle)
+    url = $url
+} | ConvertTo-Json -Compress
+"""
+
+
+# A read-only probe: the title of whatever is in front, used to check that the
+# navigation really happened.
+_FOREGROUND_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+
+if (-not ('JarvisForegroundApi' -as [type])) {
+Add-Type -TypeDefinition @"
+using System;
+using System.Runtime.InteropServices;
+using System.Text;
+
+public class JarvisForegroundApi
+{
+    [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    public static extern int GetWindowTextW(IntPtr hWnd, StringBuilder text, int count);
+
+    public static string TitleOf(IntPtr hWnd)
+    {
+        StringBuilder buffer = new StringBuilder(1024);
+        GetWindowTextW(hWnd, buffer, buffer.Capacity);
+        return buffer.ToString();
+    }
+}
+"@
+}
+
+$handle = [JarvisForegroundApi]::GetForegroundWindow()
+$title = ''
+if ($handle -ne [IntPtr]::Zero) {
+    $title = [JarvisForegroundApi]::TitleOf($handle)
+}
+[ordered]@{
+    title = $title
+    handle = [string]$handle
+} | ConvertTo-Json -Compress
+"""
+
+
+# ── validation and small helpers ────────────────────────────────────────
+
+
+def _is_windows() -> bool:
+    """A function, not a constant, so a test can pretend to be on another OS."""
+    return os.name == "nt"
+
+
+def _as_bool(value: Any, *, default: bool) -> bool:
+    """Read a model-supplied flag without trusting its type."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in {"false", "no", "off", "0"}:
+            return False
+        if text in {"true", "yes", "on", "1"}:
+            return True
+    return default
+
+
+def _host_of(url: str) -> str:
+    """The lower-cased host inside an absolute URL, or ``""`` when unreadable."""
+    try:
+        host = urlsplit(url).hostname or ""
+    except ValueError:
+        return ""
+    return host.lower()
+
+
+def _display_host(host: str) -> str:
+    """"www.youtube.com" -> "youtube.com": what a person would say."""
+    return host.removeprefix("www.")
+
+
+def _host_tokens(url: str) -> list[str]:
+    """The memorable part of the host: "www.youtube.com" -> ["youtube"]."""
+    labels = [label for label in _host_of(url).split(".") if label and label != "www"]
+    if len(labels) > 1:
+        labels = labels[:-1]  # the TLD says nothing about the page
+    return [label for label in labels if len(label) >= _MIN_TOKEN_LENGTH]
+
+
+def _query_tokens(url: str) -> list[str]:
+    """Words from the query string, the fallback proof that the page loaded."""
+    try:
+        query = urlsplit(url).query
+    except ValueError:
+        return []
+    tokens: list[str] = []
+    for chunk in re.split(r"[&=+?#/]", query):
+        for part in re.split(r"[^0-9a-z]+", chunk.lower()):
+            if len(part) >= _MIN_TOKEN_LENGTH and part not in tokens:
+                tokens.append(part)
+                if len(tokens) >= _MAX_QUERY_TOKENS:
+                    return tokens
+    return tokens
+
+
+def _page_title(title: str) -> str:
+    """Drop the browser's own suffix: "Cats - YouTube - Google Chrome" -> "Cats - YouTube".
+
+    Without this, every Chrome window matches a google.com search because the
+    suffix "Google Chrome" contains the host name.
+    """
+    parts = re.split(r"\s+[-\u2013\u2014|]\s+", title)
+    if len(parts) > 1 and any(name in parts[-1].lower() for name in _BROWSER_NAMES):
+        parts = parts[:-1]
+    return " ".join(parts)
+
+
+def _title_matches(title: str, tokens: Sequence[str]) -> bool:
+    lower = title.lower()
+    return any(token in lower for token in tokens)
+
+
+# ── PowerShell bridges (each one is a fixed script) ─────────────────────
+
+
+def _browse_to_window(url: str, title: str, host: str, *, timeout: float) -> dict[str, Any]:
+    """Run the fixed browse script; every user value travels as stdin JSON."""
+    payload = json.dumps({"url": url, "title": title, "host": host})
+    return run_powershell_json(_BROWSE_SCRIPT, timeout=timeout, stdin_text=payload)
+
+
+def _foreground_title(*, timeout: float) -> str:
+    data = run_powershell_json(_FOREGROUND_SCRIPT, timeout=timeout)
+    return str(data.get("title") or "")
+
+
+def _launch_url(url: str, *, timeout: float) -> subprocess.CompletedProcess[str]:
+    """Open the address in a new window; the URL is a quoted value, not code."""
+    return run_powershell(f"Start-Process -FilePath {ps_quote(url)}", timeout=timeout)
+
+
+# ── verification ────────────────────────────────────────────────────────
+
+
+def _await_title(url: str) -> str | None:
+    """Poll the foreground title until it proves the page loaded, or time out."""
+    tokens = _host_tokens(url) or _query_tokens(url)
+    if not tokens:
+        return None
+    deadline = time.monotonic() + _VERIFY_TIMEOUT_S
+    while True:
+        try:
+            title = _foreground_title(timeout=_READ_TIMEOUT_S)
+        except _BRIDGE_ERRORS:
+            return None
+        if _title_matches(_page_title(title), tokens):
+            return title
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(_VERIFY_POLL_S)
+
+
+# ── result helpers ──────────────────────────────────────────────────────
+
+
+def _build(
+    tool_id: str,
+    *,
+    start: float,
+    ok: bool,
+    verdict: _Verdict,
+    message: str,
+    error_code: str | None = None,
+    result: dict[str, Any] | None = None,
+) -> ToolResult:
+    return ToolResult(
+        tool_id=tool_id,
+        ok=ok,
+        result=result or {},
+        error_code=error_code,
+        message=message,
+        duration_ms=(time.perf_counter() - start) * 1000.0,
+        verdict=verdict,
+    )
+
+
+# ── tool ────────────────────────────────────────────────────────────────
+
+
+class BrowseTo(Tool):
+    """Level 2: navigate the browser window the user already has open."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        start = time.perf_counter()
+        try:
+            return self._run(args, start)
+        except Exception:  # noqa: BLE001 - a tool must return a result, never raise
+            return _build(
+                self.definition.id,
+                start=start,
+                ok=False,
+                verdict="failed",
+                error_code="tool_error",
+                message="I could not send that address to the browser.",
+            )
+
+    def _run(self, args: dict[str, Any], start: float) -> ToolResult:  # noqa: PLR0911
+        """Each refusal names one exact reason; that is why there are many exits."""
+        tool_id = self.definition.id
+        url = str(args.get("url") or "").strip()
+        host = _host_of(url)
+        if not url.startswith(("http://", "https://")) or not host:
+            return _build(
+                tool_id,
+                start=start,
+                ok=False,
+                verdict="ask",
+                error_code="invalid_url",
+                message="I need a full web address that starts with http or https.",
+            )
+        if not _is_windows():
+            return _build(
+                tool_id,
+                start=start,
+                ok=False,
+                verdict="failed",
+                error_code="unsupported_platform",
+                message="I can only reuse a browser window on Windows.",
+            )
+
+        title = str(args.get("title") or "").strip()
+        if not _as_bool(args.get("reuse"), default=True):
+            return self._launch(url, host, start)
+
+        try:
+            data = _browse_to_window(url, title, host, timeout=self.definition.timeout_s)
+        except _BRIDGE_ERRORS:
+            return _build(
+                tool_id,
+                start=start,
+                ok=False,
+                verdict="failed",
+                error_code="browser_unavailable",
+                message="I could not reach the browser on this computer.",
+            )
+
+        if not data.get("ok"):
+            # No window to reuse means a new window, and the user is told so;
+            # claiming reuse that never happened would be a lie.
+            if str(data.get("detail") or "") == _DETAIL_NO_WINDOW:
+                return self._launch(url, host, start)
+            return _build(
+                tool_id,
+                start=start,
+                ok=False,
+                verdict="failed",
+                error_code="browser_unavailable",
+                message="I could not send that address to the browser.",
+            )
+
+        return self._finish(url, host, data, start)
+
+    def _launch(self, url: str, host: str, start: float) -> ToolResult:
+        label = _display_host(host)
+        try:
+            completed = _launch_url(url, timeout=_LAUNCH_TIMEOUT_S)
+        except _BRIDGE_ERRORS:
+            return _build(
+                self.definition.id,
+                start=start,
+                ok=False,
+                verdict="failed",
+                error_code="launch_failed",
+                message=f"I could not open {label}.",
+            )
+        if completed.returncode != 0:
+            return _build(
+                self.definition.id,
+                start=start,
+                ok=False,
+                verdict="failed",
+                error_code="launch_failed",
+                message=f"I could not open {label}.",
+            )
+        return _build(
+            self.definition.id,
+            start=start,
+            ok=True,
+            verdict="done",
+            message=f"Opened {label} in a new window.",
+            result={"url": url, "hostname": host, "reused": False, "new_window": True},
+        )
+
+    def _finish(
+        self, url: str, host: str, data: dict[str, Any], start: float
+    ) -> ToolResult:
+        label = _display_host(host)
+        seen = _await_title(url)
+        fallback_title = str(data.get("after_title") or data.get("before_title") or "")
+        result: dict[str, Any] = {
+            "url": url,
+            "hostname": host,
+            "browser": str(data.get("browser") or ""),
+            "reused": True,
+            "window_title": seen or fallback_title,
+            "verified": seen is not None,
+        }
+        if seen is None:
+            return _build(
+                self.definition.id,
+                start=start,
+                ok=True,
+                verdict="unverified",
+                error_code="navigation_unverified",
+                message=(
+                    f"I sent the address to {label} but could not confirm the page loaded."
+                ),
+                result=result,
+            )
+        return _build(
+            self.definition.id,
+            start=start,
+            ok=True,
+            verdict="done",
+            message=f"Searched {label} in the window you already had open.",
+            result=result,
+        )
+
+
+def register(registry: ToolRegistry) -> None:
+    """Register the browser-reuse tool."""
+    registry.register(
+        BrowseTo(
+            ToolDefinition(
+                id="browse_to",
+                description=(
+                    "Open a web address in the browser window the user already has "
+                    "open, in the same tab, instead of spawning another tab or window. "
+                    "The foreground window title is checked afterwards to confirm the "
+                    "page loaded."
+                ),
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "url": {
+                            "type": "string",
+                            "description": (
+                                "Absolute http or https address, including any search "
+                                "query the user asked for."
+                            ),
+                        },
+                        "title": {
+                            "type": "string",
+                            "description": (
+                                "Optional substring of the browser window title when the "
+                                "user names a particular window."
+                            ),
+                        },
+                        "reuse": {
+                            "type": "boolean",
+                            "default": True,
+                            "description": (
+                                "Reuse the open browser window (default). Pass false to "
+                                "open the address in a new window."
+                            ),
+                        },
+                    },
+                    "required": ["url"],
+                    "additionalProperties": False,
+                },
+                result_schema={"type": "object"},
+                risk_level=RiskLevel.LEVEL_2,
+                permission_category="apps:launch",
+                timeout_s=30.0,
+            )
+        )
+    )

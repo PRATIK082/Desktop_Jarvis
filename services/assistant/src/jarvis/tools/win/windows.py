@@ -40,6 +40,10 @@ _ACTIONS = (
 )
 _POSITION_ACTIONS = frozenset({"left", "right", "top_left", "top_right", "center", "monitor"})
 
+# "The other screen" is not a number, so the script resolves it at run time to
+# the monitor after the one the window currently sits on.
+_MONITOR_OTHER = -2
+
 _ACTION_PHRASES = {
     "maximize": "maximised",
     "minimize": "minimised",
@@ -151,6 +155,12 @@ public class JarvisWindowApi
     public static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
 
     [DllImport("user32.dll")]
+    public static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 
     public static string TitleOf(IntPtr hWnd)
@@ -158,6 +168,14 @@ public class JarvisWindowApi
         StringBuilder buffer = new StringBuilder(1024);
         GetWindowTextW(hWnd, buffer, buffer.Capacity);
         return buffer.ToString();
+    }
+
+    public static IntPtr FindForeground()
+    {
+        IntPtr hWnd = GetForegroundWindow();
+        if (hWnd == IntPtr.Zero) { return IntPtr.Zero; }
+        if (TitleOf(hWnd).Length == 0) { return IntPtr.Zero; }
+        return hWnd;
     }
 
     public static IntPtr FindByTitle(string query)
@@ -241,7 +259,14 @@ $query = [string]$payload.title
 $action = [string]$payload.action
 $monitorIndex = [int]$payload.monitor
 
-$handle = [JarvisWindowApi]::FindByTitle($query)
+# No title means "the window the user is looking at": a spoken "move this to
+# the other screen" has no name to say, and asking for one made the assistant
+# reply "which window?" instead of moving it.
+if ($query.Length -gt 0) {
+    $handle = [JarvisWindowApi]::FindByTitle($query)
+} else {
+    $handle = [JarvisWindowApi]::FindForeground()
+}
 if ($handle -eq [IntPtr]::Zero) {
     [ordered]@{ found = $false } | ConvertTo-Json -Compress -Depth 4
     return
@@ -314,6 +339,20 @@ if ($action -eq 'maximize') {
             }
         }
         'monitor' {
+            # -2 means "the other screen": the user says "the other screen"
+            # without knowing its number, so pick the next one after the
+            # monitor the window currently sits on.
+            if ($monitorIndex -eq -2) {
+                $current = [System.Windows.Forms.Screen]::FromHandle($handle)
+                $currentIndex = 0
+                for ($i = 0; $i -lt $screens.Count; $i++) {
+                    if ($screens[$i].DeviceName -eq $current.DeviceName) {
+                        $currentIndex = $i
+                        break
+                    }
+                }
+                $monitorIndex = ($currentIndex + 1) % $screens.Count
+            }
             if ($monitorIndex -lt 0 -or $monitorIndex -ge $screens.Count) {
                 $error = 'monitor_out_of_range'
             } else {
@@ -535,15 +574,8 @@ class ArrangeWindow(Tool):
         title = str(args.get("title") or "").strip()
         action = str(args.get("action") or "").strip().lower()
         monitor = _as_int(args.get("monitor", 0), 0)
+        label = title or "the active window"
 
-        if not title:
-            return ToolResult(
-                tool_id=self.definition.id,
-                ok=False,
-                error_code="invalid_arguments",
-                message="I need the title of the window to arrange.",
-                verdict="ask",
-            )
         if action not in _ACTIONS:
             choices = ", ".join(_ACTIONS)
             return ToolResult(
@@ -553,7 +585,7 @@ class ArrangeWindow(Tool):
                 message=f"I can arrange a window with: {choices}.",
                 verdict="ask",
             )
-        if monitor < 0:
+        if monitor < 0 and monitor != _MONITOR_OTHER:
             return ToolResult(
                 tool_id=self.definition.id,
                 ok=False,
@@ -577,7 +609,7 @@ class ArrangeWindow(Tool):
                 tool_id=self.definition.id,
                 ok=False,
                 error_code="window_move_timeout",
-                message=f"Moving {title} took too long; the window may be busy.",
+                message=f"Moving {label} took too long; the window may be busy.",
                 verdict="unverified",
             )
         except (OSError, PowerShellError, subprocess.SubprocessError) as exc:
@@ -594,8 +626,8 @@ class ArrangeWindow(Tool):
                 tool_id=self.definition.id,
                 ok=False,
                 error_code="window_not_found",
-                message=f"I could not find a window called {title}.",
-                result={"title": title, "action": action},
+                message=f"I could not find a window called {label}.",
+                result={"title": label, "action": action},
                 verdict="failed",
             )
 
@@ -604,8 +636,8 @@ class ArrangeWindow(Tool):
         after = _read_rect(data.get("after"))
         matched = _rects_match(expected, after)
         result = {
-            "title": title,
-            "window_title": str(data.get("title") or ""),
+            "title": label,
+            "window_title": str(data.get("title") or label),
             "action": action,
             "monitor": monitor,
             "before": before,
@@ -635,7 +667,7 @@ class ArrangeWindow(Tool):
                 message="I asked Windows to move it, but it ended up somewhere else.",
                 verdict="unverified",
             )
-        window_title = str(data.get("title") or title)
+        window_title = str(data.get("title") or label)
         phrase = _ACTION_PHRASES[action]
         return ToolResult(
             tool_id=self.definition.id,
@@ -704,16 +736,20 @@ def register(registry: ToolRegistry) -> None:
             ToolDefinition(
                 id="arrange_window",
                 description=(
-                    "Arrange a visible window by a fragment of its title: maximise, "
-                    "minimise, restore, snap to a half or quarter, centre it, or move it "
-                    "to another monitor. The final rectangle is checked after the move."
+                    "Arrange a window: maximise, minimise, restore, snap to a half or "
+                    "quarter, centre it, or move it to another monitor. Omit the title to "
+                    "act on the window the user is looking at, which is what 'move this to "
+                    "the other screen' means. The final rectangle is checked after the move."
                 ),
                 input_schema={
                     "type": "object",
                     "properties": {
                         "title": {
                             "type": "string",
-                            "description": "Substring of the window title (case-insensitive).",
+                            "description": (
+                                "Substring of the window title (case-insensitive). Leave "
+                                "empty for the window currently in front."
+                            ),
                         },
                         "action": {
                             "type": "string",
@@ -722,12 +758,14 @@ def register(registry: ToolRegistry) -> None:
                         },
                         "monitor": {
                             "type": "integer",
-                            "minimum": 0,
                             "default": 0,
-                            "description": "Target monitor index; only used by action 'monitor'.",
+                            "description": (
+                                "Target monitor index (0-based); only used by action "
+                                "'monitor'. Pass -2 for 'the other screen'."
+                            ),
                         },
                     },
-                    "required": ["title", "action"],
+                    "required": ["action"],
                     "additionalProperties": False,
                 },
                 result_schema={"type": "object"},

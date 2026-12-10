@@ -44,6 +44,9 @@ _AUTO_ALLOW_LEVEL2: dict[str, str] = {
     # just spoke out loud; it never touches a file by itself.
     "grant_workspace_access": "workspace:grant",
     "launch_app": "apps:launch",
+    # browse_to types a URL into the browser window that is already open; it
+    # is how a second search replaces the page instead of opening another tab.
+    "browse_to": "apps:launch",
     "arrange_window": "window:control",
     "set_volume": "system:control",
     "change_volume": "system:control",

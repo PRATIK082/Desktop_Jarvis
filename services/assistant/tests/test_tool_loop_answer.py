@@ -25,8 +25,10 @@ import pytest
 from jarvis.audio.providers import ResilientSTT
 from jarvis.orchestration.events import AssistantEvent, TranscriptEvent
 from jarvis.orchestration.orchestrator import (
+    _UNVERIFIED_ACTION_REPLY,
     Orchestrator,
     TurnRecord,
+    _guard_completion_claim,
     clean_spoken_text,
     plan_direct_intent,
     spoken_tool_success,
@@ -250,3 +252,27 @@ def test_a_fake_tool_call_written_as_text_is_never_spoken() -> None:
 
     # An ordinary answer that merely mentions a word is untouched.
     assert clean_spoken_text("The verdict was not guilty.") != ""
+
+
+def test_a_claimed_action_that_never_ran_is_replaced_with_the_truth() -> None:
+    """The model said it had searched YouTube while no tool ever ran."""
+    turn = _turn()
+    spoken = _guard_completion_claim(
+        turn, "I have already searched for AI learning videos on YouTube.", "r1"
+    )
+    assert spoken == _UNVERIFIED_ACTION_REPLY
+    assert turn.final_response == _UNVERIFIED_ACTION_REPLY
+
+
+def test_a_real_tool_result_keeps_its_reply() -> None:
+    turn = _turn()
+    turn.tool_results.append({"tool_id": "browse_to", "ok": True, "verdict": "done"})
+    text = "Searched youtube.com in the window you already had open."
+    assert _guard_completion_claim(turn, text, "r1") == text
+
+
+def test_ordinary_speech_is_not_mistaken_for_a_claim() -> None:
+    assert (
+        _guard_completion_claim(_turn(), "The verdict was not guilty.", "r1")
+        == "The verdict was not guilty."
+    )

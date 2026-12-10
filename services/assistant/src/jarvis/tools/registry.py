@@ -2837,6 +2837,7 @@ def build_default_registry() -> ToolRegistry:
     # Imported inside the function because those modules import Tool and
     # ToolRegistry from this one, so a module-level import would be circular.
     from jarvis.tools.win import apps as win_apps  # noqa: PLC0415
+    from jarvis.tools.win import browser as win_browser  # noqa: PLC0415
     from jarvis.tools.win import documents as win_documents  # noqa: PLC0415
     from jarvis.tools.win import files as win_files  # noqa: PLC0415
     from jarvis.tools.win import input as win_input  # noqa: PLC0415
@@ -2846,6 +2847,7 @@ def build_default_registry() -> ToolRegistry:
 
     for module in (
         win_apps,
+        win_browser,
         win_documents,
         win_files,
         win_input,

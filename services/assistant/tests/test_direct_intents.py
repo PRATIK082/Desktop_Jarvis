@@ -336,7 +336,9 @@ def test_a_named_site_search_opens_the_site_instead_of_the_news_tool() -> None:
         "open youtube and search me the Indian news about the delimitation bill"
     )
     assert search is not None
-    assert search.tool_id == "open_url"
+    # browse_to types the address into the window that is already open, so a
+    # second search replaces the page instead of opening another YouTube.
+    assert search.tool_id == "browse_to"
     assert search.args["url"] == (
         "https://www.youtube.com/results?search_query="
         "Indian+news+about+the+delimitation+bill"
@@ -344,7 +346,7 @@ def test_a_named_site_search_opens_the_site_instead_of_the_news_tool() -> None:
 
     plain = plan_direct_intent("google how to bake bread")
     assert plain is not None
-    assert plain.tool_id == "open_url"
+    assert plain.tool_id == "browse_to"
     assert plain.args["url"] == "https://www.google.com/search?q=how+to+bake+bread"
 
 
@@ -386,6 +388,43 @@ def test_columns_on_an_existing_sheet_write_the_header_row() -> None:
     assert intent.args["rows"] == [_EXPENSE_HEADERS]
 
 
+def test_a_window_moves_to_the_other_screen_without_being_named() -> None:
+    # "move this here and there" failed because arrange_window demanded a
+    # window title; an empty title now means the window in front of the user.
+    other = plan_direct_intent("move this to the other screen")
+    assert other is not None
+    assert other.tool_id == "arrange_window"
+    assert other.args == {"action": "monitor", "title": "", "monitor": -2}
+
+    second = plan_direct_intent("move excel to the second monitor")
+    assert second is not None
+    assert second.args == {"action": "monitor", "title": "excel", "monitor": 1}
+
+    numbered = plan_direct_intent("move this window to screen 2")
+    assert numbered is not None
+    assert numbered.args == {"action": "monitor", "title": "", "monitor": 1}
+
+
+def test_window_snapping_needs_no_movement_verb() -> None:
+    cases = {
+        "put it on the left half": "left",
+        "snap it to the right": "right",
+        "maximize this": "maximize",
+        "minimize excel": "minimize",
+        "restore this window": "restore",
+        "centre it": "center",
+    }
+    for utterance, action in cases.items():
+        intent = plan_direct_intent(utterance)
+        assert intent is not None, utterance
+        assert intent.tool_id == "arrange_window", utterance
+        assert intent.args["action"] == action, utterance
+
+
+def test_a_question_about_windows_is_left_to_the_model() -> None:
+    assert plan_direct_intent("how do I move a window to another screen") is None
+
+
 def test_one_sentence_can_ask_for_two_actions() -> None:
     # "open excel and add a chart" used to lose the second half: the planner
     # kept one action per turn, so the chart never appeared.
@@ -399,7 +438,7 @@ def test_a_search_query_is_never_split_in_half() -> None:
     steps = plan_intent_sequence(
         "open youtube and search me the Indian news about the delimitation bill"
     )
-    assert [step.tool_id for step in steps] == ["open_url"]
+    assert [step.tool_id for step in steps] == ["browse_to"]
     assert steps[0].args["url"].endswith(
         "search_query=Indian+news+about+the+delimitation+bill"
     )

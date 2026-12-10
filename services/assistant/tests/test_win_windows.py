@@ -291,3 +291,43 @@ def test_tool_metadata_is_scoped() -> None:
     assert definitions["arrange_window"].permission_category == "window:control"
     assert definitions["find_window"].risk_level == RiskLevel.LEVEL_1
     assert definitions["find_window"].permission_category == "window:read"
+
+
+def test_the_window_title_is_optional() -> None:
+    """Only the action is required: the user says "move this", not its title."""
+    definitions = {definition.id: definition for definition in _registry().list_tools()}
+
+    assert definitions["arrange_window"].input_schema["required"] == ["action"]
+
+
+def test_a_window_moves_to_the_other_screen_without_naming_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(windows_mod, "_IS_WINDOWS", True)
+    reply = {
+        "found": True,
+        "title": "Untitled - Notepad",
+        "action": "monitor",
+        "monitor": 1,
+        "monitor_count": 2,
+        "before": _rect(0, 0, 800, 600),
+        "expected": _rect(1920, 0, 800, 600),
+        "after": _rect(1920, 0, 800, 600),
+        "applied": True,
+        "maximized": False,
+        "minimized": False,
+        "error": None,
+    }
+    calls = _capture_json(monkeypatch, reply)
+
+    result = _registry().execute("arrange_window", {"action": "monitor", "monitor": -2})
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result is not None
+    assert result.result["window_title"] == "Untitled - Notepad"
+    payload = json.loads(calls[0]["stdin"] or "{}")
+    assert payload["title"] == ""
+    # -2 is "the other screen" and must reach the script, not be rejected as a
+    # negative monitor number.
+    assert payload["monitor"] == windows_mod._MONITOR_OTHER
