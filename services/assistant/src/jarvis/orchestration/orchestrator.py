@@ -28,7 +28,7 @@ import hashlib
 import json
 import re
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -50,7 +50,7 @@ from jarvis.policy.engine import PolicyEngine, RiskLevel
 from jarvis.providers.base import LLMProvider
 from jarvis.providers.safety import LLMProviderError, sanitize_untrusted_output
 from jarvis.state import AWAITING_APPROVAL, EXECUTING, IDLE, THINKING
-from jarvis.telemetry.logger import get_logger
+from jarvis.telemetry.logger import get_logger, log_event
 from jarvis.tools.registry import (
     MAX_NEWS_ITEMS,
     MAX_NEWS_ITEMS_REQUEST,
@@ -120,10 +120,13 @@ DEFAULT_MAX_TOOL_ITERATIONS = 3
 TOOL_PROPOSAL_TIMEOUT_S = 15.0
 # Bound the wait for the *first* token separately: the startup warm-up makes a
 # cold 60-120 s load a startup concern, so a live turn that has emitted nothing
-# after 20 s is treated as stalled and cancelled with a clear error.
-FIRST_TOKEN_TIMEOUT_S = 20.0
+# after 8 s is treated as stalled and cancelled with a spoken notice.
+FIRST_TOKEN_TIMEOUT_S = 8.0
 # Once tokens are flowing, allow a generous per-token window for slower models.
 TOKEN_TIMEOUT_S = 120.0
+# The scratchpad retry is a last resort, so it gets a short bound: a second
+# stall is worse than an honest apology.
+RETRY_ANSWER_TIMEOUT_S = 8.0
 
 # Model families that cannot hold a plain text conversation. Embeddings are
 # obvious; audio/omni/vision models (lfm3-audio, lfm3-omni, *-vl) answer with
@@ -144,18 +147,71 @@ def is_chat_capable_model(name: str) -> bool:
 # sentence three times. None of that may ever reach the user.
 _PLANNING_SENTENCE = re.compile(
     r"^(?:no tool call is needed|the user'?s request is|therefore,? ?no tool call"
-    r"|i (?:will|should|need to) (?:inform|check|first|now)"
+    r"|i (?:will|should|need to|am going to|'m going to)\b"
     r"|let me (?:check|see|think)|asks? for clarification"
     r"|based on the (?:user'?s )?request|i am checking|i'?ll check"
     r"|nothing (?:needs|is) to be done|no action is (?:needed|required)"
-    r"|which is a general instruction)\b",
+    r"|which is a general instruction"
+    # Reasoning traces: the model narrating its own plan instead of answering
+    # ("I need to retry the request to hear the user. The conversation shows
+    # that the user is asking if I can hear them."). These were spoken aloud
+    # verbatim, so they are treated as scratchpad like any other planning.
+    r"|the conversation (?:shows|indicates|suggests)"
+    r"|the user is (?:asking|requesting|saying)"
+    r"|i should (?:now|first|instead)"
+    r"|i can see the user)\b",
     re.IGNORECASE,
 )
 # A tool verdict is not an answer; these words alone mean the model echoed it.
 _BARE_VERDICTS = frozenset({"done", "unverified", "failed", "ask", "started"})
+# Three identical sentences means the model is looping, not answering.
+_MAX_SENTENCE_REPEATS = 3
 
 
-def clean_spoken_text(text: str) -> str:
+def _sentence_fingerprints(sentences: list[str]) -> list[str]:
+    """Lowercase, punctuation-free forms used to spot verbatim repetition."""
+    return [re.sub(r"[^a-z0-9 ]", "", sentence.lower()).strip() for sentence in sentences]
+
+
+def _repeats_verbatim(sentences: list[str]) -> bool:
+    """True when one sentence appears `_MAX_SENTENCE_REPEATS` times or more."""
+    if not sentences:
+        return False
+    return Counter(_sentence_fingerprints(sentences)).most_common(1)[0][1] >= _MAX_SENTENCE_REPEATS
+
+
+def _is_repetition_loop(text: str) -> bool:
+    """True when text has collapsed into one sentence repeated over and over.
+
+    Used on already-released output as well, because a small model can answer
+    the first sentence normally and then fall into a loop mid-reply.
+    """
+    sentences = [s.strip() for s in re.findall(r"[^.!?]+[.!?]*", text or "") if s.strip()]
+    return _repeats_verbatim(sentences)
+
+
+def _plain_retry_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build a minimal prompt for one last attempt at a real answer.
+
+    The full system prompt carries a long tool-rule list. A 3B model sometimes
+    answers it with pure scratchpad, so a bare prompt gives it a second, cheap
+    chance to say something rather than the caller apologising.
+    """
+    last_user = ""
+    for message in reversed(messages):
+        if message.get("role") == "user":
+            content = message.get("content")
+            last_user = content if isinstance(content, str) else ""
+            break
+    if not last_user.strip():
+        return []
+    return [
+        {"role": "system", "content": "Answer the user in one short spoken sentence."},
+        {"role": "user", "content": last_user},
+    ]
+
+
+def clean_spoken_text(text: str) -> str:  # noqa: PLR0911 - early exits are the policy
     """Strip leaked model planning/repetition from a user-facing answer.
 
     Returns an empty string when nothing legitimate survives, so the caller
@@ -170,6 +226,10 @@ def clean_spoken_text(text: str) -> str:
     sentences = re.findall(r"[^.!?]+[.!?]*", cleaned)
     stripped_sentences = [s.strip() for s in sentences if s.strip()]
     if not stripped_sentences:
+        return ""
+    # A model that repeats one sentence three or more times is looping, not
+    # answering: the reply is degenerate however readable the words look.
+    if _repeats_verbatim(stripped_sentences):
         return ""
     # A reply that OPENS with planning is scratchpad end to end: the rest is
     # elaboration of the same reasoning, never a real answer.
@@ -207,6 +267,22 @@ def honest_tool_reply(tool_id: str, verdict: str, message: str | None) -> str:
     else:
         base = "That did not work"
     return f"{base}: {detail}" if detail else f"{base}."
+
+
+def spoken_tool_success(message: str | None) -> str:
+    """Deterministic confirmation for a tool that verified success.
+
+    Asking a 3B model to phrase an action it just completed made it propose
+    the same call again, hit loop prevention, and then answer with nothing —
+    so a launch that demonstrably worked was followed by "I did not get a
+    reply from the language model". A verified result needs no model round.
+    """
+    detail = _humanize_tool_message(message)
+    if not detail:
+        return "Done."
+    if detail[0].islower():
+        detail = detail[0].upper() + detail[1:]
+    return detail if detail.endswith((".", "!", "?")) else f"{detail}."
 
 
 # A tool message is a human sentence, not a traceback: cut exception tails and
@@ -917,7 +993,7 @@ class Orchestrator:
             yield event
         turn.final_response = "".join(chunks)
 
-    async def _handle_tool_category(  # noqa: PLR0911, PLR0915 - explicit pipeline
+    async def _handle_tool_category(  # noqa: PLR0911, PLR0912, PLR0915 - explicit pipeline
         self,
         messages: list[dict[str, Any]],
         category: str,
@@ -1171,6 +1247,22 @@ class Orchestrator:
 
         # ── Step 9: answer honestly, then return the result to the model ------
         verdict = result.verdict or ("done" if result.ok else "failed")
+        if verdict == "done":
+            # Speak the verified outcome ourselves and stop. Returning to the
+            # model for a second round is what produced the silent failures:
+            # it re-proposed the same call, loop prevention rejected it, and
+            # the turn ended on the canned "I did not get a reply" line even
+            # though the action had already succeeded.
+            final_response = spoken_tool_success(result.message)
+            events.append(
+                TranscriptEvent(
+                    role="assistant",
+                    text=final_response,
+                    is_final=False,
+                    turn_id=request_id,
+                )
+            )
+            return True, final_response
         if verdict in ("unverified", "failed", "ask", "started"):
             # Asking a small model to rephrase a non-success verdict produced
             # the bare word "unverified" as the whole reply. Say it ourselves.
@@ -1322,6 +1414,27 @@ class Orchestrator:
             return None
         return bool(loaded)
 
+    async def _retry_simple_answer(
+        self, messages: list[dict[str, Any]], model: str | None = None
+    ) -> str:
+        """One plain-prompt attempt at a real answer after a scratchpad-only reply."""
+        retry_messages = _plain_retry_messages(messages)
+        if not retry_messages:
+            return ""
+        parts: list[str] = []
+
+        async def _collect() -> None:
+            stream = self.llm.chat_stream(
+                messages=retry_messages, temperature=0.3, model=model
+            ).__aiter__()
+            parts.extend([delta async for delta in stream if delta])
+
+        try:
+            await asyncio.wait_for(_collect(), timeout=RETRY_ANSWER_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 — a failed retry is not a turn error
+            return ""
+        return clean_spoken_text("".join(parts))
+
     async def _stream_conversational(  # noqa: PLR0912, PLR0915
         self,
         messages: list[dict[str, Any]],
@@ -1343,6 +1456,10 @@ class Orchestrator:
         # unfiltered, so normal answers keep their streaming feel.
         held = ""
         released = False
+        # Everything actually spoken this turn, so a loop that starts after the
+        # opening sentence is cut instead of repeating to the token limit.
+        emitted = ""
+        yielded = 0
         try:
             stream = self.llm.chat_stream(
                 messages=messages, temperature=0.3, model=model
@@ -1362,13 +1479,29 @@ class Orchestrator:
                     continue
                 if first_token:
                     first_token = False
-                    extra: dict[str, object] = {
-                        "duration_ms": (time.monotonic() - started) * 1000.0
+                    details: dict[str, object] = {
+                        "duration_ms": round((time.monotonic() - started) * 1000.0)
                     }
                     if warm is not None:
-                        extra["warm"] = warm
-                    logger.info("first_token_latency_ms", extra=extra)
+                        details["warm"] = warm
+                    if model:
+                        details["model"] = model
+                    log_event(
+                        "jarvis.orchestration.orchestrator",
+                        "first_token_latency",
+                        details=details,
+                    )
                 if released:
+                    emitted += delta
+                    if _is_repetition_loop(emitted):
+                        log_event(
+                            "jarvis.orchestration.orchestrator",
+                            "repetition_loop_truncated",
+                            level="warning",
+                            details={"chars": len(emitted)},
+                        )
+                        break
+                    yielded += 1
                     yield StreamChunkEvent(delta=delta, turn_id=turn_id)
                     continue
                 held += delta
@@ -1380,27 +1513,41 @@ class Orchestrator:
                     # Everything held so far was scratchpad; keep holding.
                     continue
                 released = True
+                emitted += cleaned
+                yielded += 1
                 yield StreamChunkEvent(delta=cleaned, turn_id=turn_id)
             if held:
                 cleaned = clean_spoken_text(held)
                 if cleaned:
                     released = True
+                    emitted += cleaned
+                    yielded += 1
                     yield StreamChunkEvent(delta=cleaned, turn_id=turn_id)
-                else:
+                elif not _is_repetition_loop(held):
                     # The guard may only ever trim scratchpad, never swallow a
                     # whole answer: the user asked a question and the model
                     # replied with something, so speak it rather than apologise.
                     released = True
+                    yielded += 1
                     yield StreamChunkEvent(delta=held.strip(), turn_id=turn_id)
-            if not released:
+            if yielded == 0:
+                # Nothing survived the scratchpad filter. Give the model one
+                # plain-prompt chance, then apologise in plain language instead
+                # of the old technical "language model" wording.
+                retry = await self._retry_simple_answer(messages, model=model)
                 yield StreamChunkEvent(
-                    delta="I did not get a reply from the language model. "
-                    "Please try that again.",
+                    delta=retry or "Sorry, I didn't catch that. Could you say it again?",
                     turn_id=turn_id,
                 )
         except TimeoutError:
             await self._cancel_generation()
             if first_token:
+                # Silence was the worst possible outcome: the user heard
+                # nothing for 20 s and asked "are you there?". Always speak.
+                yield StreamChunkEvent(
+                    delta="The model is not responding. Please try again.",
+                    turn_id=turn_id,
+                )
                 yield AssistantErrorEvent(
                     code="first_token_timeout",
                     message="The language model took too long to start responding. "

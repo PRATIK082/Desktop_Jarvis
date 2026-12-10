@@ -279,7 +279,10 @@ async def test_first_token_timeout_cancels_generation(
     assert len(errors) == 1
     assert errors[0].code == "first_token_timeout"
     assert llm.cancelled == 1
-    assert not [e for e in events if e.type == "stream_chunk"]
+    # Silence was the worst outcome: a stalled model used to produce no audio
+    # at all, so the user heard nothing and asked "are you there?".
+    spoken = "".join(e.delta for e in events if e.type == "stream_chunk")
+    assert spoken.strip()
 
 
 @pytest.mark.asyncio
@@ -320,15 +323,11 @@ async def test_first_token_metric_logs_warm_hint(
 ) -> None:
     """warm=True is logged when the provider can cheaply report residency."""
 
-    class _RecordingLogger:
-        def __init__(self) -> None:
-            self.records: list[tuple[str, dict[str, object] | None]] = []
+    calls: list[dict[str, object]] = []
 
-        def info(self, event: str, extra: dict[str, object] | None = None) -> None:
-            self.records.append((event, extra))
-
-        def warning(self, event: str, extra: dict[str, object] | None = None) -> None:
-            self.records.append((event, extra))
+    def _record_log(component: str, event: str, **kwargs: object) -> None:
+        if event == "first_token_latency":
+            calls.append(kwargs)
 
     class _WarmLLM:
         async def is_model_loaded(self, model: str | None) -> bool:
@@ -337,8 +336,7 @@ async def test_first_token_metric_logs_warm_hint(
         async def chat_stream(self, **kwargs: Any) -> Any:
             yield "hello"
 
-    rec_logger = _RecordingLogger()
-    monkeypatch.setattr(orchestrator_module, "logger", rec_logger)
+    monkeypatch.setattr(orchestrator_module, "log_event", _record_log)
     orch = Orchestrator(
         ollama=cast(Any, _WarmLLM()), registry=ToolRegistry(), policy=PolicyEngine()
     )
@@ -349,10 +347,11 @@ async def test_first_token_metric_logs_warm_hint(
         )
     ]
     assert "".join(e.delta for e in events if e.type == "stream_chunk") == "hello"
-    first = [extra for event, extra in rec_logger.records if event == "first_token_latency_ms"]
-    assert first
-    assert first[0] is not None
-    assert first[0]["warm"] is True
+    assert calls
+    details = calls[0]["details"]
+    assert isinstance(details, dict)
+    assert details["warm"] is True
+    assert details["model"] == "m"
 
 
 @pytest.mark.asyncio

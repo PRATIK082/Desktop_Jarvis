@@ -367,9 +367,13 @@ export default function App() {
             if (preferred && names.includes(preferred)) {
               setSelectedModel(preferred);
             } else if (!selectedModelRef.current && names.length > 0) {
-              // Auto-select: first non-embedding model, else first model.
+              // Auto-select a text chat model. Audio/omni/vision models
+              // (lfm3-audio, lfm3-omni, *-vl) answer with scratchpad text, so
+              // picking one made every reply a planning trace.
               const chatModel =
-                names.find((n) => !/embed|bge-|nomic|e5-/i.test(n)) ?? names[0];
+                names.find(
+                  (n) => !/embed|bge-|nomic|e5-|audio|omni|vl-|-vl/i.test(n),
+                ) ?? names[0];
               setSelectedModel(chatModel);
             }
           })

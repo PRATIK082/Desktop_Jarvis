@@ -65,4 +65,6 @@ async def test_leading_scratchpad_is_dropped_but_the_answer_is_kept() -> None:
 @pytest.mark.asyncio
 async def test_apology_only_when_the_model_emitted_no_text() -> None:
     spoken = await _spoken(_Provider("", ""))
-    assert "did not get a reply" in spoken
+    # Plain language, not the old technical "language model" wording.
+    assert "say it again" in spoken
+    assert "language model" not in spoken

@@ -900,16 +900,23 @@ class ResilientSTT:
         return any(getattr(p, "available", True) for p in self._providers)
 
     async def warm_up(self) -> bool:
-        ready = False
+        """Warm the primary provider, falling back only if it cannot warm.
+
+        Warming every provider loaded the Ollama audio model for ~29 s at
+        startup even when OpenWhispr handled STT, which held the GPU exactly
+        while the user started speaking. The next provider is only touched
+        when the preferred one is not ready.
+        """
         for provider in self._providers:
             warm = getattr(provider, "warm_up", None)
             if warm is None:
                 continue
             try:
-                ready = bool(await warm()) or ready
+                if await warm():
+                    return True
             except Exception:  # noqa: BLE001, S112 — warm-up must never raise
                 continue
-        return ready
+        return False
 
     async def transcribe_stream(self, audio_chunks: AsyncIterator[bytes]) -> AsyncIterator[str]:
         buffer = [chunk async for chunk in audio_chunks]

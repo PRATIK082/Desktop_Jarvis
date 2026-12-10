@@ -90,6 +90,25 @@ def test_select_unknown_model_rejected(client: TestClient) -> None:
     assert resp.status_code == http_status.HTTP_400_BAD_REQUEST, resp.text
 
 
+def test_select_rejects_a_model_that_cannot_hold_a_conversation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """lfm3-audio answered with a bare 'Done' or planning text, never a reply."""
+    monkeypatch.setattr(settings, "auth_token", "secret123")
+    monkeypatch.setattr(
+        app_module,
+        "_ollama_client",
+        _FakeOllama(["qwen3:14b", "lfm3-audio:latest"]),
+    )
+    client = TestClient(create_app())
+    resp = client.post(
+        "/v1/models/select",
+        headers={"Authorization": "Bearer secret123"},
+        json={"model": "lfm3-audio:latest"},
+    )
+    assert resp.status_code == http_status.HTTP_400_BAD_REQUEST, resp.text
+
+
 def test_select_empty_model_rejected(client: TestClient) -> None:
     resp = client.post(
         "/v1/models/select",

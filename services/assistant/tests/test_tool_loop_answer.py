@@ -1,0 +1,163 @@
+"""Regression tests for tool-call termination and spoken-text hygiene.
+
+Live evidence that drove these fixes:
+
+* "open excel" executed successfully (`open_application` verdict=done, 915 ms)
+  and then the turn asked the model for another step. The model re-proposed the
+  same call, loop prevention rejected it, and JARVIS spoke "I did not get a
+  reply from the language model" — the action had worked but the user was told
+  it failed.
+* The model's planning scratchpad ("I need to retry the request to hear the
+  user. The conversation shows that the user is asking if I am able to hear
+  them...") was spoken as the answer.
+* One sentence was spoken 24 times verbatim ("So, that's what we're going to do
+  next.") before the turn gave up.
+
+Hermetic: the tool double never launches anything and no model is contacted.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from jarvis.audio.providers import ResilientSTT
+from jarvis.orchestration.events import AssistantEvent, TranscriptEvent
+from jarvis.orchestration.orchestrator import (
+    Orchestrator,
+    TurnRecord,
+    clean_spoken_text,
+    spoken_tool_success,
+)
+from jarvis.policy.engine import PolicyEngine, RiskLevel
+from jarvis.tools.registry import Tool, ToolDefinition, ToolRegistry, ToolResult
+
+
+class _DoneTool(Tool):
+    """Test double for a launch that really happened (never touches the OS)."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={"launched": True},
+            verdict="done",
+            message="Excel launched and verified running",
+        )
+
+
+class _RepeatingProposal:
+    """Model stub that proposes the same call every time it is asked."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    async def chat_structured(self, **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        self.calls += 1
+        return {
+            "tool_calls": [{"tool_id": "open_application", "arguments": {"name": "excel"}}],
+            "text": "",
+        }
+
+
+def _definition() -> ToolDefinition:
+    return ToolDefinition(
+        id="open_application",
+        description="launch an allowlisted application",
+        input_schema={"type": "object", "properties": {}},
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_1,
+        permission_category="apps:launch",
+        timeout_s=5.0,
+    )
+
+
+def _turn() -> TurnRecord:
+    return TurnRecord(
+        request_id="r1",
+        conversation_id="c1",
+        user_input="open excel",
+        category="local_action",
+    )
+
+
+@pytest.mark.asyncio
+async def test_done_tool_answers_without_a_second_model_round() -> None:
+    """A verified success must be spoken, not fed back for another proposal."""
+    llm = _RepeatingProposal()
+    registry = ToolRegistry()
+    registry.register(_DoneTool(_definition()))
+    orchestrator = Orchestrator(ollama=llm, registry=registry, policy=PolicyEngine())
+
+    events: list[AssistantEvent] = []
+    should_stop, response = await orchestrator._handle_tool_category(  # noqa: SLF001
+        messages=[],
+        category="local_action",
+        context={},
+        request_id="r1",
+        conversation_id="c1",
+        turn=_turn(),
+        events=events,
+        model="m",
+    )
+
+    assert should_stop is True
+    assert response == "Excel launched and verified running."
+    assert "did not get a reply" not in response
+    assert llm.calls == 1
+    spoken = [event.text for event in events if isinstance(event, TranscriptEvent)]
+    assert spoken == ["Excel launched and verified running."]
+
+
+def test_planning_scratchpad_is_not_spoken() -> None:
+    text = (
+        "I need to retry the request to hear the user. The conversation shows "
+        "that the user is asking if I am able to hear them and if I can hear "
+        "them. I should now attempt to listen again."
+    )
+    assert clean_spoken_text(text) == ""
+
+
+def test_verbatim_repetition_is_not_spoken() -> None:
+    """A sentence repeated 3+ times is a loop, not an answer."""
+    assert clean_spoken_text("So, that's what we're going to do next. " * 24) == ""
+
+
+def test_spoken_tool_success_reads_as_a_sentence() -> None:
+    assert spoken_tool_success("Excel launched and verified running") == (
+        "Excel launched and verified running."
+    )
+    assert spoken_tool_success("") == "Done."
+    assert spoken_tool_success(None) == "Done."
+
+
+class _CountingProvider:
+    def __init__(self, result: bool) -> None:
+        self.result = result
+        self.warm_calls = 0
+
+    async def warm_up(self) -> bool:
+        self.warm_calls += 1
+        return self.result
+
+
+@pytest.mark.asyncio
+async def test_resilient_warm_up_stops_at_the_first_working_provider() -> None:
+    """Warming every provider loaded lfm3-audio for 28.7s despite OpenWhispr STT."""
+    first = _CountingProvider(True)
+    second = _CountingProvider(True)
+    assert await ResilientSTT([first, second]).warm_up() is True
+    assert first.warm_calls == 1
+    assert second.warm_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_resilient_warm_up_falls_through_when_the_first_provider_fails() -> None:
+    broken = _CountingProvider(False)
+    working = _CountingProvider(True)
+    assert await ResilientSTT([broken, working]).warm_up() is True
+    assert broken.warm_calls == 1
+    assert working.warm_calls == 1

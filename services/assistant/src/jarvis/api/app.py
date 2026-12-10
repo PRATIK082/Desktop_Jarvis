@@ -53,6 +53,7 @@ from jarvis.engines import get_engine_status
 from jarvis.lifecycle import lifecycle
 from jarvis.orchestration import Orchestrator, event_to_dict
 from jarvis.orchestration.events import AssistantErrorEvent, AssistantEvent
+from jarvis.orchestration.orchestrator import is_chat_capable_model
 from jarvis.policy.engine import PolicyEngine
 from jarvis.providers.manager import CloudProviderManager
 from jarvis.telemetry.logger import get_logger, log_event
@@ -143,7 +144,11 @@ async def preload_models(ollama: object, stt: object | None) -> dict[str, bool]:
     ]
     stt_call = _stt_warmup_call(stt)
     if stt_call is not None:
-        jobs.append(("stt", settings.ollama_audio_model, stt_call))
+        # Label the job with the provider that is actually warmed. The old
+        # label was settings.ollama_audio_model, so the log claimed lfm3-audio
+        # was preloaded even when OpenWhispr was serving every transcript.
+        stt_label = type(stt).__name__ if stt is not None else "stt"
+        jobs.append(("stt", stt_label, stt_call))
     outcomes = await asyncio.gather(*(_warm_once(name, m, call) for name, m, call in jobs))
     results = {
         name: ok
@@ -717,6 +722,17 @@ def _configure_models(app: FastAPI) -> None:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
                 detail=f"model not installed: {name}",
+            )
+        if not is_chat_capable_model(name):
+            # Selecting lfm3-audio/lfm3-omni/*-vl as the chat model made every
+            # reply a planning trace or a bare verdict word.
+            raise HTTPException(
+                status_code=status.HTTP_400_BAD_REQUEST,
+                detail=(
+                    f"{name} is not a text chat model. Choose a chat model such "
+                    "as qwen2.5:3b — audio, vision and embedding models cannot "
+                    "hold a conversation."
+                ),
             )
         settings.ollama_chat_model = name
         return {"status": "ok", "selected": name}
