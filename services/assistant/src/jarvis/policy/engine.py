@@ -30,31 +30,30 @@ class RiskLevel(int, Enum):
     LEVEL_3 = 3  # destructive/security/financial/credential/privacy; deny by default
 
 
-# These tools are constrained at the registry layer to fixed allowlists
-# (application names / URL schemes), so they need no interactive approval.
-_AUTO_ALLOW_TOOLS: dict[str, str] = {
-    "open_application": "apps:launch",
-    "open_url": "url:open",
-    "open_web_browser": "url:open",
-    # Read-only informational tools: the user's spoken request is the
-    # authorization, and an approval card for "what time is it" or "read the
-    # news" is pure friction. Nothing here writes, launches or changes state.
-    "get_top_news": "network:read",
-    "get_network_status": "network:read",
-    "get_cpu_memory_disk_status": "system:read",
-    "get_system_information": "system:read",
-}
-
 # Level 2 actions that are still safe to run from a spoken instruction:
 # every office action only adds (a sheet, cells, a chart, appended text) and
 # there is no delete or overwrite verb, while opening the editor only shows a
-# path that already passed the workspace allowlist.
+# path that already passed the workspace allowlist. The desktop actions below
+# only move a window, change volume/brightness, press an allowlisted key
+# combination, take a screenshot or copy a file to a new name: all reversible,
+# all driven by an explicit spoken instruction, none of them delete anything.
 _AUTO_ALLOW_LEVEL2: dict[str, str] = {
     "office_document": "document:write",
     "open_in_editor": "apps:launch",
     # Granting a folder only widens JARVIS's own allowlist to a path the user
     # just spoke out loud; it never touches a file by itself.
     "grant_workspace_access": "workspace:grant",
+    "launch_app": "apps:launch",
+    "arrange_window": "window:control",
+    "set_volume": "system:control",
+    "change_volume": "system:control",
+    "set_brightness": "system:control",
+    "lock_workstation": "system:control",
+    "press_keys": "input:control",
+    "capture_screen": "screen:capture",
+    "create_folder": "files:write",
+    "copy_path": "files:write",
+    "open_folder": "files:read",
 }
 
 
@@ -151,16 +150,17 @@ class PolicyEngine:
             self._record(tool_id, args, risk_level, result)
             return result
 
-        # Narrow auto-allow: the registry restricts these two tools to fixed
-        # allowlists, so there is nothing dangerous left to approve.
-        if (
-            risk_level == RiskLevel.LEVEL_1
-            and _AUTO_ALLOW_TOOLS.get(tool_id) == permission_category
-        ):
+        # Level 1 is read-only: it inspects the machine, the clipboard, the
+        # screen, or a path that already passed the workspace allowlist. It
+        # never writes, launches or deletes, and a spoken question is the
+        # authorization, so every read runs without a card. Gating reads was
+        # also why deterministic read intents were silently abandoned: the
+        # orchestrator drops any decision that is not ALLOW.
+        if risk_level == RiskLevel.LEVEL_1:
             result = PolicyResult(
                 decision=PolicyDecision.ALLOW,
                 risk_level=risk_level,
-                reason="allowlisted local launch/open tool; no approval required",
+                reason="level 1 read-only action; no approval required",
             )
             self._record(tool_id, args, risk_level, result)
             return result
@@ -175,17 +175,6 @@ class PolicyEngine:
                 decision=PolicyDecision.ALLOW,
                 risk_level=risk_level,
                 reason="additive document action requested by voice; no approval required",
-            )
-            self._record(tool_id, args, risk_level, result)
-            return result
-
-        # Level 1: reads from approved resources; approval may be remembered.
-        if risk_level == RiskLevel.LEVEL_1:
-            result = PolicyResult(
-                decision=PolicyDecision.REQUIRE_APPROVAL,
-                risk_level=risk_level,
-                reason="level 1 read action requires approval (may be remembered per category)",
-                requires_approval=True,
             )
             self._record(tool_id, args, risk_level, result)
             return result

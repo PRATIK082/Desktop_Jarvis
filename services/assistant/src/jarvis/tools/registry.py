@@ -35,7 +35,7 @@ import urllib.request
 import webbrowser
 import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -167,6 +167,10 @@ class ToolDefinition:
     timeout_s: float
     dry_run: bool = False
     audit: bool = True
+    # Family the tool belongs to ("apps", "files", "office", ...). The
+    # orchestrator advertises only the families a sentence points at: with
+    # sixty tools in one prompt a 3B model picks the wrong one every time.
+    group: str = "core"
 
 
 class Tool(ABC):
@@ -499,7 +503,13 @@ class ToolRegistry:
         return self._tools.get(tool_id)
 
     def list_tools(self) -> list[ToolDefinition]:
-        return [t.definition for t in self._tools.values()]
+        # The family is resolved here rather than at registration so that the
+        # modules under jarvis.tools.win, which register themselves, are grouped
+        # by the same table as the built-in tools.
+        return [
+            replace(t.definition, group=_TOOL_GROUPS.get(t.definition.id, t.definition.group))
+            for t in self._tools.values()
+        ]
 
     def execute(self, tool_id: str, args: dict[str, Any]) -> ToolResult:
         tool = self._tools.get(tool_id)
@@ -2108,6 +2118,76 @@ class CancelTimer(Tool):
         )
 
 
+# Which family of human activity each tool serves. The orchestrator only
+# advertises the families the user's sentence points at (see _relevant_tools),
+# because sixty tools in one prompt make a 3B model pick the wrong one.
+_TOOL_GROUPS: dict[str, str] = {
+    # apps
+    "open_application": "apps",
+    "close_application": "apps",
+    "list_running_applications": "apps",
+    "launch_app": "apps",
+    "list_installed_apps": "apps",
+    "open_in_editor": "apps",
+    "run_coding_agent": "apps",
+    # windows
+    "list_windows": "windows",
+    "focus_window": "windows",
+    "find_window": "windows",
+    "arrange_window": "windows",
+    "list_monitors": "windows",
+    "windows_agent": "windows",
+    # input
+    "type_text": "input",
+    "press_keys": "input",
+    "click_at": "input",
+    "get_cursor_position": "input",
+    # files
+    "list_allowed_directory": "files",
+    "read_allowed_text_file": "files",
+    "search_allowed_files": "files",
+    "create_text_file": "files",
+    "update_text_file": "files",
+    "create_folder": "files",
+    "copy_path": "files",
+    "move_path": "files",
+    "rename_path": "files",
+    "delete_path": "files",
+    "open_folder": "files",
+    "path_info": "files",
+    "grant_workspace_access": "files",
+    # documents
+    "read_document": "documents",
+    "compare_documents": "documents",
+    "find_in_document": "documents",
+    # office
+    "office_document": "office",
+    # vision
+    "capture_screen": "vision",
+    "read_screen_text": "vision",
+    "get_screen_layout": "vision",
+    # system
+    "set_volume": "system",
+    "change_volume": "system",
+    "set_brightness": "system",
+    "lock_workstation": "system",
+    "sleep_pc": "system",
+    "battery_status": "system",
+    "empty_recycle_bin": "system",
+    "get_system_information": "system",
+    "get_cpu_memory_disk_status": "system",
+    "get_network_status": "system",
+    "list_wifi_networks": "system",
+    "connect_wifi": "system",
+    "disconnect_wifi": "system",
+    # web
+    "web_search": "web",
+    "open_url": "web",
+    "open_web_browser": "web",
+    "get_top_news": "web",
+}
+
+
 def build_default_registry() -> ToolRegistry:
     """Build the default registry with all starter tools (§10)."""
     registry = ToolRegistry()
@@ -2753,5 +2833,26 @@ def build_default_registry() -> ToolRegistry:
         permission_category="code:execute",
         timeout_s=15.0,
     )
+    # Everyday desktop work lives in jarvis.tools.win, one module per family.
+    # Imported inside the function because those modules import Tool and
+    # ToolRegistry from this one, so a module-level import would be circular.
+    from jarvis.tools.win import apps as win_apps  # noqa: PLC0415
+    from jarvis.tools.win import documents as win_documents  # noqa: PLC0415
+    from jarvis.tools.win import files as win_files  # noqa: PLC0415
+    from jarvis.tools.win import input as win_input  # noqa: PLC0415
+    from jarvis.tools.win import system as win_system  # noqa: PLC0415
+    from jarvis.tools.win import vision as win_vision  # noqa: PLC0415
+    from jarvis.tools.win import windows as win_windows  # noqa: PLC0415
+
+    for module in (
+        win_apps,
+        win_documents,
+        win_files,
+        win_input,
+        win_system,
+        win_vision,
+        win_windows,
+    ):
+        module.register(registry)
 
     return registry

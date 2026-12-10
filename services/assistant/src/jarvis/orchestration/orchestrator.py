@@ -55,6 +55,7 @@ from jarvis.tools.registry import (
     ALLOWED_APPLICATIONS,
     MAX_NEWS_ITEMS,
     MAX_NEWS_ITEMS_REQUEST,
+    ToolDefinition,
     ToolRegistry,
     ToolResult,
 )
@@ -474,8 +475,47 @@ _CATEGORY_LABELS = {
     "sports": "sports",
     "world": "world",
 }
+# Which tool families are worth advertising for a sentence. The catalog used
+# to list every registered tool with its full argument schema; a 3B model
+# handed sixty tools picks the wrong one, so only the families the sentence
+# points at are shown. Anything unmatched still sees the core tools.
+_TOOL_GROUP_HINTS: dict[str, tuple[str, ...]] = {
+    "apps": (
+        "open",
+        "launch",
+        "start",
+        "close",
+        "app",
+        "application",
+        "program",
+        "software",
+    ),
+    "windows": (
+        "window",
+        "monitor",
+        "maximise",
+        "maximize",
+        "minimise",
+        "minimize",
+        "side by side",
+        "snap",
+        "arrange",
+        "screen",
+    ),
+    "input": ("press", "hotkey", "shortcut", "key", "click", "typing"),
+    "files": ("file", "folder", "copy", "move", "rename", "delete", "directory"),
+    "documents": ("document", "pdf", "docx", "spreadsheet", "compare", "resume"),
+    "vision": ("screenshot", "what do you see", "read the screen", "on my screen"),
+    "system": ("volume", "sound", "brightness", "battery", "lock", "sleep", "shut down"),
+    "office": ("excel", "word", "sheet", "chart", "powerpoint", "workbook"),
+    "web": ("search", "browser", "website", "url", "news", "internet"),
+}
+# A prompt longer than this stops being a routing aid and starts being noise.
+_MAX_CATALOG_TOOLS = 18
+
 # Prior turns replayed into the model's context so follow-ups keep working.
 _HISTORY_MESSAGES = 8
+
 _HISTORY_MESSAGE_CHARS = 400
 # The first sentence of a reply is held back until it is complete so leaked
 # planning text ("I will use the get_top_news tool...") is never spoken.
@@ -561,6 +601,71 @@ def _requested_app(text: str) -> str | None:
         if re.search(rf"\b{re.escape(name)}\b", text):
             return name
     return None
+
+
+# "open blender" used to be dropped entirely: only the seventeen hardcoded
+# names matched, so anything else fell through to the model, which answered
+# "I cannot open applications". The installed-app catalog can resolve any real
+# name, so the spoken phrase is handed to launch_app instead.
+_APP_NAME_STOP = re.compile(
+    r"\b(?:and|then|to|for|please|now|in|on|with|so|because|again)\b", re.IGNORECASE
+)
+_NON_APP_STARTS = frozenset(
+    {
+        "it",
+        "this",
+        "that",
+        "these",
+        "those",
+        "me",
+        "you",
+        "the",
+        "a",
+        "an",
+        "my",
+        "your",
+        "everything",
+        "all",
+        "some",
+        "something",
+        "work",
+        "coding",
+        "files",
+        "folder",
+        "document",
+        "documents",
+        "music",
+        "video",
+        "news",
+    }
+)
+_MAX_APP_NAME = 60
+# Only an instruction counts: "open blender" or "can you open blender", never
+# "tell me about open source" where the verb is part of a topic.
+_APP_VERB_LEAD = re.compile(
+    r"^(?:(?:please|can you|could you|would you|will you"
+    r"|i want you to|i need you to|just|now|hey jarvis|jarvis)\s*)*$",
+    re.IGNORECASE,
+)
+
+
+def _spoken_app_name(text: str) -> str | None:
+    """Return the app phrase spoken after an open/launch verb, if it is one."""
+    match = _OPEN_APP_VERB.search(text)
+    if match is None:
+        return None
+    if not _APP_VERB_LEAD.match(text[: match.start()].strip()):
+        return None
+    rest = _APP_NAME_STOP.split(text[match.end() :])[0]
+    name = rest.strip(" .,;:'\"-")
+    if not name or len(name) > _MAX_APP_NAME:
+        return None
+    first = name.split()[0].lower()
+    # "start typing", "open everything": a gerund or a determiner is a task,
+    # not the name of a program.
+    if first in _NON_APP_STARTS or first.endswith("ing"):
+        return None
+    return name
 
 
 # Office work that needs no model judgement. A 3B model asked to "create a
@@ -664,6 +769,87 @@ def _chart_type(text: str) -> str:
     return "line"
 
 
+_QUESTION_LEAD = re.compile(
+    r"^(?:what|how|why|when|where|who|which|is|are|do|does|did|explain|tell me about)\b",
+    re.IGNORECASE,
+)
+_VOLUME_SET = re.compile(
+    r"\bvolume\s+(?:to|at)\s+(\d{1,3})\b|\bvolume\s+(\d{1,3})\b", re.IGNORECASE
+)
+_VOLUME_UP = re.compile(
+    r"\b(?:turn (?:the )?volume up|volume up|louder|increase (?:the )?volume)\b",
+    re.IGNORECASE,
+)
+_VOLUME_DOWN = re.compile(
+    r"\b(?:turn (?:the )?volume down|volume down|quieter|lower (?:the )?volume"
+    r"|decrease (?:the )?volume)\b",
+    re.IGNORECASE,
+)
+_MUTE_REQUEST = re.compile(
+    r"\b(?:mute|unmute)\b|\bsilence (?:the )?(?:sound|audio)\b", re.IGNORECASE
+)
+_BRIGHTNESS_SET = re.compile(r"\bbrightness\s+(?:to|at)\s+(\d{1,3})\b", re.IGNORECASE)
+_LOCK_REQUEST = re.compile(
+    r"\block (?:the |my )?(?:screen|pc|computer|workstation|windows)\b|\block (?:it|this)\b",
+    re.IGNORECASE,
+)
+_BATTERY_REQUEST = re.compile(
+    r"\b(?:battery|charge) (?:status|level|percentage|percent)\b"
+    r"|\bhow much (?:battery|charge)\b|\bam i (?:on|running on) battery\b",
+    re.IGNORECASE,
+)
+
+
+_SCREENSHOT_REQUEST = re.compile(
+    r"\b(?:take|capture|grab|save) (?:a |the |my )?(?:screenshot|screen shot|screen capture)\b"
+    r"|\b(?:capture|grab|save) (?:the |my )?screen\b"
+    r"|\bscreenshot\b",
+    re.IGNORECASE,
+)
+_READ_SCREEN_REQUEST = re.compile(
+    r"\b(?:read|look at) (?:the |my )?screen\b"
+    r"|\bwhat(?:'s| is) (?:on|in) (?:the |my )?screen\b"
+    r"|\bwhat do you see\b",
+    re.IGNORECASE,
+)
+
+
+def _system_intent(user_input: str, text: str) -> DirectIntent | None:  # noqa: PLR0911
+    """Volume, brightness, lock and battery asks that need no model at all.
+
+    These are the commands a person repeats every day, so a 3B model must not
+    be in the loop: it used to answer "the volume is a system setting" instead
+    of changing it. Only an instruction counts - "how do I lock my screen" is
+    a question and must stay with the model.
+    """
+    if _BATTERY_REQUEST.search(text):
+        return DirectIntent("battery_status")
+    if _SCREENSHOT_REQUEST.search(text):
+        return DirectIntent("capture_screen")
+    if _READ_SCREEN_REQUEST.search(text):
+        return DirectIntent("read_screen_text")
+    if _QUESTION_LEAD.match(text):
+        return None
+    if _LOCK_REQUEST.search(text):
+        return DirectIntent("lock_workstation")
+    match = _VOLUME_SET.search(text)
+    if match:
+        level = int(match.group(1) or match.group(2))
+        return DirectIntent("set_volume", {"level": max(0, min(level, 100))})
+    if _MUTE_REQUEST.search(text):
+        action = "unmute" if "unmute" in text else "mute"
+        return DirectIntent("change_volume", {"action": action})
+    if _VOLUME_UP.search(text):
+        return DirectIntent("change_volume", {"action": "up", "steps": 2})
+    if _VOLUME_DOWN.search(text):
+        return DirectIntent("change_volume", {"action": "down", "steps": 2})
+    match = _BRIGHTNESS_SET.search(text)
+    if match:
+        level = max(0, min(int(match.group(1)), 100))
+        return DirectIntent("set_brightness", {"level": level})
+    return None
+
+
 def _path_intent(user_input: str) -> DirectIntent | None:
     """A spoken absolute folder path means open it or allow work in it."""
     match = _WINDOWS_PATH.search(user_input or "")
@@ -738,6 +924,9 @@ def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
         return DirectIntent("get_network_status")
     if _SYSTEM_STATUS_INTENT.search(text):
         return DirectIntent("get_cpu_memory_disk_status")
+    system_intent = _system_intent(user_input, text)
+    if system_intent:
+        return system_intent
     if _OPEN_BROWSER_REQUEST.search(text):
         return DirectIntent("open_web_browser")
     path_intent = _path_intent(user_input)
@@ -749,6 +938,9 @@ def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
     app = _requested_app(text)
     if app:
         return DirectIntent("open_application", {"name": app})
+    spoken_app = _spoken_app_name(user_input or text)
+    if spoken_app:
+        return DirectIntent("launch_app", {"name": spoken_app})
     return None
 
 
@@ -806,10 +998,30 @@ def format_direct_result(  # noqa: PLR0911, PLR0912
         return f"Current load: {', '.join(parts)}."
     if intent.tool_id == "open_application":
         return f"Opening {intent.args.get('name', 'the app')}."
-    if intent.tool_id == "office_document":
-        detail = _humanize_tool_message(result.message)
-        return f"{detail}." if detail else "The document change is done."
-    if intent.tool_id in ("grant_workspace_access", "open_in_editor", "run_coding_agent"):
+    # Everything else answers with the tool's own verified sentence: the tool
+    # only speaks after it re-read the machine and confirmed the change, and
+    # "Moved Chrome to the right half of the screen." beats a template.
+    if intent.tool_id in (
+        "launch_app",
+        "arrange_window",
+        "press_keys",
+        "set_volume",
+        "change_volume",
+        "set_brightness",
+        "lock_workstation",
+        "capture_screen",
+        "read_screen_text",
+        "create_folder",
+        "copy_path",
+        "open_folder",
+        "read_document",
+        "compare_documents",
+        "find_in_document",
+        "office_document",
+        "grant_workspace_access",
+        "open_in_editor",
+        "run_coding_agent",
+    ):
         detail = _humanize_tool_message(result.message)
         return f"{detail}." if detail else "Done."
     if intent.tool_id == "open_web_browser":
@@ -857,6 +1069,18 @@ class TurnRecord:
     context: dict[str, Any] = field(default_factory=dict)
     started_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     completed_at: str | None = None
+
+
+def _relevant_tools(tools: list[ToolDefinition], user_input: str) -> list[ToolDefinition]:
+    """Tools worth advertising for this sentence, core families first."""
+    text = (user_input or "").lower()
+    groups = {"core"}
+    for group, hints in _TOOL_GROUP_HINTS.items():
+        if any(hint in text for hint in hints):
+            groups.add(group)
+    chosen = [tool for tool in tools if tool.group in groups]
+    chosen.sort(key=lambda tool: (tool.group != "core", tool.id))
+    return chosen[:_MAX_CATALOG_TOOLS]
 
 
 class Orchestrator:
@@ -1170,7 +1394,7 @@ class Orchestrator:
             catalog = "\n".join(
                 f"- {tool.id}: {tool.description} "
                 f"args={json.dumps(tool.input_schema.get('properties', {}))}"
-                for tool in self.registry.list_tools()
+                for tool in _relevant_tools(self.registry.list_tools(), user_input)
             )
             messages.append(
                 {
@@ -1178,11 +1402,14 @@ class Orchestrator:
                     "content": (
                         "Available tools (use only these exact ids):\n"
                         f"{catalog}\n"
-                        "For multi-step desktop work — clicking, typing inside an "
-                        "app, navigating a UI, or any task phrased as operating "
-                        "the computer — propose windows_agent with the user's "
-                        "request. Use open_application only to launch an app and "
-                        "focus_window to bring one forward. "
+                        "Prefer the concrete tool that does the job: launch_app to "
+                        "start anything installed, arrange_window to move or snap a "
+                        "window, press_keys or click_at to drive an app, "
+                        "office_document to change an Excel or Word file, "
+                        "read_document/compare_documents for files, capture_screen "
+                        "or read_screen_text to see the screen, and set_volume, "
+                        "set_brightness, lock_workstation or battery_status for the "
+                        "machine. Use windows_agent only when no concrete tool fits. "
                         "Propose at most one tool call. If no tool is needed, answer "
                         "the user directly in plain text."
                     ),
@@ -1587,7 +1814,10 @@ class Orchestrator:
             f"Current local date and time: {now}. "
             "Available context: " + json.dumps(context)[:1000] + ". "
             "Rules: (1) Never pretend you performed an action you did not. "
-            "(2) Every tool call must be approved by the user unless level 0. "
+            "(2) Read-only tools and reversible desktop actions run without a "
+            "prompt; destructive ones (delete, move, rename, clicking, sleep, "
+            "coding agents) show the user an approval card, so never claim you "
+            "already did one of those. "
             "(3) Never execute shell, eval, or arbitrary commands. "
             "(4) Keep responses concise and helpful. "
             "(5) Every tool result carries a verdict you must speak honestly: "

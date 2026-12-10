@@ -271,3 +271,57 @@ def test_a_spoken_folder_path_can_open_in_the_editor() -> None:
     assert intent is not None
     assert intent.tool_id == "open_in_editor"
     assert intent.args == {"path": r"D:\Project\Api"}
+
+
+def test_an_app_outside_the_hardcoded_list_still_launches() -> None:
+    # Only 17 names were hardcoded, so "open blender" fell through to the
+    # model, which then talked about Blender instead of starting it.
+    intent = plan_direct_intent("open blender")
+    assert intent is not None
+    assert intent.tool_id == "launch_app"
+    assert intent.args == {"name": "blender"}
+
+
+def test_a_polite_launch_still_resolves_the_app_name() -> None:
+    intent = plan_direct_intent("can you open visual studio code please")
+    assert intent is not None
+    assert intent.tool_id == "launch_app"
+    assert intent.args == {"name": "visual studio code"}
+
+
+def test_volume_and_brightness_are_handled_without_the_model() -> None:
+    # The 3B model used to answer "the volume is a system setting" instead of
+    # changing it, because it was asked to pick from sixty tools.
+    up = plan_direct_intent("turn the volume up")
+    assert up is not None
+    assert up.tool_id == "change_volume"
+    assert up.args == {"action": "up", "steps": 2}
+
+    exact = plan_direct_intent("set the volume to 40")
+    assert exact is not None
+    assert exact.args == {"level": 40}
+
+    bright = plan_direct_intent("set brightness to 60")
+    assert bright is not None
+    assert bright.tool_id == "set_brightness"
+    assert bright.args == {"level": 60}
+
+
+def test_a_question_about_the_screen_or_lock_is_left_to_the_model() -> None:
+    # Acting on a question would lock the machine while the user is asking how.
+    assert plan_direct_intent("how do I lock my screen") is None
+    assert plan_direct_intent("lock my screen") is not None
+
+
+def test_screenshot_and_read_screen_map_to_their_tools() -> None:
+    shot = plan_direct_intent("take a screenshot")
+    assert shot is not None
+    assert shot.tool_id == "capture_screen"
+
+    read = plan_direct_intent("what is on my screen")
+    assert read is not None
+    assert read.tool_id == "read_screen_text"
+
+    battery = plan_direct_intent("how much battery is left")
+    assert battery is not None
+    assert battery.tool_id == "battery_status"

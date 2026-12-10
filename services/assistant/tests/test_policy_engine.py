@@ -1,8 +1,14 @@
-"""Policy engine approval rules (hermetic, no tool execution)."""
+﻿"""Policy engine approval rules (hermetic, no tool execution)."""
 
 from __future__ import annotations
 
-from jarvis.policy.engine import PolicyDecision, PolicyEngine, RiskLevel
+from jarvis.policy.engine import (
+    _AUTO_ALLOW_LEVEL2,
+    PolicyDecision,
+    PolicyEngine,
+    RiskLevel,
+)
+from jarvis.tools.registry import build_default_registry
 
 
 def test_allowlisted_app_launch_is_auto_approved() -> None:
@@ -28,14 +34,22 @@ def test_allowlisted_url_open_is_auto_approved() -> None:
     assert result.requires_approval is False
 
 
-def test_other_level1_tools_still_require_approval() -> None:
+def test_every_level1_read_is_auto_approved() -> None:
+    """Reads never change state, and a card breaks a hands-free flow.
+
+    Level 1 was gated behind an approval card unless the tool was on a narrow
+    allowlist. The orchestrator drops any decision that is not ALLOW, so every
+    deterministic read intent ("what is on my screen", "list my windows") was
+    silently abandoned and fell back to the language model.
+    """
     result = PolicyEngine().evaluate(
         tool_id="clipboard_read",
         args={},
         risk_level=RiskLevel.LEVEL_1,
         permission_category="clipboard:read",
     )
-    assert result.decision is PolicyDecision.REQUIRE_APPROVAL
+    assert result.decision is PolicyDecision.ALLOW
+    assert result.requires_approval is False
 
 
 def test_level2_tools_still_require_approval() -> None:
@@ -82,3 +96,37 @@ def test_a_wrong_category_does_not_ride_the_level2_allowlist() -> None:
         permission_category="document:delete",
     )
     assert result.decision is PolicyDecision.REQUIRE_APPROVAL
+
+
+def test_every_auto_allow_entry_matches_a_registered_tool() -> None:
+    """A renamed tool must not silently fall back to an approval card."""
+    registry = build_default_registry()
+    for tool_id, category in _AUTO_ALLOW_LEVEL2.items():
+        tool = registry.get(tool_id)
+        assert tool is not None, f"{tool_id} is not registered"
+        assert tool.definition.permission_category == category
+        assert tool.definition.risk_level is RiskLevel.LEVEL_2
+
+
+def test_destructive_desktop_actions_still_ask() -> None:
+    """Delete, move, click, sleep and coding agents keep their approval card."""
+    registry = build_default_registry()
+    engine = PolicyEngine()
+    for tool_id in (
+        "delete_path",
+        "move_path",
+        "rename_path",
+        "click_at",
+        "sleep_pc",
+        "empty_recycle_bin",
+        "run_coding_agent",
+    ):
+        definition = registry.get(tool_id).definition
+        result = engine.evaluate(
+            tool_id=tool_id,
+            args={},
+            risk_level=definition.risk_level,
+            permission_category=definition.permission_category,
+        )
+        # Level 3 is denied by default, level 2 without an entry asks first.
+        assert result.decision is not PolicyDecision.ALLOW, tool_id
