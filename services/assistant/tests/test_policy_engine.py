@@ -47,3 +47,38 @@ def test_level2_tools_still_require_approval() -> None:
         permission_category="apps:launch",
     )
     assert result.decision is PolicyDecision.REQUIRE_APPROVAL
+
+
+def test_additive_document_writes_are_auto_approved() -> None:
+    """Excel/Word opened but nothing happened: the intent was never allowed.
+
+    Every office action only adds (a sheet, cells, a chart, appended text), so
+    a spoken instruction is the authorization and no card is needed.
+    """
+    result = PolicyEngine().evaluate(
+        tool_id="office_document",
+        args={"app": "excel", "action": "add_sheet", "name": "Pratik"},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category="document:write",
+    )
+    assert result.decision is PolicyDecision.ALLOW
+
+
+def test_granting_a_folder_needs_no_card() -> None:
+    result = PolicyEngine().evaluate(
+        tool_id="grant_workspace_access",
+        args={"path": r"D:\Project\Api"},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category="workspace:grant",
+    )
+    assert result.decision is PolicyDecision.ALLOW
+
+
+def test_a_wrong_category_does_not_ride_the_level2_allowlist() -> None:
+    result = PolicyEngine().evaluate(
+        tool_id="office_document",
+        args={},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category="document:delete",
+    )
+    assert result.decision is PolicyDecision.REQUIRE_APPROVAL

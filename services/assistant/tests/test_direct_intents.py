@@ -81,6 +81,23 @@ def test_news_india_alone_stays_indian() -> None:
     assert intent.args["category"] == "india"
 
 
+def test_news_about_the_usa_market_is_not_bbc_business() -> None:
+    # This exact utterance was answered with eight London business stories.
+    intent = plan_direct_intent(
+        "what is the global share market news of USA today? Brief me in three points."
+    )
+    assert intent is not None
+    assert intent.tool_id == "get_top_news"
+    assert intent.args == {"category": "us_business", "limit": 3}
+
+
+def test_news_about_america_without_market_words_is_world_news() -> None:
+    intent = plan_direct_intent("top 5 news about America")
+    assert intent is not None
+    assert intent.args == {"category": "world", "limit": 5}
+
+
+
 def test_news_defaults_to_eight_headlines() -> None:
     intent = plan_direct_intent("tell me the news")
     assert intent is not None
@@ -218,3 +235,39 @@ def test_a_plain_open_is_still_only_an_open() -> None:
     assert intent is not None
     assert intent.tool_id == "open_application"
     assert intent.args == {"name": "excel"}
+
+
+def test_a_draft_resume_request_reaches_word_after_it_is_open() -> None:
+    # The Word window was already open and the assistant just described it.
+    intent = plan_direct_intent(
+        "Already the empty document is open, so now you need to create some draft resume"
+    )
+    assert intent is not None
+    assert intent.tool_id == "office_document"
+    assert intent.args["app"] == "word"
+    assert intent.args["action"] == "write_text"
+
+
+def test_dictated_text_is_written_verbatim_into_word() -> None:
+    intent = plan_direct_intent("write this in word: my name is Pratik Patil")
+    assert intent is not None
+    assert intent.tool_id == "office_document"
+    assert intent.args == {
+        "app": "word",
+        "action": "write_text",
+        "text": "my name is Pratik Patil",
+    }
+
+
+def test_a_spoken_folder_path_grants_access_to_it() -> None:
+    intent = plan_direct_intent(r"grant access to D:\Project\Api and read the code")
+    assert intent is not None
+    assert intent.tool_id == "grant_workspace_access"
+    assert intent.args == {"path": r"D:\Project\Api"}
+
+
+def test_a_spoken_folder_path_can_open_in_the_editor() -> None:
+    intent = plan_direct_intent(r"open D:\Project\Api in VS Code")
+    assert intent is not None
+    assert intent.tool_id == "open_in_editor"
+    assert intent.args == {"path": r"D:\Project\Api"}

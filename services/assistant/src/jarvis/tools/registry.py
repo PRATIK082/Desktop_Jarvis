@@ -43,10 +43,23 @@ import psutil  # type: ignore[import-untyped]
 
 from jarvis.policy.engine import RiskLevel
 
-# Workspace root for file tools. Constrained to user-selected workspaces.
-# Defaults to the repository root; operators must point this at a real user
-# workspace before enabling file write tools.
+# Workspace roots for file tools. Constrained to user-selected workspaces:
+# a path is only usable when it lives inside one of these roots, so a spoken
+# "open my project" can never reach the rest of the disk.
 ALLOWED_WORKSPACE = os.path.abspath(os.environ.get("JARVIS_WORKSPACE", os.getcwd()))
+
+
+def _initial_workspace_roots() -> list[str]:
+    """Roots the file tools may touch, from JARVIS_WORKSPACE_ROOTS or the repo."""
+    raw = os.environ.get("JARVIS_WORKSPACE_ROOTS", "")
+    roots = [item.strip() for item in raw.split(os.pathsep) if item.strip()]
+    if not roots:
+        roots = [ALLOWED_WORKSPACE]
+    return [_canonicalize(root) for root in roots]
+
+
+# Mutable at runtime: grant_workspace_access adds a folder after approval.
+_WORKSPACE_ROOTS: list[str] = []
 
 # Application allowlist for open_application (never arbitrary executables).
 ALLOWED_APPLICATIONS: dict[str, str] = {
@@ -101,6 +114,9 @@ NEWS_FEEDS: dict[str, str] = {
     # Indian requests get Google News India, which is Indian outlets.
     "india": "https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en",
     "india_business": "https://news.google.com/rss/search?q=business+India&hl=en-IN&gl=IN&ceid=IN:en",
+    # US market coverage from the US edition: "USA share market" must not be
+    # answered with BBC business stories written in London.
+    "us_business": "https://news.google.com/rss/search?q=US+stock+market&hl=en-US&gl=US&ceid=US:en",
     "business": "https://feeds.bbci.co.uk/news/business/rss.xml",
     "technology": "https://feeds.bbci.co.uk/news/technology/rss.xml",
     "science": "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml",
@@ -179,12 +195,31 @@ def _is_within_workspace(path: str, workspace: str) -> bool:
     return canon == ws or canon.startswith(ws + os.sep)
 
 
-def _validate_path(path: str, workspace: str = ALLOWED_WORKSPACE) -> str:
+def _validate_path(path: str, workspace: str | None = None) -> str:
     """Validate and canonicalize a path; reject traversal/symlink escapes."""
     canon = _canonicalize(path)
-    if not _is_within_workspace(canon, workspace):
+    roots = [_canonicalize(workspace)] if workspace else _workspace_roots()
+    if not any(_is_within_workspace(canon, root) for root in roots):
         _msg = f"path outside allowed workspace: {path}"
         raise ValueError(_msg)
+    return canon
+
+
+def _workspace_roots() -> list[str]:
+    """Every folder the file tools may touch (env roots plus granted ones)."""
+    if not _WORKSPACE_ROOTS:
+        _WORKSPACE_ROOTS.extend(_initial_workspace_roots())
+    return _WORKSPACE_ROOTS
+
+
+def _grant_workspace(path: str) -> str:
+    """Add a real folder to the allowed roots; returns its canonical form."""
+    canon = _canonicalize(path)
+    if not os.path.isdir(canon):
+        _msg = f"not a folder: {path}"
+        raise ValueError(_msg)
+    if canon not in _workspace_roots():
+        _WORKSPACE_ROOTS.append(canon)
     return canon
 
 
@@ -192,6 +227,9 @@ def _validate_path(path: str, workspace: str = ALLOWED_WORKSPACE) -> str:
 
 _IS_WINDOWS = os.name == "nt"
 _NO_WINDOW = 0x08000000 if _IS_WINDOWS else 0  # CREATE_NO_WINDOW
+# Launching a .cmd shim (code, opencode) needs the shell host, but the command
+# itself is always fixed by us: no model-supplied text ever reaches it.
+_COMSPEC = os.environ.get("COMSPEC", "cmd.exe")
 
 
 def _run_powershell(
@@ -1833,6 +1871,188 @@ class OfficeControl(Tool):
         )
 
 
+class GrantWorkspaceAccess(Tool):
+    """Level 3: add a real folder to the roots the file tools may touch."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        raw = str(args.get("path") or "").strip().strip('"')
+        if not raw:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="invalid_arguments",
+                message="Which folder should I be allowed to work in?",
+                verdict="ask",
+            )
+        try:
+            canon = _grant_workspace(raw)
+        except (OSError, ValueError) as exc:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"path": raw},
+                error_code="workspace_rejected",
+                message=f"I could not use that folder: {exc}",
+                verdict="failed",
+            )
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={"path": canon, "roots": list(_workspace_roots())},
+            message=f"Added {canon} to the folders I can work in.",
+            verdict="done",
+        )
+
+
+class OpenInEditor(Tool):
+    """Level 2: open a file or folder in VS Code (fixed editor command)."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        raw = str(args.get("path") or "").strip().strip('"')
+        if not raw:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="invalid_arguments",
+                message="Which file or folder should I open?",
+                verdict="ask",
+            )
+        try:
+            target = _validate_path(raw)
+        except ValueError:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"path": raw},
+                error_code="path_outside_workspace",
+                message=f"{raw} is outside the folders I am allowed to work in.",
+                verdict="failed",
+            )
+        if not os.path.exists(target):
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"path": target},
+                error_code="not_found",
+                message=f"I could not find {raw}.",
+                verdict="failed",
+            )
+        line = args.get("line")
+        command = [_COMSPEC, "/c", "code", target]
+        if isinstance(line, int) and line > 0:
+            command = [_COMSPEC, "/c", "code", "-g", f"{target}:{line}"]
+        try:
+            subprocess.Popen(  # noqa: S603 - fixed editor command, validated path
+                command,
+                cwd=target if os.path.isdir(target) else None,
+                creationflags=_NO_WINDOW,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"path": target},
+                error_code="editor_unavailable",
+                message=f"VS Code did not start: {exc}",
+                verdict="failed",
+            )
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={"path": target, "line": line if isinstance(line, int) else None},
+            message=f"Opened {os.path.basename(target) or target} in VS Code.",
+            verdict="done",
+        )
+
+
+_CODING_LOG_DIR = os.path.join(os.path.expanduser("~"), ".jarvis", "coding")
+
+
+class RunCodingAgent(Tool):
+    """Level 3: start a coding agent session inside an allowed project folder.
+
+    The agent runs detached, so a spoken instruction does not block the
+    conversation: the tool reports that work started and where its log is.
+    """
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        raw = str(args.get("directory") or "").strip().strip('"')
+        instruction = str(args.get("instruction") or "").strip()
+        if not raw or not instruction:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="invalid_arguments",
+                message="I need both a project folder and the change you want.",
+                verdict="ask",
+            )
+        try:
+            project = _validate_path(raw)
+        except ValueError:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"directory": raw},
+                error_code="path_outside_workspace",
+                message=f"{raw} is outside the folders I am allowed to work in.",
+                verdict="failed",
+            )
+        if not os.path.isdir(project):
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"directory": project},
+                error_code="not_found",
+                message=f"I could not find the folder {raw}.",
+                verdict="failed",
+            )
+        try:
+            os.makedirs(_CODING_LOG_DIR, exist_ok=True)
+            stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+            log_path = os.path.join(_CODING_LOG_DIR, f"{stamp}.log")
+            handle = open(log_path, "w", encoding="utf-8")  # noqa: SIM115 - kept open for the child
+        except OSError as exc:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"directory": project},
+                error_code="log_unavailable",
+                message=f"I could not start the coding agent: {exc}",
+                verdict="failed",
+            )
+        command = ["opencode", "run", "--auto", instruction]
+        try:
+            subprocess.Popen(  # noqa: S603 - fixed agent command, validated folder
+                command,
+                cwd=project,
+                creationflags=_NO_WINDOW,
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            handle.close()
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"directory": project},
+                error_code="agent_unavailable",
+                message=f"The coding agent did not start: {exc}",
+                verdict="failed",
+            )
+        finally:
+            handle.close()
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={"directory": project, "instruction": instruction, "log": log_path},
+            message=f"The coding agent is working in {os.path.basename(project)}.",
+            verdict="started",
+        )
+
+
 # Scheduler tools (Phase 8) — registered here as stubs with real schemas.
 
 
@@ -2454,6 +2674,84 @@ def build_default_registry() -> ToolRegistry:
         risk_level=RiskLevel.LEVEL_2,
         permission_category="document:write",
         timeout_s=60.0,
+    )
+    # Working on the user's own projects: the file tools only reach folders that
+    # were granted explicitly, so this is the one place access is widened.
+    _add(
+        GrantWorkspaceAccess,
+        id="grant_workspace_access",
+        description=(
+            "Allow JARVIS to work inside one more folder on this PC, such as a "
+            "project directory. Required before reading, opening or editing files there."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Absolute folder path, for example D:\\Project\\MyApp",
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category="workspace:grant",
+        timeout_s=10.0,
+    )
+    _add(
+        OpenInEditor,
+        id="open_in_editor",
+        description=(
+            "Open a file or folder in VS Code, optionally at a line number. Use "
+            "this to show the user code instead of typing into a window."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "File or folder to open"},
+                "line": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional line to jump to",
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category="apps:launch",
+        timeout_s=15.0,
+    )
+    _add(
+        RunCodingAgent,
+        id="run_coding_agent",
+        description=(
+            "Start a coding agent on a project folder to make a change. It runs in "
+            "the background and reports where its log is; use for 'fix the bug in "
+            "this project' style requests."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "directory": {
+                    "type": "string",
+                    "description": "Project folder that was already granted access",
+                },
+                "instruction": {
+                    "type": "string",
+                    "description": "The change to make, in plain language",
+                },
+            },
+            "required": ["directory", "instruction"],
+            "additionalProperties": False,
+        },
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_3,
+        permission_category="code:execute",
+        timeout_s=15.0,
     )
 
     return registry

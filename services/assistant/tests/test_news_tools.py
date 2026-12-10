@@ -141,12 +141,13 @@ def test_news_tool_metadata_is_read_only() -> None:
     assert "url" not in schema.get("properties", {})
     # The model may only name a known feed; India comes from Google News
     # because the BBC India feed is world coverage written in London, and
-    # india_business is the Indian market feed.
+    # india_business / us_business are the market feeds.
     assert schema["properties"]["category"]["enum"] == [
         "general",
         "world",
         "india",
         "india_business",
+        "us_business",
         "business",
         "technology",
         "science",

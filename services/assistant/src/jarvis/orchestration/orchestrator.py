@@ -404,12 +404,20 @@ _NEWS_CATEGORY_HINTS: tuple[tuple[str, str], ...] = (
 # the BBC business feed, which answered with UK and US headlines.
 _INDIA_HINTS = ("india", "indian")
 _MARKET_HINTS = ("share market", "stock market", "market", "sensex", "nifty", "business")
-# "top 10 news" / "top ten news" / "10 headlines": the feed decides how many
-# actually exist. Spoken requests say "ten", not "10".
-_TOP_N_REQUEST = re.compile(
-    r"\btop\s+(\d{1,2}|[a-z]+)\b|\b(\d{1,2}|[a-z]+)\s+(?:news|headlines|stories)\b",
-    re.IGNORECASE,
+# "global share market news of USA" used to fall through to BBC business, which
+# is London coverage of the world. A US market request gets Google News US.
+_US_HINTS = (
+    "usa",
+    "u.s.",
+    "united states",
+    "america",
+    "american",
+    "wall street",
+    "nasdaq",
+    "dow jones",
 )
+# "top 10 news" / "top ten news" / "10 headlines" / "brief me in three points":
+# the feed decides how many actually exist. Spoken requests say "ten", not "10".
 _NUMBER_WORDS = {
     "one": 1,
     "two": 2,
@@ -422,6 +430,15 @@ _NUMBER_WORDS = {
     "nine": 9,
     "ten": 10,
 }
+# Only a real number word may stand in for a count: the loose "[a-z]+" form let
+# "share market news" read "market" as the count and fall back to eight.
+_COUNT_TOKEN = rf"(?:\d{{1,2}}|{'|'.join(_NUMBER_WORDS)})"
+_TOP_N_REQUEST = re.compile(
+    rf"\btop\s+({_COUNT_TOKEN})\b"
+    rf"|\b({_COUNT_TOKEN})\s+(?:news|headlines|stories|points)\b"
+    rf"|\bin\s+({_COUNT_TOKEN})\s+(?:points|lines|sentences)\b",
+    re.IGNORECASE,
+)
 _OPEN_BROWSER_REQUEST = re.compile(
     r"\b(?:open|launch|start)\b[^.]{0,24}\b(?:browser|chrome|edge|firefox)\b"
     r"|\b(?:go|take me) to (?:the )?(?:browser|internet|web)\b",
@@ -450,6 +467,7 @@ _CATEGORY_LABELS = {
     "general": "top",
     "india": "Indian",
     "india_business": "Indian business",
+    "us_business": "US market",
     "business": "business",
     "technology": "technology",
     "science": "science",
@@ -512,6 +530,11 @@ def _news_category(text: str) -> str:
         if any(hint in text for hint in _MARKET_HINTS):
             return "india_business"
         return "india"
+    # A US market request is a US market request, not London coverage of it.
+    if any(hint in text for hint in _US_HINTS):
+        if any(hint in text for hint in _MARKET_HINTS):
+            return "us_business"
+        return "world"
     for hint, category in _NEWS_CATEGORY_HINTS:
         if hint in text:
             return category
@@ -522,7 +545,7 @@ def _requested_news_count(text: str) -> int:
     match = _TOP_N_REQUEST.search(text)
     if match is None:
         return MAX_NEWS_ITEMS
-    raw = (match.group(1) or match.group(2) or "").lower()
+    raw = (match.group(1) or match.group(2) or match.group(3) or "").lower()
     try:
         requested = int(raw)
     except ValueError:
@@ -566,9 +589,25 @@ _CHART_TYPES = (
     ("line", "line"),
 )
 _RESUME_REQUEST = re.compile(
-    r"\b(?:create|make|write|draft|prepare|build|start)\b[^.]{0,40}\b(?:resume|cv)\b"
-    r"|\bresume (?:template|format)\b",
+    r"\b(?:create|make|write|draft|prepare|build|start|update|add|type|fill)\b[^.]{0,40}\b(?:resume|cv)\b"
+    r"|\bresume (?:template|format|draft)\b",
     re.IGNORECASE,
+)
+# "write this in Word: <text>" appends exactly what was dictated. The text has
+# to be explicit: guessing that a long sentence is document content would type
+# ordinary conversation into the user's file.
+_WRITE_TO_WORD_REQUEST = re.compile(
+    r"\b(?:write|type|put|add|insert)\b[^.]{0,40}\b(?:word|document|doc)\b\s*[:,;-]?\s*(?P<text>.{3,})",
+    re.IGNORECASE,
+)
+# A spoken absolute path is the only way a folder can be named unambiguously,
+# so it is safe to act on without the model.
+# A dictated body shorter than this is a misheard fragment, not content.
+_MIN_DICTATED_CHARS = 3
+_WINDOWS_PATH = re.compile(r"\b([A-Za-z]:\\[^\s,;\"']+)")
+_EDITOR_HINT = re.compile(r"\b(?:vs ?code|visual studio code|editor|ide)\b", re.IGNORECASE)
+_ACCESS_HINT = re.compile(
+    r"\b(?:access|allowed|permission|grant|work|read|modify|code)\b", re.IGNORECASE
 )
 # Excel rejects sheet names over 31 characters.
 _MAX_SHEET_NAME = 31
@@ -625,6 +664,19 @@ def _chart_type(text: str) -> str:
     return "line"
 
 
+def _path_intent(user_input: str) -> DirectIntent | None:
+    """A spoken absolute folder path means open it or allow work in it."""
+    match = _WINDOWS_PATH.search(user_input or "")
+    if not match:
+        return None
+    path = match.group(1).rstrip(".,;:")
+    if _EDITOR_HINT.search(user_input):
+        return DirectIntent("open_in_editor", {"path": path})
+    if _ACCESS_HINT.search(user_input):
+        return DirectIntent("grant_workspace_access", {"path": path})
+    return None
+
+
 def _office_intent(user_input: str, text: str) -> DirectIntent | None:
     """Sheet, chart and resume requests that map to one office_document call."""
     # The name comes from the original text: "named Pratik" must not become
@@ -649,6 +701,14 @@ def _office_intent(user_input: str, text: str) -> DirectIntent | None:
             # data instead of plotting an empty sheet.
             args["action"] = "sample_chart"
         return DirectIntent("office_document", args)
+    dictated = _WRITE_TO_WORD_REQUEST.search(user_input or text)
+    if dictated:
+        body = dictated.group("text").strip(" .,;:-")
+        if len(body) >= _MIN_DICTATED_CHARS:
+            return DirectIntent(
+                "office_document",
+                {"app": "word", "action": "write_text", "text": body},
+            )
     if _RESUME_REQUEST.search(text):
         return DirectIntent(
             "office_document",
@@ -680,6 +740,9 @@ def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
         return DirectIntent("get_cpu_memory_disk_status")
     if _OPEN_BROWSER_REQUEST.search(text):
         return DirectIntent("open_web_browser")
+    path_intent = _path_intent(user_input)
+    if path_intent:
+        return path_intent
     office = _office_intent(user_input, text)
     if office:
         return office
@@ -746,6 +809,9 @@ def format_direct_result(  # noqa: PLR0911, PLR0912
     if intent.tool_id == "office_document":
         detail = _humanize_tool_message(result.message)
         return f"{detail}." if detail else "The document change is done."
+    if intent.tool_id in ("grant_workspace_access", "open_in_editor", "run_coding_agent"):
+        detail = _humanize_tool_message(result.message)
+        return f"{detail}." if detail else "Done."
     if intent.tool_id == "open_web_browser":
         return "Opening your browser."
     return ""

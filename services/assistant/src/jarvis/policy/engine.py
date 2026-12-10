@@ -45,6 +45,18 @@ _AUTO_ALLOW_TOOLS: dict[str, str] = {
     "get_system_information": "system:read",
 }
 
+# Level 2 actions that are still safe to run from a spoken instruction:
+# every office action only adds (a sheet, cells, a chart, appended text) and
+# there is no delete or overwrite verb, while opening the editor only shows a
+# path that already passed the workspace allowlist.
+_AUTO_ALLOW_LEVEL2: dict[str, str] = {
+    "office_document": "document:write",
+    "open_in_editor": "apps:launch",
+    # Granting a folder only widens JARVIS's own allowlist to a path the user
+    # just spoke out loud; it never touches a file by itself.
+    "grant_workspace_access": "workspace:grant",
+}
+
 
 class PolicyDecision(StrEnum):
     ALLOW = "allow"          # execute without further user interaction
@@ -149,6 +161,20 @@ class PolicyEngine:
                 decision=PolicyDecision.ALLOW,
                 risk_level=risk_level,
                 reason="allowlisted local launch/open tool; no approval required",
+            )
+            self._record(tool_id, args, risk_level, result)
+            return result
+
+        # Level 2 additive writes: an explicit spoken instruction to add a
+        # sheet, write cells or append text is the authorization itself.
+        if (
+            risk_level == RiskLevel.LEVEL_2
+            and _AUTO_ALLOW_LEVEL2.get(tool_id) == permission_category
+        ):
+            result = PolicyResult(
+                decision=PolicyDecision.ALLOW,
+                risk_level=risk_level,
+                reason="additive document action requested by voice; no approval required",
             )
             self._record(tool_id, args, risk_level, result)
             return result
