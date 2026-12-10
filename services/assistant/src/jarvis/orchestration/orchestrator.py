@@ -398,14 +398,30 @@ _NEWS_CATEGORY_HINTS: tuple[tuple[str, str], ...] = (
     ("cricket", "sports"),
     ("sport", "sports"),
     ("world", "world"),
-    ("india", "india"),
-    ("indian", "india"),
 )
-# "top 10 news" / "10 headlines": the feed decides how many actually exist.
+# The country decides the feed; the topic only narrows it. Checking "share
+# market" first used to send "top ten news of India from the share market" to
+# the BBC business feed, which answered with UK and US headlines.
+_INDIA_HINTS = ("india", "indian")
+_MARKET_HINTS = ("share market", "stock market", "market", "sensex", "nifty", "business")
+# "top 10 news" / "top ten news" / "10 headlines": the feed decides how many
+# actually exist. Spoken requests say "ten", not "10".
 _TOP_N_REQUEST = re.compile(
-    r"\btop\s+(\d{1,2})\b|\b(\d{1,2})\s+(?:news|headlines|stories)\b",
+    r"\btop\s+(\d{1,2}|[a-z]+)\b|\b(\d{1,2}|[a-z]+)\s+(?:news|headlines|stories)\b",
     re.IGNORECASE,
 )
+_NUMBER_WORDS = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+}
 _OPEN_BROWSER_REQUEST = re.compile(
     r"\b(?:open|launch|start)\b[^.]{0,24}\b(?:browser|chrome|edge|firefox)\b"
     r"|\b(?:go|take me) to (?:the )?(?:browser|internet|web)\b",
@@ -433,6 +449,7 @@ _SYSTEM_STATUS_INTENT = re.compile(
 _CATEGORY_LABELS = {
     "general": "top",
     "india": "Indian",
+    "india_business": "Indian business",
     "business": "business",
     "technology": "technology",
     "science": "science",
@@ -489,6 +506,12 @@ class DirectIntent:
 
 
 def _news_category(text: str) -> str:
+    # "Indian news from the share market" is an Indian business request: the
+    # country decides the feed, so it is checked before the topic.
+    if any(hint in text for hint in _INDIA_HINTS):
+        if any(hint in text for hint in _MARKET_HINTS):
+            return "india_business"
+        return "india"
     for hint, category in _NEWS_CATEGORY_HINTS:
         if hint in text:
             return category
@@ -499,11 +522,11 @@ def _requested_news_count(text: str) -> int:
     match = _TOP_N_REQUEST.search(text)
     if match is None:
         return MAX_NEWS_ITEMS
-    raw = match.group(1) or match.group(2) or ""
+    raw = (match.group(1) or match.group(2) or "").lower()
     try:
         requested = int(raw)
     except ValueError:
-        return MAX_NEWS_ITEMS
+        requested = _NUMBER_WORDS.get(raw, MAX_NEWS_ITEMS)
     return max(1, min(requested, MAX_NEWS_ITEMS_REQUEST))
 
 
@@ -514,6 +537,123 @@ def _requested_app(text: str) -> str | None:
     for name in _APP_NAMES_BY_LENGTH:
         if re.search(rf"\b{re.escape(name)}\b", text):
             return name
+    return None
+
+
+# Office work that needs no model judgement. A 3B model asked to "create a
+# sheet named Pratik" answered with a planning trace and never called a tool,
+# so the unambiguous forms are dispatched straight to office_document.
+_NEW_SHEET_REQUEST = re.compile(
+    r"\b(?:create|add|insert|make)\b[^.]{0,40}\b(?:sheet|worksheet|tab|page)\b",
+    re.IGNORECASE,
+)
+_SHEET_NAME_PATTERNS = (
+    re.compile(r"\bsheet name (?:as|is|to)\s+(.{1,40})", re.IGNORECASE),
+    re.compile(r"\b(?:named|called)\s+(.{1,40})", re.IGNORECASE),
+    re.compile(r"\bname (?:it|the sheet|the page)\s+(.{1,40})", re.IGNORECASE),
+)
+_SHEET_NAME_STOP = re.compile(r"\b(?:in|on|for|with|and|to|inside)\b", re.IGNORECASE)
+_CHART_REQUEST = re.compile(
+    r"\b(?:create|add|insert|make|draw|build)\b[^.]{0,40}\b(?:chart|graph|plot)\b",
+    re.IGNORECASE,
+)
+_CHART_RANGE = re.compile(r"\b([A-Za-z]{1,2}\d{1,3}:[A-Za-z]{1,2}\d{1,3})\b")
+_CHART_TYPES = (
+    ("pie", "pie"),
+    ("bar", "bar"),
+    ("column", "column"),
+    ("area", "area"),
+    ("line", "line"),
+)
+_RESUME_REQUEST = re.compile(
+    r"\b(?:create|make|write|draft|prepare|build|start)\b[^.]{0,40}\b(?:resume|cv)\b"
+    r"|\bresume (?:template|format)\b",
+    re.IGNORECASE,
+)
+# Excel rejects sheet names over 31 characters.
+_MAX_SHEET_NAME = 31
+# A fixed skeleton: a resume template is a format, not invented history, so
+# every placeholder is a bracket the user fills in.
+_RESUME_TEMPLATE = "\n".join(  # noqa: FLY002 - a 25-line literal reads better as a tuple
+    (
+        "YOUR NAME",
+        "[City, Country] | [phone] | [email] | [LinkedIn]",
+        "",
+        "PROFESSIONAL SUMMARY",
+        "[Two lines: your role, years of experience, strongest result.]",
+        "",
+        "CORE SKILLS",
+        "[Skill one] | [Skill two] | [Skill three] | [Skill four]",
+        "",
+        "EXPERIENCE",
+        "[Job title] - [Company], [City] ([Month Year] - [Month Year])",
+        "- [Achievement with a number, for example: cut report time by 40%.]",
+        "- [Responsibility or second achievement.]",
+        "",
+        "[Job title] - [Company], [City] ([Month Year] - [Month Year])",
+        "- [Achievement.]",
+        "",
+        "EDUCATION",
+        "[Degree], [Institution], [Year]",
+        "",
+        "PROJECTS",
+        "[Project name] - [One line on what it does and the stack.]",
+    )
+)
+
+
+def _new_sheet_name(text: str) -> str | None:
+    """The sheet name in "create a new sheet named Pratik", if there is one."""
+    if not _NEW_SHEET_REQUEST.search(text):
+        return None
+    for pattern in _SHEET_NAME_PATTERNS:
+        match = pattern.search(text)
+        if match is None:
+            continue
+        raw = _SHEET_NAME_STOP.split(match.group(1))[0]
+        name = re.sub(r"^(?:a|an|the)\s+", "", raw.strip(), flags=re.IGNORECASE)
+        name = name.strip(" .,'\"-")
+        if name:
+            return name[:_MAX_SHEET_NAME]
+    return None
+
+
+def _chart_type(text: str) -> str:
+    for hint, value in _CHART_TYPES:
+        if hint in text:
+            return value
+    return "line"
+
+
+def _office_intent(user_input: str, text: str) -> DirectIntent | None:
+    """Sheet, chart and resume requests that map to one office_document call."""
+    # The name comes from the original text: "named Pratik" must not become
+    # the sheet "pratik" just because the intent text was lowercased.
+    sheet_name = _new_sheet_name(user_input or text)
+    if sheet_name:
+        return DirectIntent(
+            "office_document",
+            {"app": "excel", "action": "add_sheet", "name": sheet_name},
+        )
+    if _CHART_REQUEST.search(text):
+        args: dict[str, Any] = {
+            "app": "excel",
+            "action": "add_chart",
+            "chart_type": _chart_type(text),
+        }
+        range_match = _CHART_RANGE.search(user_input or "")
+        if range_match:
+            args["range"] = range_match.group(1).upper()
+        else:
+            # No range named: build the labelled sample table so the chart has
+            # data instead of plotting an empty sheet.
+            args["action"] = "sample_chart"
+        return DirectIntent("office_document", args)
+    if _RESUME_REQUEST.search(text):
+        return DirectIntent(
+            "office_document",
+            {"app": "word", "action": "write_text", "text": _RESUME_TEMPLATE},
+        )
     return None
 
 
@@ -540,6 +680,9 @@ def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
         return DirectIntent("get_cpu_memory_disk_status")
     if _OPEN_BROWSER_REQUEST.search(text):
         return DirectIntent("open_web_browser")
+    office = _office_intent(user_input, text)
+    if office:
+        return office
     app = _requested_app(text)
     if app:
         return DirectIntent("open_application", {"name": app})
@@ -600,6 +743,9 @@ def format_direct_result(  # noqa: PLR0911, PLR0912
         return f"Current load: {', '.join(parts)}."
     if intent.tool_id == "open_application":
         return f"Opening {intent.args.get('name', 'the app')}."
+    if intent.tool_id == "office_document":
+        detail = _humanize_tool_message(result.message)
+        return f"{detail}." if detail else "The document change is done."
     if intent.tool_id == "open_web_browser":
         return "Opening your browser."
     return ""

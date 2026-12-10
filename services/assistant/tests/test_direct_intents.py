@@ -64,7 +64,21 @@ def test_chatter_is_left_to_the_model(utterance: str) -> None:
 def test_news_category_and_count_come_from_the_utterance() -> None:
     intent = plan_direct_intent("give me the top 10 indian share market news")
     assert intent is not None
-    assert intent.args == {"category": "business", "limit": 10}
+    # India outranks the market words: checking "share market" first sent this
+    # to the BBC business feed and the user got UK headlines.
+    assert intent.args == {"category": "india_business", "limit": 10}
+
+
+def test_news_india_and_market_resolve_to_indian_business() -> None:
+    intent = plan_direct_intent("tell me the top ten news of India from the share market")
+    assert intent is not None
+    assert intent.args == {"category": "india_business", "limit": 10}
+
+
+def test_news_india_alone_stays_indian() -> None:
+    intent = plan_direct_intent("top ten indian news")
+    assert intent is not None
+    assert intent.args["category"] == "india"
 
 
 def test_news_defaults_to_eight_headlines() -> None:
@@ -142,3 +156,65 @@ def test_offline_news_failure_says_what_is_needed() -> None:
         message="no internet connection",
     )
     assert "internet connection" in format_direct_result(intent, failure)
+
+
+def test_a_named_sheet_is_planned_without_the_model() -> None:
+    # "create a new sheet named Pratik" used to reach the model, which replied
+    # with a planning trace instead of creating anything.
+    intent = plan_direct_intent("create a new sheet named Pratik")
+    assert intent is not None
+    assert intent.tool_id == "office_document"
+    assert intent.args == {"app": "excel", "action": "add_sheet", "name": "Pratik"}
+
+
+def test_the_real_sheet_utterance_still_names_the_sheet() -> None:
+    intent = plan_direct_intent(
+        "In opened excel sheet, create a blank page and give a sheet name as a pratik"
+    )
+    assert intent is not None
+    assert intent.args["action"] == "add_sheet"
+    assert intent.args["name"] == "pratik"
+
+
+def test_a_finance_chart_request_builds_a_sample_table() -> None:
+    # There is no data to chart, so the script writes a labelled sample table
+    # and draws the chart from it instead of failing on an empty sheet.
+    intent = plan_direct_intent("I need to create a one standard finance chart into it")
+    assert intent is not None
+    assert intent.args == {"app": "excel", "action": "sample_chart", "chart_type": "line"}
+
+
+def test_a_chart_over_a_named_range_uses_that_range() -> None:
+    intent = plan_direct_intent("add a pie chart from A1:C5")
+    assert intent is not None
+    assert intent.args == {
+        "app": "excel",
+        "action": "add_chart",
+        "chart_type": "pie",
+        "range": "A1:C5",
+    }
+
+
+def test_a_resume_request_writes_a_template_into_word() -> None:
+    intent = plan_direct_intent("create a resume template")
+    assert intent is not None
+    assert intent.args["app"] == "word"
+    assert intent.args["action"] == "write_text"
+    assert "PROFESSIONAL SUMMARY" in intent.args["text"]
+
+
+def test_opening_word_to_write_a_resume_does_not_stop_at_launching_it() -> None:
+    intent = plan_direct_intent(
+        "Open Microsoft Office world and I need to start creating the resume, "
+        "so create a template for it right now"
+    )
+    assert intent is not None
+    assert intent.tool_id == "office_document"
+    assert intent.args["app"] == "word"
+
+
+def test_a_plain_open_is_still_only_an_open() -> None:
+    intent = plan_direct_intent("open excel")
+    assert intent is not None
+    assert intent.tool_id == "open_application"
+    assert intent.args == {"name": "excel"}

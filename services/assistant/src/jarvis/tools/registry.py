@@ -97,7 +97,10 @@ _SSID_ALLOWED = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
 NEWS_FEEDS: dict[str, str] = {
     "general": "https://feeds.bbci.co.uk/news/rss.xml",
     "world": "https://feeds.bbci.co.uk/news/world/rss.xml",
-    "india": "https://feeds.bbci.co.uk/news/world/asia/india/rss.xml",
+    # BBC's India feed is world coverage *about* India, written in London.
+    # Indian requests get Google News India, which is Indian outlets.
+    "india": "https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en",
+    "india_business": "https://news.google.com/rss/search?q=business+India&hl=en-IN&gl=IN&ceid=IN:en",
     "business": "https://feeds.bbci.co.uk/news/business/rss.xml",
     "technology": "https://feeds.bbci.co.uk/news/technology/rss.xml",
     "science": "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml",
@@ -1654,11 +1657,18 @@ class GetTopNews(Tool):
             link = _xml_child_text(element, "link")
             if not link.startswith(("http://", "https://")):
                 link = ""
+            title = _xml_child_text(element, "title")[:200]
+            source = _xml_child_text(element, "source") or default_source
+            # Google News appends " - Publisher" to every title; the publisher
+            # is already in its own element, so speaking it twice is noise.
+            suffix = f" - {source}"
+            if title.endswith(suffix):
+                title = title[: -len(suffix)].strip()
             items.append(
                 {
-                    "title": _xml_child_text(element, "title")[:200],
+                    "title": title,
                     "link": link,
-                    "source": _xml_child_text(element, "source") or default_source,
+                    "source": source,
                     "published": _xml_child_text(element, "pubDate")[:64],
                 }
             )
@@ -1673,6 +1683,152 @@ class GetTopNews(Tool):
                 "category": category,
                 "feed": feed_url,
             },
+            verdict="done",
+        )
+
+
+# ── Office control (Excel / Word via COM) -------------------------------
+
+# The model supplies data, never code: office_control.ps1 is a fixed program
+# shipped with this package and every call passes a JSON payload on stdin.
+_OFFICE_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "office_control.ps1")
+_OFFICE_TIMEOUT_S = 45.0
+_OFFICE_ACTIONS = (
+    "new_workbook",
+    "add_sheet",
+    "write_cells",
+    "add_chart",
+    "sample_chart",
+    "new_document",
+    "write_text",
+)
+_OFFICE_TEXT_KEYS = ("name", "sheet", "cell", "range", "chart_type", "title", "text")
+# Resolved from PATH on purpose: the venv-free sidecar must use the system
+# PowerShell that owns the Office COM registrations.
+_OFFICE_COMMAND = (  # noqa: S607 - resolved from PATH on purpose
+    "powershell",
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    _OFFICE_SCRIPT,
+)
+
+
+def _run_office_script(payload: dict[str, Any]) -> dict[str, Any]:
+    """Run the fixed office script with one JSON payload on stdin."""
+    proc = subprocess.run(  # noqa: S603 - fixed script, data-only stdin
+        _OFFICE_COMMAND,
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        timeout=_OFFICE_TIMEOUT_S,
+        creationflags=_NO_WINDOW,
+        check=False,
+    )
+    text = (proc.stdout or "").strip()
+    if not text:
+        detail = (proc.stderr or "").strip()[:300]
+        raise ValueError(detail or "the Office automation script produced no output")
+    # COM writes warnings to the same stream, so parse the last JSON line.
+    data: dict[str, Any] = json.loads(text.splitlines()[-1])
+    return data
+
+
+class OfficeControl(Tool):
+    """Level 2: create sheets, cells, charts and Word text via COM."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:  # noqa: PLR0911 - explicit validation
+        app = str(args.get("app", "")).strip().lower()
+        action = str(args.get("action", "")).strip().lower()
+        if app not in ("excel", "word"):
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="invalid_arguments",
+                message="app must be excel or word",
+                verdict="ask",
+            )
+        if action not in _OFFICE_ACTIONS:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="invalid_arguments",
+                message=f"action must be one of: {', '.join(_OFFICE_ACTIONS)}",
+                verdict="ask",
+            )
+        if action == "add_sheet" and not str(args.get("name", "")).strip():
+            # Guessing a sheet name would be worse than asking for it.
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="invalid_arguments",
+                message="a new sheet needs a name",
+                verdict="ask",
+            )
+        if action == "write_text" and not str(args.get("text", "")).strip():
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="invalid_arguments",
+                message="write_text needs the text to write",
+                verdict="ask",
+            )
+        payload: dict[str, Any] = {"app": app, "action": action}
+        for key in _OFFICE_TEXT_KEYS:
+            value = args.get(key)
+            if isinstance(value, str) and value.strip():
+                payload[key] = value.strip()
+        rows = args.get("rows")
+        if isinstance(rows, list) and rows:
+            payload["rows"] = rows
+        label = "Excel" if app == "excel" else "Word"
+        try:
+            data = _run_office_script(payload)
+        except subprocess.TimeoutExpired:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="office_timeout",
+                message=(
+                    f"{label} did not respond in time. It may be showing a dialog "
+                    "or still starting up."
+                ),
+                verdict="failed",
+            )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="office_unavailable",
+                message=f"{label} could not be automated: {exc}",
+                verdict="failed",
+            )
+        detail = str(data.get("detail") or "").strip()
+        ok = bool(data.get("ok"))
+        result = {
+            "app": app,
+            "action": action,
+            "detail": detail,
+            "workbook": str(data.get("workbook") or ""),
+            "sheet": str(data.get("sheet") or ""),
+            "document": str(data.get("document") or ""),
+        }
+        if not ok:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result=result,
+                error_code="office_action_failed",
+                message=f"{label} did not apply the change: {detail or 'no detail'}",
+                verdict="failed",
+            )
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result=result,
+            message=f"{detail} in {label}",
             verdict="done",
         )
 
@@ -2244,6 +2400,60 @@ def build_default_registry() -> ToolRegistry:
         risk_level=RiskLevel.LEVEL_1,
         permission_category="network:read",
         timeout_s=NEWS_FETCH_TIMEOUT_S,
+    )
+    # Office automation: opens the document app and edits it directly, because
+    # a worksheet name or a chart cannot be produced by sending keystrokes.
+    _add(
+        OfficeControl,
+        id="office_document",
+        description=(
+            "Create and edit real documents in Excel and Word: add a worksheet, "
+            "write a table of cells, insert a chart, start a Word document, or "
+            "write text into it. Use this instead of typing into the window."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "app": {"type": "string", "enum": ["excel", "word"]},
+                "action": {"type": "string", "enum": list(_OFFICE_ACTIONS)},
+                "name": {
+                    "type": "string",
+                    "description": "Sheet name for add_sheet, for example 'Pratik'",
+                },
+                "sheet": {
+                    "type": "string",
+                    "description": "Target sheet name; blank means the active sheet",
+                },
+                "cell": {
+                    "type": "string",
+                    "description": "Top-left cell for write_cells, default A1",
+                },
+                "rows": {
+                    "type": "array",
+                    "items": {"type": "array", "items": {}},
+                    "description": "Rows of values for write_cells, first row is the header",
+                },
+                "range": {
+                    "type": "string",
+                    "description": "Source range for add_chart, for example A1:C5",
+                },
+                "chart_type": {
+                    "type": "string",
+                    "enum": ["line", "column", "bar", "pie", "area"],
+                },
+                "title": {"type": "string", "description": "Chart title"},
+                "text": {
+                    "type": "string",
+                    "description": "Text for write_text; separate lines with a newline",
+                },
+            },
+            "required": ["app", "action"],
+            "additionalProperties": False,
+        },
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category="document:write",
+        timeout_s=60.0,
     )
 
     return registry
