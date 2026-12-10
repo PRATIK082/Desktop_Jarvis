@@ -12,9 +12,11 @@ from typing import Any
 import pytest
 
 from jarvis.orchestration.orchestrator import (
+    _EXPENSE_HEADERS,
     DirectIntent,
     format_direct_result,
     plan_direct_intent,
+    plan_intent_sequence,
 )
 from jarvis.tools.registry import MAX_NEWS_ITEMS_REQUEST, ToolResult
 
@@ -325,3 +327,100 @@ def test_screenshot_and_read_screen_map_to_their_tools() -> None:
     battery = plan_direct_intent("how much battery is left")
     assert battery is not None
     assert battery.tool_id == "battery_status"
+
+
+def test_a_named_site_search_opens_the_site_instead_of_the_news_tool() -> None:
+    # "open YouTube and search the Indian news" used to run get_top_news and
+    # never touch the browser at all.
+    search = plan_direct_intent(
+        "open youtube and search me the Indian news about the delimitation bill"
+    )
+    assert search is not None
+    assert search.tool_id == "open_url"
+    assert search.args["url"] == (
+        "https://www.youtube.com/results?search_query="
+        "Indian+news+about+the+delimitation+bill"
+    )
+
+    plain = plan_direct_intent("google how to bake bread")
+    assert plain is not None
+    assert plain.tool_id == "open_url"
+    assert plain.args["url"] == "https://www.google.com/search?q=how+to+bake+bread"
+
+
+def test_a_news_search_without_a_named_site_stays_a_news_request() -> None:
+    news = plan_direct_intent("search the news")
+    assert news is not None
+    assert news.tool_id == "get_top_news"
+
+
+def test_what_is_open_on_the_desktop_lists_windows() -> None:
+    # The model used to answer this with a fake tool call printed as text.
+    inventory = plan_direct_intent("how many apps and windows are open on my desktop")
+    assert inventory is not None
+    assert inventory.tool_id == "list_windows"
+
+    short = plan_direct_intent("what is open on my desktop")
+    assert short is not None
+    assert short.tool_id == "list_windows"
+
+
+def test_a_new_expense_sheet_arrives_with_its_columns() -> None:
+    intent = plan_direct_intent(
+        "Open a Excel sheet and create a one sheet name called Finance Expense "
+        "and add the standard columns"
+    )
+    assert intent is not None
+    assert intent.tool_id == "office_document"
+    assert intent.args["action"] == "add_sheet"
+    assert intent.args["name"] == "Finance Expense"
+    assert intent.args["rows"] == [_EXPENSE_HEADERS]
+
+
+def test_columns_on_an_existing_sheet_write_the_header_row() -> None:
+    intent = plan_direct_intent("add the standard columns")
+    assert intent is not None
+    assert intent.tool_id == "office_document"
+    assert intent.args["action"] == "write_cells"
+    assert intent.args["cell"] == "A1"
+    assert intent.args["rows"] == [_EXPENSE_HEADERS]
+
+
+def test_one_sentence_can_ask_for_two_actions() -> None:
+    # "open excel and add a chart" used to lose the second half: the planner
+    # kept one action per turn, so the chart never appeared.
+    steps = plan_intent_sequence("open excel and add a chart")
+    assert [step.tool_id for step in steps] == ["open_application", "office_document"]
+    assert steps[0].args == {"name": "excel"}
+    assert steps[1].args["action"] == "sample_chart"
+
+
+def test_a_search_query_is_never_split_in_half() -> None:
+    steps = plan_intent_sequence(
+        "open youtube and search me the Indian news about the delimitation bill"
+    )
+    assert [step.tool_id for step in steps] == ["open_url"]
+    assert steps[0].args["url"].endswith(
+        "search_query=Indian+news+about+the+delimitation+bill"
+    )
+
+
+def test_a_sheet_with_its_columns_stays_one_action() -> None:
+    # The rows payload belongs to the sheet, so splitting would create the
+    # sheet and then write the headers into whatever sheet happened to be
+    # active.
+    steps = plan_intent_sequence(
+        "create a sheet called Finance Expense and add the standard columns"
+    )
+    assert [step.tool_id for step in steps] == ["office_document"]
+    assert steps[0].args["rows"] == [_EXPENSE_HEADERS]
+
+
+def test_two_system_actions_chain_in_order() -> None:
+    steps = plan_intent_sequence("turn the volume up and lock my screen")
+    assert [step.tool_id for step in steps] == ["change_volume", "lock_workstation"]
+
+
+def test_plain_conversation_plans_nothing() -> None:
+    assert plan_intent_sequence("tell me a joke") == []
+    assert plan_intent_sequence("") == []

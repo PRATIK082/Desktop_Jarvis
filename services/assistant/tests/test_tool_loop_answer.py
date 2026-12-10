@@ -236,3 +236,17 @@ def test_open_application_is_planned_without_the_model() -> None:
 def test_plain_speech_is_not_mistaken_for_an_app_launch() -> None:
     assert plan_direct_intent("tell me a joke") is None
     assert plan_direct_intent("close excel") is None
+
+
+def test_a_fake_tool_call_written_as_text_is_never_spoken() -> None:
+    """The model cannot reach a tool sometimes and writes the call out instead."""
+    spoken = clean_spoken_text(
+        'Let me check that for you. ```json\n{ "verdict": "started" }\n```'
+    )
+    assert spoken == ""
+
+    inline = clean_spoken_text('I will open it. {"tool_calls": [{"id": "open_url"}]}')
+    assert inline == ""
+
+    # An ordinary answer that merely mentions a word is untouched.
+    assert clean_spoken_text("The verdict was not guilty.") != ""

@@ -123,6 +123,13 @@ try {
                 $sheet.Name = $sheetName
                 $sheet.Activate()
                 $result.detail = "added sheet '$sheetName'"
+                # Optional starter table: "create a sheet called Finance
+                # Expense and add the standard columns" is one action, not two.
+                $starter = @($payload.rows)
+                if ($starter.Count -gt 0) {
+                    Write-ExcelRows $sheet 'A1' $starter
+                    $result.detail = "added sheet '$sheetName' with $($starter.Count) row(s)"
+                }
                 $result.sheet = $sheetName
             }
             'write_cells' {

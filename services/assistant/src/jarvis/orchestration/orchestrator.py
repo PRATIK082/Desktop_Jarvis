@@ -33,6 +33,7 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import quote_plus
 
 from jarvis.config import settings
 from jarvis.conversations import append_turn, get_conversation
@@ -168,6 +169,15 @@ _PLANNING_SENTENCE = re.compile(
 _BARE_VERDICTS = frozenset({"done", "unverified", "failed", "ask", "started"})
 # Three identical sentences means the model is looping, not answering.
 _MAX_SENTENCE_REPEATS = 3
+# A model that cannot reach a tool sometimes writes the call out as text
+# instead ("```json { "verdict": "started" } ```"), and the speaker read that
+# JSON aloud. Any object shaped like a tool call means the whole message is a
+# failed attempt rather than an answer.
+_PSEUDO_TOOL_JSON = re.compile(
+    r"\{\s*\"(?:verdict|tool_calls?|tool_id|tool|args|name)\"\s*:",
+    re.IGNORECASE,
+)
+_FENCED_BLOCK = re.compile(r"```.*?(?:```|$)", re.DOTALL)
 
 
 def _sentence_fingerprints(sentences: list[str]) -> list[str]:
@@ -220,6 +230,13 @@ def clean_spoken_text(text: str) -> str:  # noqa: PLR0911 - early exits are the 
     can fall back to a real streamed answer instead of showing scratchpad.
     """
     cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    if _PSEUDO_TOOL_JSON.search(cleaned):
+        # The model described a tool call instead of making one; the sentence
+        # around it is narration, so nothing here may be spoken.
+        return ""
+    cleaned = _FENCED_BLOCK.sub(" ", cleaned).strip()
     if not cleaned:
         return ""
     if cleaned.strip(" .!\"'").lower() in _BARE_VERDICTS:
@@ -850,6 +867,90 @@ def _system_intent(user_input: str, text: str) -> DirectIntent | None:  # noqa: 
     return None
 
 
+# Site search URLs. "Open YouTube and search the Indian news" used to run the
+# news tool, because nothing in the pipeline knew that a site name plus a
+# search verb means "show me that site's results page".
+_SEARCH_VERB = re.compile(r"\b(?:search(?:\s+for)?|look\s+up|google)\b", re.IGNORECASE)
+_SEARCH_SITE = re.compile(
+    r"\b(youtube|google|amazon|flipkart|github|bing|wikipedia|maps|linkedin|reddit)\b",
+    re.IGNORECASE,
+)
+_SEARCH_URLS: dict[str, str] = {
+    "youtube": "https://www.youtube.com/results?search_query={query}",
+    "google": "https://www.google.com/search?q={query}",
+    "amazon": "https://www.amazon.in/s?k={query}",
+    "flipkart": "https://www.flipkart.com/search?q={query}",
+    "github": "https://github.com/search?q={query}",
+    "bing": "https://www.bing.com/search?q={query}",
+    "wikipedia": "https://en.wikipedia.org/w/index.php?search={query}",
+    "maps": "https://www.google.com/maps/search/{query}",
+    "linkedin": "https://www.linkedin.com/search/results/all/?keywords={query}",
+    "reddit": "https://www.reddit.com/search/?q={query}",
+}
+_SEARCH_FILLER = re.compile(
+    r"^(?:me|for|about|the|a|an|please|and|to|on|in)\b[\s,]*",
+    re.IGNORECASE,
+)
+
+# "How many apps and windows are open" is a question about this machine, so it
+# is answered by listing windows instead of by a model that invents a tool call.
+_DESKTOP_INVENTORY = re.compile(
+    r"\b(?:how many|what|which|list|show)\b[^.?]{0,20}"
+    r"\b(?:apps?|applications?|programs?|windows?)\b"
+    r"[^.?]{0,60}\b(?:open|opened|running)\b"
+    r"|\bwhat(?:'s| is) (?:open|running)\b",
+    re.IGNORECASE,
+)
+
+# The columns a finance sheet needs before any row can be entered. Day, week
+# and month are the three groupings the user asked for, so they are columns
+# rather than something to derive later.
+_EXPENSE_HEADERS = ["Date", "Category", "Description", "Amount", "Payment Method", "Week", "Month"]
+_COLUMNS_REQUEST = re.compile(
+    r"\b(?:add|create|insert|put|include|set up|setup)\b[^.]{0,40}"
+    r"\b(?:columns?|headers?|fields?|table)\b"
+    r"|\bstandard columns?\b|\bday\s*wise\b|\bweek\s*wise\b|\bmonth\s*wise\b"
+    r"|\bexpense categories?\b",
+    re.IGNORECASE,
+)
+
+
+def _browser_search_intent(user_input: str) -> DirectIntent | None:
+    """Open a site's own search results instead of asking a model about it."""
+    text = user_input or ""
+    verb = _SEARCH_VERB.search(text)
+    if not verb:
+        return None
+    site_match = _SEARCH_SITE.search(text)
+    if not site_match and _NEWS_KEYWORD.search(text):
+        # "search the news" is a news request, not a web search.
+        return None
+    site = site_match.group(1).lower() if site_match else "google"
+    # Everything after the search verb is the query. A site named after the
+    # verb ("search youtube for X") is removed; a site named before it ("open
+    # youtube and search X") is already outside the slice.
+    after = text[verb.end() :]
+    if site_match and site_match.start() >= verb.end():
+        after = after[: site_match.start() - verb.end()] + after[site_match.end() - verb.end() :]
+    query = after.strip(" .,;:!?\"'")
+    for _ in range(3):
+        stripped = _SEARCH_FILLER.sub("", query).strip()
+        if stripped == query:
+            break
+        query = stripped
+    if not query:
+        return None
+    template = _SEARCH_URLS.get(site, _SEARCH_URLS["google"])
+    return DirectIntent("open_url", {"url": template.format(query=quote_plus(query))})
+
+
+def _desktop_inventory_intent(text: str) -> DirectIntent | None:
+    """'What is open on my desktop' is answered by listing windows, not a model."""
+    if _DESKTOP_INVENTORY.search(text):
+        return DirectIntent("list_windows")
+    return None
+
+
 def _path_intent(user_input: str) -> DirectIntent | None:
     """A spoken absolute folder path means open it or allow work in it."""
     match = _WINDOWS_PATH.search(user_input or "")
@@ -868,10 +969,28 @@ def _office_intent(user_input: str, text: str) -> DirectIntent | None:
     # The name comes from the original text: "named Pratik" must not become
     # the sheet "pratik" just because the intent text was lowercased.
     sheet_name = _new_sheet_name(user_input or text)
+    wants_columns = bool(_COLUMNS_REQUEST.search(text))
     if sheet_name:
+        sheet_args: dict[str, Any] = {
+            "app": "excel",
+            "action": "add_sheet",
+            "name": sheet_name,
+        }
+        if wants_columns:
+            # One action, not two: the sheet arrives with its header row.
+            sheet_args["rows"] = [_EXPENSE_HEADERS]
+        return DirectIntent("office_document", sheet_args)
+    if wants_columns:
+        # No sheet name was spoken, so the user means the sheet in front of
+        # them: write the header row into the active one.
         return DirectIntent(
             "office_document",
-            {"app": "excel", "action": "add_sheet", "name": sheet_name},
+            {
+                "app": "excel",
+                "action": "write_cells",
+                "cell": "A1",
+                "rows": [_EXPENSE_HEADERS],
+            },
         )
     if _CHART_REQUEST.search(text):
         args: dict[str, Any] = {
@@ -903,7 +1022,7 @@ def _office_intent(user_input: str, text: str) -> DirectIntent | None:
     return None
 
 
-def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
+def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911, PLR0912
     """Map an unambiguous spoken request to its single correct tool.
 
     Returns None for anything that needs the model (chatter, ambiguous asks,
@@ -913,6 +1032,11 @@ def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
     text = (user_input or "").lower().strip()
     if not text:
         return None
+    # A named site plus a search verb wins over the news tool: "open YouTube
+    # and search the Indian news" wants YouTube, not a headline list.
+    search_intent = _browser_search_intent(user_input)
+    if search_intent:
+        return search_intent
     if _NEWS_KEYWORD.search(text) or _NEWS_REQUEST.search(text):
         return DirectIntent(
             "get_top_news",
@@ -927,6 +1051,9 @@ def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
     system_intent = _system_intent(user_input, text)
     if system_intent:
         return system_intent
+    inventory = _desktop_inventory_intent(text)
+    if inventory:
+        return inventory
     if _OPEN_BROWSER_REQUEST.search(text):
         return DirectIntent("open_web_browser")
     path_intent = _path_intent(user_input)
@@ -942,6 +1069,51 @@ def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
     if spoken_app:
         return DirectIntent("launch_app", {"name": spoken_app})
     return None
+
+
+# One spoken sentence often asks for several actions: "open Excel and add a
+# chart", "make a folder and copy the report into it". Splitting on the
+# conjunctions people actually say is what turns a command-by-command
+# assistant into one that finishes the job it was given.
+_SEQUENCE_SPLIT = re.compile(
+    r"\s*(?:;\s*|,?\s+and\s+then\s+|,?\s+then\s+|,?\s+after that\s+"
+    r"|,?\s+and\s+also\s+|,?\s+plus\s+|,?\s+and\s+)\s*",
+    re.IGNORECASE,
+)
+
+# A search or news request carries its payload in the whole sentence, so
+# splitting it would cut the query in half.
+_ATOMIC_TOOL_IDS = frozenset({"open_url", "get_top_news", "web_search"})
+
+# Two actions is the smallest thing worth calling a sequence.
+_MIN_SEQUENCE_STEPS = 2
+
+
+def plan_intent_sequence(user_input: str) -> list[DirectIntent]:
+    """Every action one sentence asks for, in the order it was spoken.
+
+    The single-intent planner keeps only one action per turn, so a compound
+    request silently lost the rest of itself. This returns all of them, and
+    falls back to the whole-sentence intent whenever splitting would do harm.
+    """
+    text = (user_input or "").strip()
+    if not text:
+        return []
+    whole = plan_direct_intent(text)
+    clauses = [clause.strip() for clause in _SEQUENCE_SPLIT.split(text) if clause.strip()]
+    if len(clauses) < _MIN_SEQUENCE_STEPS:
+        return [whole] if whole else []
+    steps = [intent for intent in (plan_direct_intent(clause) for clause in clauses) if intent]
+    if len(steps) < _MIN_SEQUENCE_STEPS:
+        return [whole] if whole else steps
+    if whole is not None and (whole.tool_id in _ATOMIC_TOOL_IDS or whole.args.get("rows")):
+        # The whole sentence is one action with a payload of its own.
+        return [whole]
+    return steps
+
+
+# Speaking every open window would take a minute; the rest are summarised.
+_MAX_LISTED_WINDOWS = 8
 
 
 def format_direct_result(  # noqa: PLR0911, PLR0912
@@ -998,6 +1170,21 @@ def format_direct_result(  # noqa: PLR0911, PLR0912
         return f"Current load: {', '.join(parts)}."
     if intent.tool_id == "open_application":
         return f"Opening {intent.args.get('name', 'the app')}."
+    if intent.tool_id == "list_windows":
+        windows = data.get("windows") or []
+        count = int(data.get("count") or len(windows))
+        if not windows:
+            return "I cannot see any open windows."
+        titles = [
+            str(item.get("title", "")).strip()
+            for item in windows
+            if str(item.get("title", "")).strip()
+        ]
+        unique = list(dict.fromkeys(titles))
+        listing = "; ".join(unique[:_MAX_LISTED_WINDOWS])
+        hidden = len(unique) - _MAX_LISTED_WINDOWS
+        more = f" and {hidden} more" if hidden > 0 else ""
+        return f"You have {count} windows open: {listing}{more}."
     # Everything else answers with the tool's own verified sentence: the tool
     # only speaks after it re-read the machine and confirmed the change, and
     # "Moved Chrome to the right half of the screen." beats a template.
@@ -1021,6 +1208,7 @@ def format_direct_result(  # noqa: PLR0911, PLR0912
         "grant_workspace_access",
         "open_in_editor",
         "run_coding_agent",
+        "open_url",
     ):
         detail = _humanize_tool_message(result.message)
         return f"{detail}." if detail else "Done."
@@ -1232,50 +1420,58 @@ class Orchestrator:
         request needs the model, or that policy wants an approval card — the
         regular tool loop handles confirmation in that case.
         """
-        intent = plan_direct_intent(user_input)
-        if intent is None:
+        intents = plan_intent_sequence(user_input)
+        if not intents:
             return None, None
-        tool = self.registry.get(intent.tool_id)
-        if tool is None:
-            return None, None
-        definition = tool.definition
-        policy_result = self.policy.evaluate(
-            tool_id=intent.tool_id,
-            args=intent.args,
-            risk_level=RiskLevel(int(definition.risk_level)),
-            permission_category=definition.permission_category,
-        )
-        if policy_result.decision.value != "allow":
-            return None, None
+        # Authorize every step before running any of them: a half-finished
+        # sequence would leave the desktop in a state nobody asked for.
+        for intent in intents:
+            tool = self.registry.get(intent.tool_id)
+            if tool is None:
+                return None, None
+            definition = tool.definition
+            policy_result = self.policy.evaluate(
+                tool_id=intent.tool_id,
+                args=intent.args,
+                risk_level=RiskLevel(int(definition.risk_level)),
+                permission_category=definition.permission_category,
+            )
+            if policy_result.decision.value != "allow":
+                return None, None
 
-        started = time.monotonic()
-        result = self.registry.execute(intent.tool_id, intent.args)
-        duration_ms = (time.monotonic() - started) * 1000
-        turn.tool_calls.append(
-            {
-                "tool_id": intent.tool_id,
-                "arguments": intent.args,
-                "source": "direct_intent",
-            }
-        )
-        turn.tool_results.append(
-            {
-                "tool_id": intent.tool_id,
-                "ok": result.ok,
-                "verdict": result.verdict or ("done" if result.ok else "failed"),
-            }
-        )
-        response = format_direct_result(intent, result)
-        event = ToolResultEvent(
-            tool_id=intent.tool_id,
-            success=result.ok,
-            error=result.message if not result.ok else None,
-            duration_ms=duration_ms,
-            request_id=request_id,
-            conversation_id=conversation_id,
-            verdict=result.verdict or ("done" if result.ok else "failed"),
-        )
-        return event, (response or None)
+        responses: list[str] = []
+        last_event: ToolResultEvent | None = None
+        for intent in intents:
+            started = time.monotonic()
+            result = self.registry.execute(intent.tool_id, intent.args)
+            duration_ms = (time.monotonic() - started) * 1000
+            turn.tool_calls.append(
+                {
+                    "tool_id": intent.tool_id,
+                    "arguments": intent.args,
+                    "source": "direct_intent",
+                }
+            )
+            turn.tool_results.append(
+                {
+                    "tool_id": intent.tool_id,
+                    "ok": result.ok,
+                    "verdict": result.verdict or ("done" if result.ok else "failed"),
+                }
+            )
+            response = format_direct_result(intent, result)
+            if response:
+                responses.append(response)
+            last_event = ToolResultEvent(
+                tool_id=intent.tool_id,
+                success=result.ok,
+                error=result.message if not result.ok else None,
+                duration_ms=duration_ms,
+                request_id=request_id,
+                conversation_id=conversation_id,
+                verdict=result.verdict or ("done" if result.ok else "failed"),
+            )
+        return last_event, (" ".join(responses) or None)
 
     # ── classification -----------------------------------------------------
 
