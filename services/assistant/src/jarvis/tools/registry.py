@@ -2142,6 +2142,8 @@ _TOOL_GROUPS: dict[str, str] = {
     "press_keys": "input",
     "click_at": "input",
     "get_cursor_position": "input",
+    "click_element": "input",
+    "list_elements": "input",
     # files
     "list_allowed_directory": "files",
     "read_allowed_text_file": "files",
@@ -2184,6 +2186,7 @@ _TOOL_GROUPS: dict[str, str] = {
     "web_search": "web",
     "open_url": "web",
     "open_web_browser": "web",
+    "browse_to": "web",
     "get_top_news": "web",
 }
 
@@ -2842,6 +2845,7 @@ def build_default_registry() -> ToolRegistry:
     from jarvis.tools.win import files as win_files  # noqa: PLC0415
     from jarvis.tools.win import input as win_input  # noqa: PLC0415
     from jarvis.tools.win import system as win_system  # noqa: PLC0415
+    from jarvis.tools.win import uia as win_uia  # noqa: PLC0415
     from jarvis.tools.win import vision as win_vision  # noqa: PLC0415
     from jarvis.tools.win import windows as win_windows  # noqa: PLC0415
 
@@ -2852,6 +2856,7 @@ def build_default_registry() -> ToolRegistry:
         win_files,
         win_input,
         win_system,
+        win_uia,
         win_vision,
         win_windows,
     ):

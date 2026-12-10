@@ -53,6 +53,9 @@ _AUTO_ALLOW_LEVEL2: dict[str, str] = {
     "set_brightness": "system:control",
     "lock_workstation": "system:control",
     "press_keys": "input:control",
+    # Clicking an item the user pointed at ("open the second result", "click
+    # Save As") is the same class of reversible action as pressing a key.
+    "click_element": "input:control",
     "capture_screen": "screen:capture",
     "create_folder": "files:write",
     "copy_path": "files:write",

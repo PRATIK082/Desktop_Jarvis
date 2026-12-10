@@ -141,6 +141,7 @@ $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $url = [string]$payload.url
 $titleNeedle = ([string]$payload.title).Trim().ToLowerInvariant()
 $hostNeedle = ([string]$payload.host).Trim().ToLowerInvariant()
+$newTab = [bool]$payload.new_tab
 $browserNeedles = @('chrome', 'edge', 'firefox', 'brave', 'opera', 'vivaldi')
 
 # The host without "www." and without its TLD: a window title shows "YouTube",
@@ -229,6 +230,16 @@ if ([JarvisBrowserApi]::IsIconic($windowHandle)) {
 [void][JarvisBrowserApi]::SetForegroundWindow($windowHandle)
 Start-Sleep -Milliseconds 250
 
+# Ctrl+T first when a new tab was asked for: "open a new tab and search for X"
+# must not throw away the page the user was reading.
+if ($newTab) {
+    [JarvisBrowserApi]::Down(0x11)
+    [JarvisBrowserApi]::Down(0x54)
+    [JarvisBrowserApi]::Up(0x54)
+    [JarvisBrowserApi]::Up(0x11)
+    Start-Sleep -Milliseconds 300
+}
+
 # Ctrl+L: focus the address bar of the window the user already has open.
 [JarvisBrowserApi]::Down(0x11)
 [JarvisBrowserApi]::Down(0x4C)
@@ -253,6 +264,7 @@ Start-Sleep -Milliseconds 250
     browser = [string]$picked.browser
     before_title = $beforeTitle
     after_title = [JarvisBrowserApi]::TitleOf($windowHandle)
+    new_tab = $newTab
     url = $url
 } | ConvertTo-Json -Compress
 """
@@ -378,9 +390,11 @@ def _title_matches(title: str, tokens: Sequence[str]) -> bool:
 # ── PowerShell bridges (each one is a fixed script) ─────────────────────
 
 
-def _browse_to_window(url: str, title: str, host: str, *, timeout: float) -> dict[str, Any]:
+def _browse_to_window(
+    url: str, title: str, host: str, *, timeout: float, new_tab: bool = False
+) -> dict[str, Any]:
     """Run the fixed browse script; every user value travels as stdin JSON."""
-    payload = json.dumps({"url": url, "title": title, "host": host})
+    payload = json.dumps({"url": url, "title": title, "host": host, "new_tab": new_tab})
     return run_powershell_json(_BROWSE_SCRIPT, timeout=timeout, stdin_text=payload)
 
 
@@ -484,11 +498,14 @@ class BrowseTo(Tool):
             )
 
         title = str(args.get("title") or "").strip()
+        new_tab = _as_bool(args.get("new_tab"), default=False)
         if not _as_bool(args.get("reuse"), default=True):
             return self._launch(url, host, start)
 
         try:
-            data = _browse_to_window(url, title, host, timeout=self.definition.timeout_s)
+            data = _browse_to_window(
+                url, title, host, timeout=self.definition.timeout_s, new_tab=new_tab
+            )
         except _BRIDGE_ERRORS:
             return _build(
                 tool_id,
@@ -513,7 +530,7 @@ class BrowseTo(Tool):
                 message="I could not send that address to the browser.",
             )
 
-        return self._finish(url, host, data, start)
+        return self._finish(url, host, data, start, new_tab=new_tab)
 
     def _launch(self, url: str, host: str, start: float) -> ToolResult:
         label = _display_host(host)
@@ -547,7 +564,13 @@ class BrowseTo(Tool):
         )
 
     def _finish(
-        self, url: str, host: str, data: dict[str, Any], start: float
+        self,
+        url: str,
+        host: str,
+        data: dict[str, Any],
+        start: float,
+        *,
+        new_tab: bool = False,
     ) -> ToolResult:
         label = _display_host(host)
         seen = _await_title(url)
@@ -557,6 +580,7 @@ class BrowseTo(Tool):
             "hostname": host,
             "browser": str(data.get("browser") or ""),
             "reused": True,
+            "new_tab": bool(data.get("new_tab", new_tab)),
             "window_title": seen or fallback_title,
             "verified": seen is not None,
         }
@@ -572,12 +596,13 @@ class BrowseTo(Tool):
                 ),
                 result=result,
             )
+        where = "in a new tab" if result["new_tab"] else "in the window you already had open"
         return _build(
             self.definition.id,
             start=start,
             ok=True,
             verdict="done",
-            message=f"Searched {label} in the window you already had open.",
+            message=f"Searched {label} {where}.",
             result=result,
         )
 
@@ -617,6 +642,15 @@ def register(registry: ToolRegistry) -> None:
                             "description": (
                                 "Reuse the open browser window (default). Pass false to "
                                 "open the address in a new window."
+                            ),
+                        },
+                        "new_tab": {
+                            "type": "boolean",
+                            "default": False,
+                            "description": (
+                                "Open the address in a NEW tab of that window instead of "
+                                "replacing the page in the current tab. Use it whenever the "
+                                "user says 'in a new tab'."
                             ),
                         },
                     },

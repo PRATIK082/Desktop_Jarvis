@@ -17,6 +17,7 @@ import jarvis.tools.win.windows as windows_mod
 from jarvis.tools.registry import RiskLevel, ToolRegistry
 
 _LIST_TIMEOUT_S = 20.0
+_SECOND_OCCURRENCE = 2
 
 
 def _registry() -> ToolRegistry:
@@ -331,3 +332,136 @@ def test_a_window_moves_to_the_other_screen_without_naming_it(
     # -2 is "the other screen" and must reach the script, not be rejected as a
     # negative monitor number.
     assert payload["monitor"] == windows_mod._MONITOR_OTHER
+
+
+def test_process_selector_finds_a_window_by_process_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Edge's title says "Wikipedia", not "browser": the process is the selector."""
+    monkeypatch.setattr(windows_mod, "_IS_WINDOWS", True)
+    reply = {
+        "found": True,
+        "title": "Indian cricket - Wikipedia - Microsoft Edge",
+        "action": "minimize",
+        "monitor": 1,
+        "before": _rect(1920, 0, 1280, 1040),
+        "expected": None,
+        "after": _rect(1920, 0, 1280, 1040),
+        "applied": True,
+        "maximized": False,
+        "minimized": True,
+        "error": "",
+        "matched": 1,
+        "candidates": ["Indian cricket - Wikipedia - Microsoft Edge"],
+    }
+    calls = _capture_json(monkeypatch, reply)
+
+    result = _registry().execute("arrange_window", {"action": "minimize", "process": "msedge"})
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["window_title"] == "Indian cricket - Wikipedia - Microsoft Edge"
+    assert result.result["process"] == "msedge"
+    assert len(calls) == 1
+    assert "msedge" not in calls[0]["script"].lower()
+    payload = json.loads(calls[0]["stdin"] or "{}")
+    assert payload["title"] == ""
+    assert payload["process"] == "msedge"
+    assert "occurrence" not in payload
+    assert "monitor_from" not in payload
+
+
+def test_occurrence_is_forwarded_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(windows_mod, "_IS_WINDOWS", True)
+    reply = {
+        "found": True,
+        "title": "Second Edge window",
+        "action": "minimize",
+        "monitor": 0,
+        "before": _rect(0, 0, 800, 600),
+        "expected": None,
+        "after": _rect(0, 0, 800, 600),
+        "applied": True,
+        "maximized": False,
+        "minimized": True,
+        "error": "",
+    }
+    calls = _capture_json(monkeypatch, reply)
+
+    result = _registry().execute(
+        "arrange_window", {"action": "minimize", "process": "msedge", "occurrence": 2}
+    )
+
+    assert result.ok is True
+    payload = json.loads(calls[0]["stdin"] or "{}")
+    assert payload["occurrence"] == _SECOND_OCCURRENCE
+
+
+def test_monitor_from_is_forwarded_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(windows_mod, "_IS_WINDOWS", True)
+    reply = {
+        "found": True,
+        "title": "Indian cricket - Wikipedia - Microsoft Edge",
+        "action": "minimize",
+        "monitor": 0,
+        "before": _rect(1920, 0, 1280, 1040),
+        "expected": None,
+        "after": _rect(1920, 0, 1280, 1040),
+        "applied": True,
+        "maximized": False,
+        "minimized": True,
+        "error": "",
+    }
+    calls = _capture_json(monkeypatch, reply)
+
+    result = _registry().execute(
+        "arrange_window",
+        {"action": "minimize", "process": "msedge", "monitor_from": 1},
+    )
+
+    assert result.ok is True
+    assert result.result["monitor_from"] == 1
+    payload = json.loads(calls[0]["stdin"] or "{}")
+    assert payload["monitor_from"] == 1
+
+
+def test_no_match_names_the_process_and_monitor(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(windows_mod, "_IS_WINDOWS", True)
+    _capture_json(
+        monkeypatch,
+        {"found": False, "matched": 0, "candidates": ["Notes - Notepad"]},
+    )
+
+    result = _registry().execute(
+        "arrange_window",
+        {"action": "minimize", "process": "msedge", "monitor_from": 2},
+    )
+
+    assert result.ok is False
+    assert result.verdict == "failed"
+    assert result.error_code == "window_not_found"
+    assert result.message == "I could not find a msedge window on monitor 2."
+    assert result.result["matched"] == 0
+    assert result.result["candidates"] == ["Notes - Notepad"]
+
+
+def test_arrange_window_schema_declares_the_three_optional_selectors() -> None:
+    definitions = {definition.id: definition for definition in _registry().list_tools()}
+    schema = definitions["arrange_window"].input_schema
+    properties = schema["properties"]
+
+    assert schema["required"] == ["action"]
+    assert schema["additionalProperties"] is False
+    assert properties["process"]["type"] == "string"
+    assert properties["occurrence"]["type"] == "integer"
+    assert properties["occurrence"]["minimum"] == 1
+    assert properties["monitor_from"]["type"] == "integer"
+    assert properties["monitor_from"]["minimum"] == 0
+    assert set(properties) == {
+        "title",
+        "process",
+        "occurrence",
+        "monitor_from",
+        "action",
+        "monitor",
+    }

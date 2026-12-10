@@ -48,9 +48,17 @@ class _FakeBridge:
         }
         self.titles: list[str] = ["YouTube - Google Chrome"]
 
-    def browse(self, url: str, title: str, host: str, *, timeout: float) -> dict[str, Any]:
+    def browse(
+        self, url: str, title: str, host: str, *, timeout: float, new_tab: bool = False
+    ) -> dict[str, Any]:
         self.browse_calls.append(
-            {"url": url, "title": title, "host": host, "timeout": timeout}
+            {
+                "url": url,
+                "title": title,
+                "host": host,
+                "timeout": timeout,
+                "new_tab": new_tab,
+            }
         )
         return dict(self.browse_reply)
 
@@ -140,7 +148,12 @@ def test_the_address_travels_on_stdin_not_in_the_script(
     assert len(seen) == 1
     assert seen[0]["timeout"] == _TOOL_TIMEOUT_S
     payload = json.loads(seen[0]["stdin"] or "{}")
-    assert payload == {"url": _URL, "title": "YouTube", "host": "www.youtube.com"}
+    assert payload == {
+        "url": _URL,
+        "title": "YouTube",
+        "host": "www.youtube.com",
+        "new_tab": False,
+    }
     # The fixed script never carries the address or the search term itself.
     script = browser_mod._BROWSE_SCRIPT.lower()
     assert _URL.lower() not in script

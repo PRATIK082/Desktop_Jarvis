@@ -20,6 +20,10 @@ from jarvis.orchestration.orchestrator import (
 )
 from jarvis.tools.registry import MAX_NEWS_ITEMS_REQUEST, ToolResult
 
+# Values the planner must produce verbatim.
+_SECOND_ITEM = 2
+_OTHER_SCREEN = -2
+
 
 def _ok(result: dict[str, Any]) -> ToolResult:
     return ToolResult(tool_id="t", ok=True, result=result)
@@ -41,9 +45,7 @@ def _ok(result: dict[str, Any]) -> ToolResult:
         ("go to the internet", "open_web_browser"),
     ],
 )
-def test_unambiguous_requests_map_to_their_single_tool(
-    utterance: str, tool_id: str
-) -> None:
+def test_unambiguous_requests_map_to_their_single_tool(utterance: str, tool_id: str) -> None:
     intent = plan_direct_intent(utterance)
     assert intent is not None
     assert intent.tool_id == tool_id
@@ -99,7 +101,6 @@ def test_news_about_america_without_market_words_is_world_news() -> None:
     assert intent.args == {"category": "world", "limit": 5}
 
 
-
 def test_news_defaults_to_eight_headlines() -> None:
     intent = plan_direct_intent("tell me the news")
     assert intent is not None
@@ -138,9 +139,7 @@ def test_news_result_is_spoken_as_numbered_headlines() -> None:
 
 def test_datetime_result_is_spoken_in_words() -> None:
     intent = DirectIntent("get_current_datetime")
-    spoken = format_direct_result(
-        intent, _ok({"local_iso": "2026-12-09T18:33:01+05:30"})
-    )
+    spoken = format_direct_result(intent, _ok({"local_iso": "2026-12-09T18:33:01+05:30"}))
     assert spoken == "It is Wednesday 9 December 2026, 18:33."
 
 
@@ -153,8 +152,7 @@ def test_network_result_reports_connection_and_signal() -> None:
         == "You are connected to Airtel with 78% signal."
     )
     assert (
-        format_direct_result(intent, _ok({"connected": False}))
-        == "You are not connected to Wi-Fi."
+        format_direct_result(intent, _ok({"connected": False})) == "You are not connected to Wi-Fi."
     )
 
 
@@ -340,8 +338,7 @@ def test_a_named_site_search_opens_the_site_instead_of_the_news_tool() -> None:
     # second search replaces the page instead of opening another YouTube.
     assert search.tool_id == "browse_to"
     assert search.args["url"] == (
-        "https://www.youtube.com/results?search_query="
-        "Indian+news+about+the+delimitation+bill"
+        "https://www.youtube.com/results?search_query=Indian+news+about+the+delimitation+bill"
     )
 
     plain = plan_direct_intent("google how to bake bread")
@@ -439,9 +436,7 @@ def test_a_search_query_is_never_split_in_half() -> None:
         "open youtube and search me the Indian news about the delimitation bill"
     )
     assert [step.tool_id for step in steps] == ["browse_to"]
-    assert steps[0].args["url"].endswith(
-        "search_query=Indian+news+about+the+delimitation+bill"
-    )
+    assert steps[0].args["url"].endswith("search_query=Indian+news+about+the+delimitation+bill")
 
 
 def test_a_sheet_with_its_columns_stays_one_action() -> None:
@@ -463,3 +458,116 @@ def test_two_system_actions_chain_in_order() -> None:
 def test_plain_conversation_plans_nothing() -> None:
     assert plan_intent_sequence("tell me a joke") == []
     assert plan_intent_sequence("") == []
+
+
+def test_a_new_tab_request_is_honoured_and_keeps_the_page() -> None:
+    """A second search in the same tab threw away the page being read."""
+    intent = plan_direct_intent("open a new tab and search about Indian cricket in Wikipedia")
+    assert intent is not None
+    assert intent.tool_id == "browse_to"
+    assert intent.args["new_tab"] is True
+    assert intent.args["url"] == "https://en.wikipedia.org/w/index.php?search=Indian+cricket"
+
+
+def test_pointing_at_a_result_clicks_it_instead_of_searching_again() -> None:
+    """The live complaint: "in that ... open Indian Cricket second one" re-searched."""
+    intent = plan_direct_intent(
+        "here in a page I see multiple search in that can you open Indian Cricket second one led"
+    )
+    assert intent is not None
+    assert intent.tool_id == "click_element"
+    assert intent.args["index"] == _SECOND_ITEM
+    assert "cricket" in intent.args["name"]
+
+
+def test_clicking_an_unnamed_position_still_works() -> None:
+    intent = plan_direct_intent("open the second result")
+    assert intent is not None
+    assert intent.tool_id == "click_element"
+    assert intent.args == {"index": _SECOND_ITEM}
+
+
+def test_menu_items_are_clicked_by_name() -> None:
+    tab = plan_direct_intent("go to the file tab")
+    assert tab is not None
+    assert tab.tool_id == "click_element"
+    assert tab.args["name"] == "file"
+
+    # A named menu item that has no accelerator is still clicked.
+    edit = plan_direct_intent("click the edit menu")
+    assert edit is not None
+    assert edit.tool_id == "click_element"
+    assert edit.args["name"] == "edit menu"
+
+    # "Save As" does have one, so the keystroke wins over hunting the menu.
+    save_as = plan_direct_intent("click save as")
+    assert save_as is not None
+    assert save_as.tool_id == "press_keys"
+    assert save_as.args["keys"] == "ctrl+shift+s"
+
+
+def test_a_browser_window_is_targeted_by_process_not_by_title() -> None:
+    """ "Minimize the browser" failed with "I could not find a window called browser"."""
+    minimize = plan_direct_intent(
+        "minimize the second web browser that is opened on second monitor"
+    )
+    assert minimize is not None
+    assert minimize.tool_id == "arrange_window"
+    assert minimize.args["action"] == "minimize"
+    assert minimize.args["title"] == ""
+    assert minimize.args["monitor_from"] == 1
+
+    move = plan_direct_intent("move this current web browser to other monitor")
+    assert move is not None
+    assert move.tool_id == "arrange_window"
+    assert move.args["action"] == "monitor"
+    assert move.args["monitor"] == _OTHER_SCREEN
+    assert move.args["title"] == ""
+
+
+def test_a_known_site_opens_as_a_page_not_a_missing_program() -> None:
+    """YouTube is a website; launching a program called YouTube always failed."""
+    youtube = plan_direct_intent("open youtube")
+    assert youtube is not None
+    assert youtube.tool_id == "browse_to"
+    assert youtube.args["url"] == "https://www.youtube.com"
+
+    mail = plan_direct_intent("open gmail")
+    assert mail is not None
+    assert mail.args["url"] == "https://mail.google.com"
+
+    calendar = plan_direct_intent("open the calendar")
+    assert calendar is not None
+    assert calendar.args["url"] == "https://calendar.google.com"
+
+    # An installed program of the same name still wins.
+    outlook = plan_direct_intent("open outlook")
+    assert outlook is not None
+    assert outlook.tool_id == "open_application"
+
+    assert plan_direct_intent("how do I open gmail") is None
+
+
+def test_everyday_shortcuts_are_pressed_without_hunting_for_a_menu() -> None:
+    """Menu paths typed by hand are slow and brittle; the accelerator is neither."""
+    expected = {
+        "save as": "ctrl+shift+s",
+        "save the document": "ctrl+s",
+        "undo that": "ctrl+z",
+        "select all": "ctrl+a",
+        "close the tab": "ctrl+w",
+        "refresh the page": "f5",
+    }
+    for utterance, keys in expected.items():
+        intent = plan_direct_intent(utterance)
+        assert intent is not None, utterance
+        assert intent.tool_id == "press_keys", utterance
+        assert intent.args["keys"] == keys, utterance
+
+
+def test_file_operations_are_not_mistaken_for_shortcuts() -> None:
+    """Ctrl+C must not swallow a copy that names a destination folder."""
+    copy_to_disk = plan_direct_intent(r"copy the report to D:\Archive")
+    assert copy_to_disk is None or copy_to_disk.tool_id != "press_keys"
+
+    assert plan_direct_intent("how do I save a file") is None

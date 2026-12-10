@@ -938,42 +938,71 @@ _SNAP_RIGHT_REQUEST = re.compile(
 )
 
 
-def _window_intent(text: str) -> DirectIntent | None:  # noqa: PLR0911
+# A spoken browser name is a PROCESS, not a window title: no Edge window is
+# called "browser" (it reads "Wikipedia - Microsoft Edge"), so matching the
+# title is why "minimize the second web browser" always failed.
+_BROWSER_PROCESS: dict[str, str] = {
+    "web browser": "",
+    "browser": "",
+    "google chrome": "chrome",
+    "chrome": "chrome",
+    "edge": "msedge",
+    "firefox": "firefox",
+    "brave": "brave",
+    "opera": "opera",
+}
+
+
+def _window_target(text: str) -> dict[str, Any]:
+    """Which window the sentence is about: a process for browsers, else a title."""
+    lower = text.lower()
+    for word in sorted(_BROWSER_PROCESS, key=len, reverse=True):
+        if re.search(rf"\b{re.escape(word)}\b", lower):
+            process = _BROWSER_PROCESS[word]
+            return {"title": "", "process": process} if process else {"title": ""}
+    app = _named_app(text)
+    return {"title": app or ""}
+
+
+def _window_intent(text: str) -> DirectIntent | None:  # noqa: PLR0911, PLR0912
     """Arrange the window the user means, even when they never name it."""
     if _QUESTION_LEAD.match(text):
         return None
-    title = _named_app(text) or ""
+    target = _window_target(text)
     # A screen move needs a movement verb ("move this to the other screen"),
     # while maximize/minimize/snap are verbs on their own ("maximize this").
     if _WINDOW_VERB.search(text):
         if _OTHER_SCREEN.search(text):
-            return DirectIntent(
-                "arrange_window", {"action": "monitor", "title": title, "monitor": -2}
-            )
+            return DirectIntent("arrange_window", {"action": "monitor", "monitor": -2, **target})
         ordinal = _ORDINAL_SCREEN.search(text)
         if ordinal:
             index = _SCREEN_ORDINALS.get(ordinal.group(1).lower(), 1)
-            return DirectIntent(
-                "arrange_window", {"action": "monitor", "title": title, "monitor": index}
-            )
+            return DirectIntent("arrange_window", {"action": "monitor", "monitor": index, **target})
         numbered = _NUMBERED_SCREEN.search(text)
         if numbered:
             index = max(int(numbered.group(1)) - 1, 0)
-            return DirectIntent(
-                "arrange_window", {"action": "monitor", "title": title, "monitor": index}
-            )
+            return DirectIntent("arrange_window", {"action": "monitor", "monitor": index, **target})
+    else:
+        # "minimize the browser on the second monitor" names WHERE it is, not
+        # where it should go, so the monitor becomes a selector instead.
+        ordinal = _ORDINAL_SCREEN.search(text)
+        numbered = _NUMBERED_SCREEN.search(text)
+        if ordinal:
+            target["monitor_from"] = _SCREEN_ORDINALS.get(ordinal.group(1).lower(), 1)
+        elif numbered:
+            target["monitor_from"] = max(int(numbered.group(1)) - 1, 0)
     if _MAXIMIZE_REQUEST.search(text):
-        return DirectIntent("arrange_window", {"action": "maximize", "title": title})
+        return DirectIntent("arrange_window", {"action": "maximize", **target})
     if _MINIMIZE_REQUEST.search(text):
-        return DirectIntent("arrange_window", {"action": "minimize", "title": title})
+        return DirectIntent("arrange_window", {"action": "minimize", **target})
     if _RESTORE_REQUEST.search(text):
-        return DirectIntent("arrange_window", {"action": "restore", "title": title})
+        return DirectIntent("arrange_window", {"action": "restore", **target})
     if _CENTER_REQUEST.search(text):
-        return DirectIntent("arrange_window", {"action": "center", "title": title})
+        return DirectIntent("arrange_window", {"action": "center", **target})
     if _SNAP_LEFT_REQUEST.search(text):
-        return DirectIntent("arrange_window", {"action": "left", "title": title})
+        return DirectIntent("arrange_window", {"action": "left", **target})
     if _SNAP_RIGHT_REQUEST.search(text):
-        return DirectIntent("arrange_window", {"action": "right", "title": title})
+        return DirectIntent("arrange_window", {"action": "right", **target})
     return None
 
 
@@ -1000,6 +1029,13 @@ _SEARCH_URLS: dict[str, str] = {
 _SEARCH_FILLER = re.compile(
     r"^(?:me|for|about|the|a|an|please|and|to|on|in)\b[\s,]*",
     re.IGNORECASE,
+)
+# "search about Indian cricket in Wikipedia" leaves "in" behind once the site
+# name is cut out, so trailing filler goes too.
+_SEARCH_TAIL_FILLER = re.compile(r"[\s,]*\b(?:in|on|at|for|about|and|the|of)\b$", re.IGNORECASE)
+# "open a new tab and search ..." must keep the page the user is reading.
+_NEW_TAB_HINT = re.compile(
+    r"\b(?:new|another|separate|different)\s+tab\b|\bin\s+a\s+new\s+tab\b", re.IGNORECASE
 )
 
 # "How many apps and windows are open" is a question about this machine, so it
@@ -1031,6 +1067,11 @@ def _browser_search_intent(user_input: str) -> DirectIntent | None:
     verb = _SEARCH_VERB.search(text)
     if not verb:
         return None
+    if _ORDINAL_TOKEN.search(text) and _RESULT_NOUN.search(text) and _PICK_VERB.search(text):
+        # "in that search open Indian Cricket second one" points at a result on
+        # the page already open; searching again is the opposite of what was
+        # asked, so the click intent gets it.
+        return None
     site_match = _SEARCH_SITE.search(text)
     if not site_match and _NEWS_KEYWORD.search(text):
         # "search the news" is a news request, not a web search.
@@ -1048,13 +1089,22 @@ def _browser_search_intent(user_input: str) -> DirectIntent | None:
         if stripped == query:
             break
         query = stripped
+    for _ in range(3):
+        trimmed = _SEARCH_TAIL_FILLER.sub("", query).strip()
+        if trimmed == query:
+            break
+        query = trimmed
     if not query:
         return None
     template = _SEARCH_URLS.get(site, _SEARCH_URLS["google"])
+    args: dict[str, Any] = {"url": template.format(query=quote_plus(query))}
+    if _NEW_TAB_HINT.search(text):
+        # "open a new tab and search ..." keeps the page being read.
+        args["new_tab"] = True
     # browse_to reuses the browser window the user already has open, so a
     # second search replaces the page in that window instead of opening
     # another YouTube and leaving the first one behind.
-    return DirectIntent("browse_to", {"url": template.format(query=quote_plus(query))})
+    return DirectIntent("browse_to", args)
 
 
 def _desktop_inventory_intent(text: str) -> DirectIntent | None:
@@ -1062,6 +1112,99 @@ def _desktop_inventory_intent(text: str) -> DirectIntent | None:
     if _DESKTOP_INVENTORY.search(text):
         return DirectIntent("list_windows")
     return None
+
+
+# Clicking is the other half of browsing: "open the second result", "click
+# Indian Cricket", "go to the File tab". Keyboard emulation cannot do that, so
+# these go to the UI Automation tool, which works in browsers, Office, editors
+# and any other program that exposes its controls to Windows.
+_CLICK_VERB = re.compile(r"\b(?:click|press|tap|select|choose|hit)\b", re.IGNORECASE)
+_ORDINAL_TOKEN = re.compile(
+    r"\b(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th"
+    r"|seventh|7th|eighth|8th|ninth|9th|tenth|10th)\b",
+    re.IGNORECASE,
+)
+_ORDINAL_VALUES: dict[str, int] = {
+    "first": 1,
+    "1st": 1,
+    "second": 2,
+    "2nd": 2,
+    "third": 3,
+    "3rd": 3,
+    "fourth": 4,
+    "4th": 4,
+    "fifth": 5,
+    "5th": 5,
+    "sixth": 6,
+    "6th": 6,
+    "seventh": 7,
+    "7th": 7,
+    "eighth": 8,
+    "8th": 8,
+    "ninth": 9,
+    "9th": 9,
+    "tenth": 10,
+    "10th": 10,
+}
+_RESULT_NOUN = re.compile(
+    r"\b(?:result|link|item|entry|video|article|story|option|match|row|one)\b",
+    re.IGNORECASE,
+)
+_PICK_VERB = re.compile(r"\b(?:open|click|select|play|choose|go\s+to)\b", re.IGNORECASE)
+_GO_TO_TARGET = re.compile(
+    r"\bgo\s+to\s+(?:the\s+)?([a-z0-9 &'\-]{2,40}?)\s+(?:tab|menu|button|option|section|panel)\b",
+    re.IGNORECASE,
+)
+_CLICK_TARGET = re.compile(
+    r"\b(?:click|press|tap|select|choose|hit)\s+(?:on\s+)?(?:the\s+)?([^.,;!?]{2,50})",
+    re.IGNORECASE,
+)
+_CLICK_FILLER = re.compile(r"^(?:on|the|a|an|that|this|it|please|now)\b[\s,]*", re.IGNORECASE)
+_MAX_CLICK_TARGET = 40
+
+
+def _click_intent(text: str) -> DirectIntent | None:  # noqa: PLR0911
+    """Click the item the user points at instead of running a fresh search."""
+    if _QUESTION_LEAD.match(text):
+        return None
+    if _OTHER_SCREEN.search(text) or _ORDINAL_SCREEN.search(text):
+        # A monitor phrase belongs to arrange_window, not to a page item.
+        return None
+    ordinal = _ORDINAL_TOKEN.search(text)
+    if ordinal and _RESULT_NOUN.search(text) and _PICK_VERB.search(text):
+        index = _ORDINAL_VALUES.get(ordinal.group(1).lower(), 1)
+        args: dict[str, Any] = {"index": index}
+        named = re.search(
+            rf"\b(?:open|click|select|play|choose)\s+(?:the\s+)?(.+?)\s+{_ORDINAL_TOKEN.pattern}",
+            text,
+            re.IGNORECASE,
+        )
+        if named:
+            candidate = _CLICK_FILLER.sub("", named.group(1).strip(" .,;:'\"-")).strip()
+            if candidate and candidate.lower() not in {"result", "link", "one", "item"}:
+                args["name"] = candidate
+        return DirectIntent("click_element", args)
+    go = _GO_TO_TARGET.search(text)
+    if go:
+        target = _CLICK_FILLER.sub("", go.group(1).strip(" .,;:'\"-")).strip()
+        if target:
+            return DirectIntent("click_element", {"name": target})
+    click = _CLICK_TARGET.search(text)
+    if not click:
+        return None
+    target = click.group(1)
+    for _ in range(3):
+        stripped = _CLICK_FILLER.sub("", target).strip(" .,;:'\"-")
+        if stripped == target:
+            break
+        target = stripped
+    target = target.strip(" .,;:'\"-")
+    if not target or len(target) > _MAX_CLICK_TARGET:
+        return None
+    # "open excel" is a launch and "search youtube" is a browse; neither is a click.
+    if _named_app(target) or _SEARCH_SITE.search(target) or _SEARCH_VERB.search(text):
+        return None
+    return DirectIntent("click_element", {"name": target})
 
 
 _NEW_SESSION_REQUEST = re.compile(
@@ -1163,6 +1306,88 @@ def _office_intent(user_input: str, text: str) -> DirectIntent | None:
     return None
 
 
+# Keyboard shortcuts the desktop uses every day. Walking a menu by voice
+# ("go to File, then Save As") is slower and more brittle than the accelerator
+# the application already ships with, and the keys go to whatever window has
+# focus, which is the one the user is looking at.
+_SHORTCUTS: tuple[tuple[str, str], ...] = (
+    (r"\bsave\s+as\b", "ctrl+shift+s"),
+    (r"\b(?:save|save\s+the\s+(?:file|document|sheet|project))\b", "ctrl+s"),
+    (r"\bundo\b", "ctrl+z"),
+    (r"\bredo\b", "ctrl+y"),
+    (r"\b(?:copy|copy\s+that|copy\s+this)\b", "ctrl+c"),
+    (r"\b(?:paste|paste\s+that|paste\s+this)\b", "ctrl+v"),
+    (r"\b(?:cut|cut\s+that|cut\s+this)\b", "ctrl+x"),
+    (r"\bselect\s+all\b", "ctrl+a"),
+    (r"\bfind\s+(?:in\s+this\s+page|on\s+this\s+page|the\s+word)\b", "ctrl+f"),
+    (r"\b(?:print|print\s+the\s+(?:file|document))\b", "ctrl+p"),
+    (r"\bnew\s+tab\b", "ctrl+t"),
+    (r"\b(?:close|shut)\s+(?:the\s+|this\s+)?tab\b", "ctrl+w"),
+    (r"\b(?:reopen|restore)\s+(?:the\s+)?(?:closed\s+)?tab\b", "ctrl+shift+t"),
+    (r"\b(?:switch|change)\s+(?:the\s+)?(?:window|app|application)\b", "alt+tab"),
+    (r"\brename\s+(?:it|this|that|the\s+(?:file|sheet|tab))\b", "f2"),
+    (r"\brefresh\s+(?:the\s+|this\s+)?(?:page|browser|window)\b", "f5"),
+)
+
+
+def _shortcut_intent(text: str) -> DirectIntent | None:
+    """Map "save as" and friends onto the accelerator the app already has."""
+    if _QUESTION_LEAD.match(text):
+        return None
+    if _WINDOWS_PATH.search(text):
+        # "copy the report to D:\Archive" is a file operation, not Ctrl+C.
+        return None
+    for pattern, keys in _SHORTCUTS:
+        if re.search(pattern, text, re.IGNORECASE):
+            return DirectIntent("press_keys", {"keys": keys})
+    return None
+
+
+# Well-known sites, so "open YouTube" goes to youtube.com instead of hunting
+# the Start Menu for a program that was never installed.
+_SITE_URLS: dict[str, str] = {
+    "youtube": "https://www.youtube.com",
+    "gmail": "https://mail.google.com",
+    "google": "https://www.google.com",
+    "wikipedia": "https://en.wikipedia.org",
+    "google maps": "https://maps.google.com",
+    "maps": "https://maps.google.com",
+    "github": "https://github.com",
+    "linkedin": "https://www.linkedin.com",
+    "reddit": "https://www.reddit.com",
+    "amazon": "https://www.amazon.in",
+    "flipkart": "https://www.flipkart.com",
+    "calendar": "https://calendar.google.com",
+    "drive": "https://drive.google.com",
+    "docs": "https://docs.google.com",
+    "sheets": "https://sheets.google.com",
+    "chatgpt": "https://chatgpt.com",
+    "stack overflow": "https://stackoverflow.com",
+}
+_SITE_VERB = re.compile(
+    r"\b(?:open|launch|start|go\s+to|show\s+me|bring\s+up|take\s+me\s+to)\b",
+    re.IGNORECASE,
+)
+
+
+def _site_intent(user_input: str) -> DirectIntent | None:
+    """Map "open YouTube" to the site, not to a program of that name."""
+    text = user_input or ""
+    if _QUESTION_LEAD.match(text) or not _SITE_VERB.search(text):
+        return None
+    if _named_app(text):
+        # "open outlook" is the installed program; only sites win here.
+        return None
+    lower = text.lower()
+    for name in sorted(_SITE_URLS, key=len, reverse=True):
+        if re.search(rf"\b{re.escape(name)}\b", lower):
+            args: dict[str, Any] = {"url": _SITE_URLS[name]}
+            if _NEW_TAB_HINT.search(text):
+                args["new_tab"] = True
+            return DirectIntent("browse_to", args)
+    return None
+
+
 def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911, PLR0912
     """Map an unambiguous spoken request to its single correct tool.
 
@@ -1195,6 +1420,14 @@ def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
     window_intent = _window_intent(text)
     if window_intent:
         return window_intent
+    # Accelerators first: "select all" and "click save" are the same keystroke
+    # the menu would send, and they do not depend on finding a control.
+    shortcut_intent = _shortcut_intent(user_input or text)
+    if shortcut_intent:
+        return shortcut_intent
+    click_intent = _click_intent(text)
+    if click_intent:
+        return click_intent
     inventory = _desktop_inventory_intent(text)
     if inventory:
         return inventory
@@ -1206,6 +1439,9 @@ def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
     office = _office_intent(user_input, text)
     if office:
         return office
+    site_intent = _site_intent(user_input or text)
+    if site_intent:
+        return site_intent
     app = _requested_app(text)
     if app:
         return DirectIntent("open_application", {"name": app})
@@ -1354,6 +1590,8 @@ def format_direct_result(  # noqa: PLR0911, PLR0912
         "run_coding_agent",
         "open_url",
         "browse_to",
+        "click_element",
+        "list_elements",
     ):
         detail = _humanize_tool_message(result.message)
         return f"{detail}." if detail else "Done."

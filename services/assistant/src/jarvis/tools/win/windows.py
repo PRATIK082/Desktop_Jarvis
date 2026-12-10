@@ -258,23 +258,120 @@ $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $query = [string]$payload.title
 $action = [string]$payload.action
 $monitorIndex = [int]$payload.monitor
+$processQuery = [string]$payload.process
 
-# No title means "the window the user is looking at": a spoken "move this to
-# the other screen" has no name to say, and asking for one made the assistant
-# reply "which window?" instead of moving it.
-if ($query.Length -gt 0) {
-    $handle = [JarvisWindowApi]::FindByTitle($query)
-} else {
-    $handle = [JarvisWindowApi]::FindForeground()
+# occurrence and monitor_from are optional: a missing key must mean "no such
+# filter", not the number zero, so both are read behind a null check.
+$occurrence = 1
+if ($null -ne $payload.occurrence) {
+    $occurrence = [int]$payload.occurrence
 }
+if ($occurrence -lt 1) {
+    $occurrence = 1
+}
+$monitorFrom = -1
+if ($null -ne $payload.monitor_from) {
+    $monitorFrom = [int]$payload.monitor_from
+}
+
+$screens = [System.Windows.Forms.Screen]::AllScreens
+$matched = 0
+$candidates = @()
+
+# No selector at all means "the window the user is looking at": a spoken
+# "move this to the other screen" has no name to say, and asking for one made
+# the assistant reply "which window?" instead of moving it.
+if ($query.Length -eq 0 -and $processQuery.Length -eq 0 -and $monitorFrom -lt 0) {
+    $handle = [JarvisWindowApi]::FindForeground()
+    if ($handle -ne [IntPtr]::Zero) {
+        $matched = 1
+    }
+} else {
+    # EnumWindows visits top-level windows in z-order, most recently active
+    # first, so occurrence 1 is the window the user touched last.
+    $hits = @()
+    $titleNeedle = $query.ToLowerInvariant()
+    $processNeedle = $processQuery.ToLowerInvariant()
+    foreach ($candidate in [JarvisWindowApi]::VisibleWindows()) {
+        $candidateTitle = [JarvisWindowApi]::TitleOf($candidate)
+
+        # A protected process throws on ProcessName; one bad window must not
+        # abort the whole enumeration.
+        $processName = ''
+        try {
+            $processId = [uint32]0
+            [void][JarvisWindowApi]::GetWindowThreadProcessId($candidate, [ref]$processId)
+            if ($processId -gt 0) {
+                $candidateProcess = [System.Diagnostics.Process]::GetProcessById([int]$processId)
+                $processName = $candidateProcess.ProcessName
+            }
+        } catch {
+            $processName = ''
+        }
+
+        $candidateMonitor = -1
+        try {
+            $screen = [System.Windows.Forms.Screen]::FromHandle($candidate)
+            for ($i = 0; $i -lt $screens.Count; $i++) {
+                if ($screens[$i].DeviceName -eq $screen.DeviceName) {
+                    $candidateMonitor = $i
+                    break
+                }
+            }
+        } catch {
+            $candidateMonitor = -1
+        }
+
+        if ($query.Length -gt 0) {
+            if (-not $candidateTitle.ToLowerInvariant().Contains($titleNeedle)) {
+                continue
+            }
+        }
+        if ($processQuery.Length -gt 0) {
+            if (-not $processName.ToLowerInvariant().Contains($processNeedle)) {
+                continue
+            }
+        }
+        if ($monitorFrom -ge 0 -and $candidateMonitor -ne $monitorFrom) {
+            continue
+        }
+        $hits += [ordered]@{
+            handle = $candidate
+            title = $candidateTitle
+            process = $processName
+            monitor = $candidateMonitor
+        }
+    }
+
+    $matched = $hits.Count
+    foreach ($hit in $hits) {
+        if ($candidates.Count -ge 5) {
+            break
+        }
+        $candidates += [string]$hit.title
+    }
+    if ($matched -lt $occurrence) {
+        [ordered]@{
+            found = $false
+            matched = $matched
+            candidates = $candidates
+        } | ConvertTo-Json -Compress -Depth 5
+        return
+    }
+    $handle = [IntPtr]$hits[($occurrence - 1)].handle
+}
+
 if ($handle -eq [IntPtr]::Zero) {
-    [ordered]@{ found = $false } | ConvertTo-Json -Compress -Depth 4
+    [ordered]@{
+        found = $false
+        matched = $matched
+        candidates = $candidates
+    } | ConvertTo-Json -Compress -Depth 5
     return
 }
 
 $before = Get-JarvisRect $handle
 $work = Get-JarvisWorkArea $handle
-$screens = [System.Windows.Forms.Screen]::AllScreens
 $expected = $null
 $applied = $false
 $error = ''
@@ -395,6 +492,8 @@ $after = Get-JarvisRect $handle
     maximized = [bool][JarvisWindowApi]::IsZoomed($handle)
     minimized = [bool][JarvisWindowApi]::IsIconic($handle)
     error = $error
+    matched = $matched
+    candidates = $candidates
 } | ConvertTo-Json -Compress -Depth 5
 """
 )
@@ -458,6 +557,30 @@ def _as_int(value: Any, default: int) -> int:
         return int(value)
     except (TypeError, ValueError):
         return default
+
+
+def _string_list(value: Any) -> list[str]:
+    """Normalize a JSON array-or-string into a list of strings."""
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        return [str(item) for item in value if item is not None]
+    return []
+
+
+def _search_description(title: str, process: str, monitor_from: int | None) -> str:
+    """Name exactly what the user asked to find, for honest failure messages."""
+    if process and title:
+        description = f"a {process} window called {title}"
+    elif process:
+        description = f"a {process} window"
+    elif title:
+        description = f"a window called {title}"
+    else:
+        description = "the active window"
+    if monitor_from is not None:
+        description += f" on monitor {monitor_from}"
+    return description
 
 
 def _read_rect(value: Any) -> dict[str, int] | None:
@@ -568,13 +691,21 @@ class ListMonitors(Tool):
 
 
 class ArrangeWindow(Tool):
-    """Level 2: snap, move or resize the first visible window matching a title."""
+    """Level 2: snap, move or resize a window chosen by title, process or monitor."""
 
-    def execute(self, args: dict[str, Any]) -> ToolResult:  # noqa: PLR0911 - explicit fields
+    def execute(  # noqa: PLR0911, PLR0912, PLR0915 - explicit fields
+        self, args: dict[str, Any]
+    ) -> ToolResult:
         title = str(args.get("title") or "").strip()
         action = str(args.get("action") or "").strip().lower()
         monitor = _as_int(args.get("monitor", 0), 0)
-        label = title or "the active window"
+        process = str(args.get("process") or "").strip()
+        occurrence = _as_int(args.get("occurrence", 1), 1)
+        raw_monitor_from = args.get("monitor_from")
+        monitor_from: int | None = None
+        if raw_monitor_from is not None and raw_monitor_from != "":
+            monitor_from = _as_int(raw_monitor_from, -1)
+        label = _search_description(title, process, monitor_from)
 
         if action not in _ACTIONS:
             choices = ", ".join(_ACTIONS)
@@ -593,11 +724,36 @@ class ArrangeWindow(Tool):
                 message="A monitor number cannot be negative.",
                 verdict="ask",
             )
+        if occurrence < 1:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="invalid_arguments",
+                message="The window number to act on starts at 1.",
+                verdict="ask",
+            )
+        if monitor_from is not None and monitor_from < 0:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="invalid_arguments",
+                message="A monitor number cannot be negative.",
+                verdict="ask",
+            )
         if not _IS_WINDOWS:
             return _unsupported(self.definition.id, "arrange windows")
 
-        # Title is data, never code: it reaches the fixed script as JSON on stdin.
-        payload = json.dumps({"title": title, "action": action, "monitor": monitor})
+        # Selectors are data, never code: they reach the fixed script as JSON
+        # on stdin. Only non-default keys are sent, so a plain title search
+        # keeps the exact same payload as before.
+        options: dict[str, Any] = {"title": title, "action": action, "monitor": monitor}
+        if process:
+            options["process"] = process
+        if occurrence != 1:
+            options["occurrence"] = occurrence
+        if monitor_from is not None:
+            options["monitor_from"] = monitor_from
+        payload = json.dumps(options)
         try:
             data = run_powershell_json(
                 _ARRANGE_SCRIPT,
@@ -622,12 +778,25 @@ class ArrangeWindow(Tool):
             )
 
         if not data.get("found"):
+            matched = _as_int(data.get("matched"), 0)
+            candidates = _string_list(data.get("candidates"))
+            not_found: dict[str, Any] = {
+                "matched": matched,
+                "candidates": candidates,
+                "action": action,
+            }
+            if title:
+                not_found["title"] = title
+            if process:
+                not_found["process"] = process
+            if monitor_from is not None:
+                not_found["monitor_from"] = monitor_from
             return ToolResult(
                 tool_id=self.definition.id,
                 ok=False,
                 error_code="window_not_found",
-                message=f"I could not find a window called {label}.",
-                result={"title": label, "action": action},
+                message=f"I could not find {label}.",
+                result=not_found,
                 verdict="failed",
             )
 
@@ -645,6 +814,10 @@ class ArrangeWindow(Tool):
             "after": after,
             "matched": matched,
         }
+        if process:
+            result["process"] = process
+        if monitor_from is not None:
+            result["monitor_from"] = monitor_from
 
         if data.get("error") == "monitor_out_of_range":
             return ToolResult(
@@ -737,9 +910,11 @@ def register(registry: ToolRegistry) -> None:
                 id="arrange_window",
                 description=(
                     "Arrange a window: maximise, minimise, restore, snap to a half or "
-                    "quarter, centre it, or move it to another monitor. Omit the title to "
-                    "act on the window the user is looking at, which is what 'move this to "
-                    "the other screen' means. The final rectangle is checked after the move."
+                    "quarter, centre it, or move it to another monitor. Select the window "
+                    "with a title fragment, a process name, a source monitor, or an "
+                    "occurrence among matches. Omitting every selector acts on the window "
+                    "the user is looking at, which is what 'move this to the other screen' "
+                    "means. The final rectangle is checked after the move."
                 ),
                 input_schema={
                     "type": "object",
@@ -749,6 +924,33 @@ def register(registry: ToolRegistry) -> None:
                             "description": (
                                 "Substring of the window title (case-insensitive). Leave "
                                 "empty for the window currently in front."
+                            ),
+                        },
+                        "process": {
+                            "type": "string",
+                            "description": (
+                                "Case-insensitive substring of the process image name "
+                                "without extension, e.g. 'msedge', 'chrome', 'firefox', "
+                                "'excel', 'code'. Use this when the title does not name "
+                                "the app."
+                            ),
+                        },
+                        "occurrence": {
+                            "type": "integer",
+                            "minimum": 1,
+                            "default": 1,
+                            "description": (
+                                "Which matching window to act on, 1-based, ordered by "
+                                "z-order (most recently active first)."
+                            ),
+                        },
+                        "monitor_from": {
+                            "type": "integer",
+                            "minimum": 0,
+                            "description": (
+                                "Only consider windows currently sitting on this monitor "
+                                "index (0-based). Use this for 'the browser on the second "
+                                "monitor'."
                             ),
                         },
                         "action": {
