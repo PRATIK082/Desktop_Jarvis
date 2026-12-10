@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import io
+import json
 import math
 import os
 import re
@@ -625,6 +626,264 @@ class OllamaAudioSTT:
         return text
 
 
+# The app's own ASR model: smallest download and the one the user enabled.
+_OPENWHISPR_PREFERRED_MODEL = "openwhispr-ribbon-1"
+
+
+def _unlink_quietly(path: str) -> None:
+    """Remove a temporary clip; a leftover file must never fail a turn."""
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+class OpenWhisprSTT:
+    """STT backed by the OpenWhispr desktop app's local dictation models.
+
+    OpenWhispr runs its own speech-to-text models (Ribbon 1, Whisper,
+    Parakeet, ...) inside the app and exposes them over a loopback HTTP
+    bridge on ``127.0.0.1`` guarded by a bearer token. Using that bridge
+    means the transcription model is the app's — already downloaded,
+    already warmed, and independent of JARVIS's own model downloads.
+
+    The bridge transcribes a *file path* rather than an upload, so every
+    clip is written to a temporary file first. The bridge port changes
+    whenever the app restarts, so the credentials file is re-read when its
+    mtime changes instead of being cached forever.
+    """
+
+    def __init__(
+        self,
+        model_name: str | None = None,
+        bridge_path: str | None = None,
+        timeout_s: float | None = None,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        configured = model_name if model_name is not None else settings.openwhispr_stt_model
+        self.model_name = str(configured or "").strip()
+        self.bridge_path = bridge_path or settings.openwhispr_bridge_path
+        self.timeout_s = timeout_s or settings.openwhispr_stt_timeout_s
+        self._transport = transport
+        self._bridge: tuple[str, str] | None = None
+        self._bridge_stamp: int | None = None
+
+    @property
+    def available(self) -> bool:
+        """Always true: availability is decided per request by the app."""
+        return True
+
+    def _load_bridge(self) -> tuple[str, str] | None:
+        """Return ``(base_url, token)`` from the app's bridge file, or None.
+
+        Cached on the file's mtime so a restart on a new port is picked up
+        on the next call without re-reading the file on every clip.
+        """
+        path = os.path.expanduser(self.bridge_path)
+        try:
+            stamp = os.stat(path).st_mtime_ns
+        except OSError:
+            self._bridge = None
+            self._bridge_stamp = None
+            return None
+        if self._bridge is not None and self._bridge_stamp == stamp:
+            return self._bridge
+        try:
+            with open(path, encoding="utf-8") as handle:
+                payload = json.load(handle)
+            port = int(payload["port"])
+            token = str(payload["token"])
+        except Exception:  # noqa: BLE001 — a malformed file is a missing bridge
+            self._bridge = None
+            self._bridge_stamp = None
+            return None
+        if port <= 0 or not token:
+            return None
+        self._bridge = (f"http://127.0.0.1:{port}", token)
+        self._bridge_stamp = stamp
+        return self._bridge
+
+    def _client(self, base_url: str) -> httpx.AsyncClient:
+        """A short-lived client, so a moved port never sticks in a pool."""
+        return httpx.AsyncClient(
+            base_url=base_url,
+            timeout=self.timeout_s,
+            transport=self._transport,
+        )
+
+    @staticmethod
+    def _headers(token: str) -> dict[str, str]:
+        return {"Authorization": f"Bearer {token}"}
+
+    @staticmethod
+    def _body(path: str, model: str) -> dict[str, str]:
+        body = {"path": path, "model": model}
+        if settings.stt_language:
+            body["language"] = settings.stt_language
+        return body
+
+    async def _resolve_model(self, client: httpx.AsyncClient, headers: dict[str, str]) -> str:
+        """Configured model, else the first downloaded one (Ribbon 1 first)."""
+        if self.model_name:
+            return self.model_name
+        try:
+            resp = await client.get("/v1/transcribe/models", headers=headers)
+            payload = resp.json()
+        except Exception:  # noqa: BLE001 — discovery failure means no model
+            return ""
+        models = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(models, list):
+            return ""
+        downloaded = [
+            str(item.get("model", ""))
+            for item in models
+            if isinstance(item, dict) and item.get("downloaded") and item.get("model")
+        ]
+        if _OPENWHISPR_PREFERRED_MODEL in downloaded:
+            self.model_name = _OPENWHISPR_PREFERRED_MODEL
+        elif downloaded:
+            self.model_name = downloaded[0]
+        return self.model_name
+
+    async def _run_bridge(self, path: str) -> tuple[int, str, str]:
+        """POST one file path to the bridge.
+
+        Returns ``(status, model, body)``; status ``0`` means the request
+        never reached the app, which is not an HTTP failure.
+        """
+        bridge = self._load_bridge()
+        if bridge is None:
+            log_event(
+                "jarvis.audio.providers",
+                "openwhispr_bridge_missing",
+                level="warning",
+                details={"path": os.path.expanduser(self.bridge_path)},
+            )
+            return 0, "", ""
+        base_url, token = bridge
+        headers = self._headers(token)
+        try:
+            async with self._client(base_url) as client:
+                model = await self._resolve_model(client, headers)
+                if not model:
+                    log_event(
+                        "jarvis.audio.providers",
+                        "openwhispr_no_model",
+                        level="warning",
+                        details={
+                            "hint": "download a model in OpenWhispr → Settings → Speech to Text"
+                        },
+                    )
+                    return 0, "", ""
+                resp = await client.post(
+                    "/v1/transcribe",
+                    json=self._body(path, model),
+                    headers=headers,
+                )
+        except Exception as exc:  # noqa: BLE001 — provider failure is non-fatal
+            log_event(
+                "jarvis.audio.providers",
+                "openwhispr_request_failed",
+                level="warning",
+                details={"error": str(exc)},
+            )
+            return 0, "", ""
+        return resp.status_code, model, resp.text
+
+    async def health(self) -> bool:
+        """True when the OpenWhispr bridge answers on its advertised port."""
+        bridge = self._load_bridge()
+        if bridge is None:
+            return False
+        base_url, token = bridge
+        try:
+            async with self._client(base_url) as client:
+                resp = await client.get(
+                    "/v1/health",
+                    headers=self._headers(token),
+                    timeout=3.0,
+                )
+        except Exception:  # noqa: BLE001 — health must never raise
+            return False
+        return resp.status_code == _HTTP_OK
+
+    async def warm_up(self) -> bool:
+        """Load the app's transcription model so the first real clip is fast."""
+        handle, path = tempfile.mkstemp(prefix="jarvis-openwhispr-warmup-", suffix=".wav")
+        try:
+            with os.fdopen(handle, "wb") as sink:
+                sink.write(_WARMUP_WAV)
+            status, _, _ = await self._run_bridge(path)
+        finally:
+            _unlink_quietly(path)
+        return status == _HTTP_OK
+
+    async def transcribe_stream(self, audio_chunks: AsyncIterator[bytes]) -> AsyncIterator[str]:
+        """Buffer streaming chunks and yield one transcript for the utterance."""
+        buffer = [chunk async for chunk in audio_chunks]
+        if not buffer:
+            return
+        text = await self.transcribe_audio(b"".join(buffer))
+        if text.strip():
+            yield text
+
+    async def transcribe_audio(self, audio: bytes, suffix: str = ".webm") -> str:
+        """Transcribe a complete audio blob through the OpenWhispr bridge.
+
+        Returns an empty string on any failure so the caller can fall back
+        to another provider instead of failing the whole turn.
+        """
+        if not audio:
+            return ""
+        handle, path = tempfile.mkstemp(prefix="jarvis-openwhispr-", suffix=suffix or ".webm")
+        try:
+            with os.fdopen(handle, "wb") as sink:
+                sink.write(audio)
+            status, model, body = await self._run_bridge(path)
+        finally:
+            _unlink_quietly(path)
+        if status != _HTTP_OK:
+            # A 400 "not downloaded" means the cached choice is stale; drop it
+            # so the next turn re-discovers whatever the app actually has.
+            stale = status != 0 and "not downloaded" in body.lower()
+            log_event(
+                "jarvis.audio.providers",
+                "openwhispr_model_not_downloaded" if stale else "openwhispr_http_error",
+                level="warning",
+                details={"status": status, "message": body[:200]},
+            )
+            if stale:
+                self.model_name = ""
+            return ""
+        try:
+            payload = json.loads(body)
+        except ValueError:  # malformed body is non-fatal
+            return ""
+        text = ""
+        if isinstance(payload, dict):
+            data = payload.get("data")
+            if isinstance(data, dict):
+                text = str(data.get("text") or "")
+            if not text:
+                text = str(payload.get("text") or "")
+        text = " ".join(text.split()).strip()
+        if _looks_degenerate(text):
+            log_event(
+                "jarvis.audio.providers",
+                "openwhispr_degenerate",
+                level="info",
+                details={"chars": len(text)},
+            )
+            return ""
+        log_event(
+            "jarvis.audio.providers",
+            "openwhispr_transcribed",
+            level="info",
+            details={"chars": len(text), "model": model},
+        )
+        return text
+
+
 class ResilientSTT:
     """Try providers in order; the first non-empty transcript wins.
 
@@ -699,22 +958,26 @@ _WARMUP_WAV = _tone_wav()
 def build_stt(provider: str | None = None) -> Any:
     """Construct the configured STT provider.
 
-    ``auto`` prefers the Ollama audio model (GPU, same server as chat) and
-    falls back to faster-whisper (CPU) so voice keeps working when Ollama is
-    down or the audio model is not pulled.
+    ``auto`` prefers the OpenWhispr desktop app's bridge (its models are
+    already downloaded and warmed by the app), then the Ollama audio model
+    (GPU, same server as chat), then faster-whisper (CPU) so voice keeps
+    working when neither app nor server is available.
     """
     name = (provider or settings.stt_provider or "auto").strip().lower()
     if name == "mock":
         from jarvis.providers.base import MockSTTProvider  # noqa: PLC0415
 
         return MockSTTProvider()
+    openwhispr = OpenWhisprSTT()
+    if name == "openwhispr":
+        return openwhispr
     ollama = OllamaAudioSTT()
     if name == "ollama_audio":
         return ollama
     whisper = FasterWhisperSTT(model_name=settings.stt_model)
     if name == "faster_whisper":
         return whisper
-    return ResilientSTT([ollama, whisper])
+    return ResilientSTT([openwhispr, ollama, whisper])
 
 
 class PiperTTS:

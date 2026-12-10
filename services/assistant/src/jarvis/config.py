@@ -75,8 +75,8 @@ class Settings(BaseSettings):
     stt_provider: str = Field(
         "auto",
         description=(
-            "STT provider: auto (Ollama audio model, then faster-whisper), "
-            "ollama_audio, faster_whisper or mock"
+            "STT provider: auto (OpenWhispr bridge, then Ollama audio model, then "
+            "faster-whisper), openwhispr, ollama_audio, faster_whisper or mock"
         ),
     )
     ollama_audio_model: str = Field(
@@ -85,6 +85,20 @@ class Settings(BaseSettings):
     )
     ollama_audio_timeout_s: float = Field(
         60.0, description="Timeout for one Ollama audio transcription request"
+    )
+    openwhispr_stt_model: str = Field(
+        "",
+        description=(
+            "OpenWhispr transcription model id. Empty = use a model the desktop "
+            "app has downloaded, preferring openwhispr-ribbon-1"
+        ),
+    )
+    openwhispr_stt_timeout_s: float = Field(
+        60.0, description="Timeout for one OpenWhispr bridge transcription request"
+    )
+    openwhispr_bridge_path: str = Field(
+        "~/.openwhispr/cli-bridge.json",
+        description="Credentials file for the OpenWhispr desktop app's loopback bridge",
     )
     stt_model: str = Field(
         "small.en", description="faster-whisper model size (tiny/base/small/medium)"
