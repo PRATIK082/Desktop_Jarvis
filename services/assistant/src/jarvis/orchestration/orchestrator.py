@@ -52,6 +52,7 @@ from jarvis.providers.safety import LLMProviderError, sanitize_untrusted_output
 from jarvis.state import AWAITING_APPROVAL, EXECUTING, IDLE, THINKING
 from jarvis.telemetry.logger import get_logger, log_event
 from jarvis.tools.registry import (
+    ALLOWED_APPLICATIONS,
     MAX_NEWS_ITEMS,
     MAX_NEWS_ITEMS_REQUEST,
     ToolRegistry,
@@ -410,6 +411,11 @@ _OPEN_BROWSER_REQUEST = re.compile(
     r"|\b(?:go|take me) to (?:the )?(?:browser|internet|web)\b",
     re.IGNORECASE,
 )
+# "open Excel", "launch notepad", "bring up task manager". Matching the app name
+# anywhere after the verb keeps it working when speech adds filler ("open excel
+# sheet" arrives from the recogniser as "open excel seat").
+_OPEN_APP_VERB = re.compile(r"\b(?:open|launch|start|run|bring up)\b", re.IGNORECASE)
+_APP_NAMES_BY_LENGTH = tuple(sorted(ALLOWED_APPLICATIONS, key=len, reverse=True))
 _NETWORK_STATUS_INTENT = re.compile(
     r"\b(?:network|wifi|wi-fi|internet)\b[^.]{0,24}"
     r"\b(?:status|state|connected|connection|signal)\b"
@@ -501,6 +507,16 @@ def _requested_news_count(text: str) -> int:
     return max(1, min(requested, MAX_NEWS_ITEMS_REQUEST))
 
 
+def _requested_app(text: str) -> str | None:
+    """Return the allowlisted application named after an open/launch verb."""
+    if not _OPEN_APP_VERB.search(text):
+        return None
+    for name in _APP_NAMES_BY_LENGTH:
+        if re.search(rf"\b{re.escape(name)}\b", text):
+            return name
+    return None
+
+
 def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
     """Map an unambiguous spoken request to its single correct tool.
 
@@ -524,6 +540,9 @@ def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
         return DirectIntent("get_cpu_memory_disk_status")
     if _OPEN_BROWSER_REQUEST.search(text):
         return DirectIntent("open_web_browser")
+    app = _requested_app(text)
+    if app:
+        return DirectIntent("open_application", {"name": app})
     return None
 
 
@@ -579,6 +598,8 @@ def format_direct_result(  # noqa: PLR0911, PLR0912
         if not parts:
             return "I could not read the system load."
         return f"Current load: {', '.join(parts)}."
+    if intent.tool_id == "open_application":
+        return f"Opening {intent.args.get('name', 'the app')}."
     if intent.tool_id == "open_web_browser":
         return "Opening your browser."
     return ""
@@ -973,10 +994,15 @@ class Orchestrator:
             for event in events:
                 yield event
             if should_stop:
-                if proposal_text.strip():
-                    turn.final_response = proposal_text
+                # A text-only "proposal" is still raw model output and is often
+                # a reasoning trace ("The conversation shows that the user is
+                # asking for information about a meeting"), so it goes through
+                # the same guard as a streamed answer.
+                cleaned_proposal = clean_spoken_text(proposal_text)
+                if cleaned_proposal:
+                    turn.final_response = cleaned_proposal
                     return
-                # Empty proposal → fall through to a streamed answer.
+                # Empty or pure scratchpad → fall through to a streamed answer.
                 break
 
         # Final conversational answer: streamed token by token. Also the safety

@@ -17,6 +17,7 @@ import { Badge } from "./components/common/Badge";
 import type { AssistantEvent } from "../../../packages/contracts/src/index.ts";
 import { useAudioLevel } from "./hooks/useAudioLevel";
 import { useLayoutPrefs } from "./hooks/useLayoutPrefs";
+import { isChatCapableModel } from "./models";
 import {
   ACCENT_PRESETS,
   applyAccent,
@@ -371,9 +372,7 @@ export default function App() {
               // (lfm3-audio, lfm3-omni, *-vl) answer with scratchpad text, so
               // picking one made every reply a planning trace.
               const chatModel =
-                names.find(
-                  (n) => !/embed|bge-|nomic|e5-|audio|omni|vl-|-vl/i.test(n),
-                ) ?? names[0];
+                names.find((n) => isChatCapableModel(n)) ?? names[0];
               setSelectedModel(chatModel);
             }
           })
@@ -1118,7 +1117,15 @@ function ModelsScreen() {
           },
           body: JSON.stringify({ model: name }),
         });
-        if (!res.ok) throw new Error(`select HTTP ${res.status}`);
+        if (!res.ok) {
+          // Surface the sidecar's own explanation ("audio models cannot hold a
+          // conversation") instead of a bare "select HTTP 400".
+          const body = (await res.json().catch(() => null)) as {
+            detail?: unknown;
+          } | null;
+          const detail = typeof body?.detail === "string" ? body.detail : "";
+          throw new Error(detail || `select HTTP ${res.status}`);
+        }
         const data = await res.json();
         if (typeof data.selected === "string" && data.selected) {
           setSelectedModel(data.selected);
@@ -1178,6 +1185,7 @@ function ModelsScreen() {
           ) : (
             installedModels.map((name) => {
               const active = name === selectedModel;
+              const chatCapable = isChatCapableModel(name);
               return (
                 <div
                   key={name}
@@ -1190,7 +1198,7 @@ function ModelsScreen() {
                   <span className="truncate">{name}</span>
                   {active ? (
                     <Badge variant="ok">selected</Badge>
-                  ) : (
+                  ) : chatCapable ? (
                     <Button
                       variant="ghost"
                       size="sm"
@@ -1200,6 +1208,9 @@ function ModelsScreen() {
                     >
                       Select
                     </Button>
+                  ) : (
+                    // Selecting one used to fail with a bare "HTTP 400".
+                    <Badge variant="idle">speech/vision only</Badge>
                   )}
                 </div>
               );

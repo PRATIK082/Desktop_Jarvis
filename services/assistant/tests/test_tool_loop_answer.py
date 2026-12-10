@@ -28,6 +28,7 @@ from jarvis.orchestration.orchestrator import (
     Orchestrator,
     TurnRecord,
     clean_spoken_text,
+    plan_direct_intent,
     spoken_tool_success,
 )
 from jarvis.policy.engine import PolicyEngine, RiskLevel
@@ -161,3 +162,77 @@ async def test_resilient_warm_up_falls_through_when_the_first_provider_fails() -
     assert await ResilientSTT([broken, working]).warm_up() is True
     assert broken.warm_calls == 1
     assert working.warm_calls == 1
+
+
+class _ScratchpadThenAnswer:
+    """Model stub that answers a tool category with a reasoning trace."""
+
+    async def list_models(self) -> list[str]:
+        return ["qwen2.5:3b"]
+
+    async def is_model_loaded(self, model: str | None) -> bool:
+        del model
+        return True
+
+    async def chat_structured(self, **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        return {
+            "tool_calls": [],
+            "text": (
+                "The conversation shows that the user is asking to open an "
+                "Excel sheet. I should now attempt to listen again."
+            ),
+        }
+
+    async def chat_stream(self, **kwargs: Any) -> Any:
+        del kwargs
+        yield "I could not find an open Excel window."
+
+
+@pytest.mark.asyncio
+async def test_scratchpad_proposal_falls_through_to_a_real_answer() -> None:
+    """A text-only proposal is model output and must pass the same guard.
+
+    Live evidence: "Open excel seat." was answered with "The conversation shows
+    that you asked to open an Excel sheet. I should now attempt to listen
+    again." spoken aloud, because this path skipped clean_spoken_text.
+    """
+    orchestrator = Orchestrator(
+        ollama=_ScratchpadThenAnswer(), registry=ToolRegistry(), policy=PolicyEngine()
+    )
+    turn = _turn()
+    events = [
+        event
+        async for event in orchestrator._run_loop(  # noqa: SLF001
+            user_input="open excel sheet",
+            category="local_action",
+            context={},
+            request_id="r1",
+            conversation_id="c1",
+            turn=turn,
+            model="qwen2.5:3b",
+        )
+    ]
+    del events
+    assert turn.final_response == "I could not find an open Excel window."
+    assert "conversation shows" not in turn.final_response
+
+
+def test_open_application_is_planned_without_the_model() -> None:
+    """Launching an allowlisted app must not depend on the 3B model proposing it."""
+    for spoken, expected in (
+        ("open excel", "excel"),
+        ("Open excel sheet", "excel"),
+        ("please launch notepad", "notepad"),
+        ("bring up task manager", "task manager"),
+        ("open word", "word"),
+    ):
+        intent = plan_direct_intent(spoken)
+        assert intent is not None, spoken
+        assert intent.tool_id == "open_application"
+        assert intent.args["name"] == expected
+
+
+def test_plain_speech_is_not_mistaken_for_an_app_launch() -> None:
+    assert plan_direct_intent("tell me a joke") is None
+    assert plan_direct_intent("close excel") is None
