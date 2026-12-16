@@ -462,9 +462,9 @@ class FasterWhisperSTT:
 
     def _has_audible_energy(self, samples: Any, duration_s: float) -> bool:
         """False (and logged) when the clip is silence: Whisper hallucinates there."""
-        if _np is None:
+        rms = _rms(samples)
+        if rms is None:
             return True
-        rms = float(_np.sqrt(_np.mean(_np.square(samples))))
         if rms >= _SILENCE_RMS:
             return True
         log_event(
@@ -474,6 +474,17 @@ class FasterWhisperSTT:
             details={"duration_s": round(duration_s, 2), "rms": round(rms, 5)},
         )
         return False
+
+
+def _rms(samples: Any) -> float | None:
+    """Root-mean-square level of a sample sequence, or None when empty."""
+    if _np is not None:
+        return float(_np.sqrt(_np.mean(_np.square(samples))))
+    count = len(samples)
+    if count == 0:
+        return None
+    total = sum(float(sample) * float(sample) for sample in samples)
+    return math.sqrt(total / count)
 
 
 def _looks_degenerate(text: str) -> bool:

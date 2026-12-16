@@ -131,6 +131,7 @@ def test_open_application_does_not_report_unverified_when_it_cannot_look_it_up(
 ) -> None:
     """A shell URI handler (ms-settings:) has no process to poll; the launch is real."""
     registry = build_default_registry()
+    monkeypatch.setattr(registry_module, "_IS_WINDOWS", True)
     monkeypatch.setattr(registry_module.subprocess, "Popen", lambda *a, **k: None)
     result = registry.execute("open_application", {"name": "settings"})
     assert result.ok is True

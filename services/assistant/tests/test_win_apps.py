@@ -49,6 +49,12 @@ STORE_PAYLOAD: dict[str, Any] = {
 # ── fixtures and stubs ──────────────────────────────────────────────────
 
 
+@pytest.fixture(autouse=True)
+def _pretend_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The bridges are stubbed, so the Windows-only paths run on any host."""
+    monkeypatch.setattr(apps_mod, "_is_windows", lambda: True)
+
+
 def _registry() -> ToolRegistry:
     registry = ToolRegistry()
     apps_mod.register(registry)

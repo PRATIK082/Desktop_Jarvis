@@ -25,6 +25,12 @@ _REPEAT_THREE = 3
 _CLICKS_THREE = 3
 
 
+@pytest.fixture(autouse=True)
+def _pretend_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every keystroke and pointer call is faked; run the Windows paths anywhere."""
+    monkeypatch.setattr(input_mod, "_IS_WINDOWS", True)
+
+
 def _registry() -> ToolRegistry:
     registry = ToolRegistry()
     input_mod.register(registry)

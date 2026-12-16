@@ -58,6 +58,12 @@ class _PowerShellRecorder:
         return self._responder(script, payload)
 
 
+@pytest.fixture(autouse=True)
+def _pretend_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every PowerShell and process call is faked; run the Windows paths anywhere."""
+    monkeypatch.setattr(system_mod, "_is_windows", lambda: True)
+
+
 def _registry() -> ToolRegistry:
     registry = ToolRegistry()
     system_mod.register(registry)
