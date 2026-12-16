@@ -19,14 +19,17 @@ class CloudProviderManager:
     ) -> dict[str, object]:
         if provider_id == "openai":
             if base_url is not None:
-                raise ValueError("the OpenAI provider uses its fixed official endpoint")
+                msg = "the OpenAI provider uses its fixed official endpoint"
+                raise ValueError(msg)
             resolved_url = "https://api.openai.com/v1"
         elif provider_id == "openai_compatible":
             if not base_url:
-                raise ValueError("a base URL is required for compatible providers")
+                msg = "a base URL is required for compatible providers"
+                raise ValueError(msg)
             resolved_url = base_url
         else:
-            raise ValueError("provider is not supported by this adapter")
+            msg = "provider is not supported by this adapter"
+            raise ValueError(msg)
 
         provider = OpenAICompatibleProvider(api_key=api_key, base_url=resolved_url)
         previous = self._providers.get(provider_id)

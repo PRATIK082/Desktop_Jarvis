@@ -266,7 +266,7 @@ def _extract_pptx(path: str) -> str:
 
 def _load_pypdf() -> Any:
     try:
-        import pypdf  # noqa: PLC0415 - optional dependency, imported on demand
+        import pypdf  # type: ignore[import-not-found]  # noqa: PLC0415 - optional dependency, imported on demand
     except ImportError:
         return None
     return pypdf

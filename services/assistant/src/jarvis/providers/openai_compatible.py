@@ -12,6 +12,7 @@ import asyncio
 import ipaddress
 import json
 from collections.abc import AsyncIterator
+from typing import Any
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -21,6 +22,17 @@ from jarvis.providers.safety import LLMProviderError
 DEFAULT_TIMEOUT_S = 45.0
 MAX_RETRIES = 2
 MAX_ERROR_BODY_CHARS = 512
+MAX_API_KEY_CHARS = 8192
+MAX_TIMEOUT_S = 600
+MAX_RETRIES_LIMIT = 3
+MAX_MODEL_ID_CHARS = 256
+MIN_TEMPERATURE = -2.0
+MAX_TEMPERATURE = 2.0
+HTTP_BAD_REQUEST = 400
+HTTP_UNAUTHORIZED = 401
+HTTP_FORBIDDEN = 403
+HTTP_TOO_MANY_REQUESTS = 429
+HTTP_SERVER_ERROR = 500
 
 
 class OpenAICompatibleError(LLMProviderError):
@@ -72,6 +84,44 @@ def _value_error(error_code: str) -> InvalidProviderConfig:
     return InvalidProviderConfig(error_code)
 
 
+def _stream_delta(event: object) -> str | None:
+    """Extract the text delta from one decoded stream event, if present."""
+    if not isinstance(event, dict):
+        return None
+    choices = event.get("choices")
+    if not isinstance(choices, list) or not choices:
+        return None
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        return None
+    delta = choice.get("delta")
+    if not isinstance(delta, dict):
+        return None
+    content = delta.get("content")
+    if isinstance(content, str) and content:
+        return content
+    return None
+
+
+async def _sse_deltas(response: httpx.Response) -> AsyncIterator[str]:
+    """Yield text deltas from a Server-Sent Events response line by line."""
+    async for line in response.aiter_lines():
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if not data:
+            continue
+        if data == "[DONE]":
+            return
+        try:
+            event = json.loads(data)
+        except json.JSONDecodeError as exc:
+            raise _provider_error("provider_malformed_response") from exc
+        content = _stream_delta(event)
+        if content is not None:
+            yield content
+
+
 def _validate_base_url(base_url: str) -> str:
     """Require HTTPS, except for explicitly local development endpoints."""
     parsed = urlsplit(base_url)
@@ -96,16 +146,13 @@ def _validate_base_url(base_url: str) -> str:
 
 
 def _error_for_status(status_code: int) -> OpenAICompatibleError:
-    if status_code in {401, 403}:
+    if status_code in {HTTP_UNAUTHORIZED, HTTP_FORBIDDEN}:
         return _provider_error("provider_auth_error")
-    if status_code == 429:
+    if status_code == HTTP_TOO_MANY_REQUESTS:
         return _provider_error("provider_rate_limited")
-    if status_code >= 500:
+    if status_code >= HTTP_SERVER_ERROR:
         return _provider_error("provider_server_error")
-    return _provider_error(
-        f"cloud provider returned HTTP {status_code}",
-        "provider_http_error",
-    )
+    return _provider_error("provider_http_error", status_code)
 
 
 class OpenAICompatibleProvider:
@@ -123,11 +170,11 @@ class OpenAICompatibleProvider:
         max_retries: int = MAX_RETRIES,
         client: httpx.AsyncClient | None = None,
     ) -> None:
-        if not api_key or not api_key.strip() or len(api_key) > 8192:
+        if not api_key or not api_key.strip() or len(api_key) > MAX_API_KEY_CHARS:
             raise _value_error("invalid_api_key")
-        if timeout_s <= 0 or timeout_s > 600:
+        if timeout_s <= 0 or timeout_s > MAX_TIMEOUT_S:
             raise _value_error("invalid_timeout")
-        if max_retries < 0 or max_retries > 3:
+        if max_retries < 0 or max_retries > MAX_RETRIES_LIMIT:
             raise _value_error("invalid_retry_count")
 
         self._api_key = api_key
@@ -146,7 +193,7 @@ class OpenAICompatibleProvider:
         )
         self._active_stream_task: asyncio.Task[object] | None = None
 
-    async def _request(self, method: str, path: str, **kwargs: object) -> httpx.Response:
+    async def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
         """Retry only connection/timeouts; never retry provider HTTP errors."""
         for attempt in range(self.max_retries + 1):
             try:
@@ -158,18 +205,12 @@ class OpenAICompatibleProvider:
                 )
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as exc:
                 if attempt >= self.max_retries:
-                    raise _provider_error(
-                        "cloud provider connection timed out or failed",
-                        "provider_connection_error",
-                    ) from exc
+                    raise _provider_error("provider_connection_error") from exc
                 await asyncio.sleep(0.25 * (2**attempt))
             except httpx.RequestError as exc:
-                raise _provider_error(
-                    "cloud provider request failed",
-                    "provider_connection_error",
-                ) from exc
+                raise _provider_error("provider_connection_error") from exc
             else:
-                if response.status_code >= 400:
+                if response.status_code >= HTTP_BAD_REQUEST:
                     raise _error_for_status(response.status_code)
                 return response
         raise _provider_error("provider_connection_error")
@@ -179,15 +220,9 @@ class OpenAICompatibleProvider:
         try:
             value = response.json()
         except (ValueError, json.JSONDecodeError) as exc:
-            raise _provider_error(
-                "cloud provider returned malformed JSON",
-                "provider_malformed_response",
-            ) from exc
+            raise _provider_error("provider_malformed_response") from exc
         if not isinstance(value, dict):
-            raise _provider_error(
-                "cloud provider returned an unexpected response",
-                "provider_malformed_response",
-            )
+            raise _provider_error("provider_malformed_response")
         return value
 
     async def health_check(self) -> bool:
@@ -203,10 +238,7 @@ class OpenAICompatibleProvider:
         payload = self._json_object(response)
         data = payload.get("data")
         if not isinstance(data, list):
-            raise _provider_error(
-                "cloud provider model list has an unexpected shape",
-                "provider_malformed_response",
-            )
+            raise _provider_error("provider_malformed_response")
         return [
             item["id"]
             for item in data
@@ -214,7 +246,7 @@ class OpenAICompatibleProvider:
         ]
 
     async def show_model(self, model: str) -> dict[str, object]:
-        if not model or len(model) > 256:
+        if not model or len(model) > MAX_MODEL_ID_CHARS:
             raise _value_error("invalid_model")
         response = await self._request("GET", f"/models/{quote(model, safe='')}")
         return self._json_object(response)
@@ -228,7 +260,7 @@ class OpenAICompatibleProvider:
         """Yield text deltas from a Server-Sent Events chat completion."""
         if not model:
             raise _value_error("missing_chat_model")
-        if not -2.0 <= temperature <= 2.0:
+        if not MIN_TEMPERATURE <= temperature <= MAX_TEMPERATURE:
             raise _value_error("invalid_temperature")
 
         payload: dict[str, object] = {
@@ -246,45 +278,16 @@ class OpenAICompatibleProvider:
                 json=payload,
                 timeout=httpx.Timeout(self.timeout_s),
             ) as response:
-                if response.status_code >= 400:
+                if response.status_code >= HTTP_BAD_REQUEST:
                     raise _error_for_status(response.status_code)
-                async for line in response.aiter_lines():
-                    if not line.startswith("data:"):
-                        continue
-                    data = line[5:].strip()
-                    if not data:
-                        continue
-                    if data == "[DONE]":
-                        return
-                    try:
-                        event = json.loads(data)
-                    except json.JSONDecodeError as exc:
-                        raise _provider_error(
-                            "cloud provider sent a malformed stream event",
-                            "provider_malformed_response",
-                        ) from exc
-                    if not isinstance(event, dict):
-                        continue
-                    choices = event.get("choices")
-                    if not isinstance(choices, list) or not choices:
-                        continue
-                    choice = choices[0]
-                    if not isinstance(choice, dict):
-                        continue
-                    delta = choice.get("delta")
-                    if isinstance(delta, dict):
-                        content = delta.get("content")
-                        if isinstance(content, str) and content:
-                            yield content
+                async for content in _sse_deltas(response):
+                    yield content
         except asyncio.CancelledError:
             raise
         except httpx.TimeoutException as exc:
             raise _provider_error("provider_timeout") from exc
         except httpx.RequestError as exc:
-            raise _provider_error(
-                "cloud streaming request failed",
-                "provider_connection_error",
-            ) from exc
+            raise _provider_error("provider_connection_error") from exc
         finally:
             if self._active_stream_task is task:
                 self._active_stream_task = None
@@ -299,7 +302,7 @@ class OpenAICompatibleProvider:
         """Request JSON-object output and parse it without executing model data."""
         if not model:
             raise _value_error("missing_chat_model")
-        if not -2.0 <= temperature <= 2.0:
+        if not MIN_TEMPERATURE <= temperature <= MAX_TEMPERATURE:
             raise _value_error("invalid_temperature")
         structured_messages = [
             *messages,
@@ -325,29 +328,17 @@ class OpenAICompatibleProvider:
         payload = self._json_object(response)
         choices = payload.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise _provider_error(
-                "cloud provider returned no structured completion",
-                "provider_malformed_response",
-            )
+            raise _provider_error("provider_malformed_response")
         message = choices[0].get("message")
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str):
-            raise _provider_error(
-                "cloud provider returned no structured content",
-                "provider_malformed_response",
-            )
+            raise _provider_error("provider_malformed_response")
         try:
             result = json.loads(content)
         except json.JSONDecodeError as exc:
-            raise _provider_error(
-                "cloud provider returned invalid structured JSON",
-                "provider_malformed_response",
-            ) from exc
+            raise _provider_error("provider_malformed_response") from exc
         if not isinstance(result, dict):
-            raise _provider_error(
-                "structured completion must be a JSON object",
-                "provider_malformed_response",
-            )
+            raise _provider_error("provider_malformed_response")
         return result
 
     async def embed(self, text: str, model: str | None = None) -> list[float]:
@@ -361,19 +352,13 @@ class OpenAICompatibleProvider:
         payload = self._json_object(response)
         data = payload.get("data")
         if not isinstance(data, list) or not data or not isinstance(data[0], dict):
-            raise _provider_error(
-                "cloud provider returned no embedding",
-                "provider_malformed_response",
-            )
+            raise _provider_error("provider_malformed_response")
         embedding = data[0].get("embedding")
         if not isinstance(embedding, list) or not all(
             isinstance(value, (int, float)) and not isinstance(value, bool)
             for value in embedding
         ):
-            raise _provider_error(
-                "cloud provider returned an invalid embedding",
-                "provider_malformed_response",
-            )
+            raise _provider_error("provider_malformed_response")
         return [float(value) for value in embedding]
 
     async def cancel_generation(self) -> None:

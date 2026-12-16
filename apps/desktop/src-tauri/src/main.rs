@@ -464,7 +464,11 @@ async fn activate_cloud_provider(
         return Err("a base URL is required for compatible providers".to_string());
     }
 
-    let port = handle.port.lock().unwrap().ok_or_else(|| "sidecar not running".to_string())?;
+    let port = handle
+        .port
+        .lock()
+        .unwrap()
+        .ok_or_else(|| "sidecar not running".to_string())?;
     let internal_token = handle
         .internal_auth_token
         .lock()
