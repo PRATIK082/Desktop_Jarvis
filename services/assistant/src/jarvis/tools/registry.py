@@ -364,7 +364,10 @@ def _enum_windows() -> list[dict[str, Any]]:
 
     user32 = _user32()
     windows: list[dict[str, Any]] = []
-    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    winfunctype: Any = getattr(ctypes, "WINFUNCTYPE", None)
+    if winfunctype is None:
+        return windows
+    enum_proc = winfunctype(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def _callback(hwnd: int, _lparam: int) -> bool:
         if user32.IsWindowVisible(hwnd):
