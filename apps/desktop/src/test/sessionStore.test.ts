@@ -37,7 +37,9 @@ describe("conversation sessions", () => {
 
   it("setActiveConversationId persists the id", () => {
     useAssistantStore.getState().setActiveConversationId("session-42");
-    expect(useAssistantStore.getState().activeConversationId).toBe("session-42");
+    expect(useAssistantStore.getState().activeConversationId).toBe(
+      "session-42",
+    );
     expect(window.localStorage.getItem(SESSION_STORAGE_KEY)).toBe("session-42");
   });
 

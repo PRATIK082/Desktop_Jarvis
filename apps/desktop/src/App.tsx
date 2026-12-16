@@ -939,9 +939,7 @@ function ConversationsScreen() {
   const messages = useAssistantStore((s) => s.messages);
   const streamingText = useAssistantStore((s) => s.streamingText);
   const liveTranscript = useAssistantStore((s) => s.liveTranscript);
-  const activeConversationId = useAssistantStore(
-    (s) => s.activeConversationId,
-  );
+  const activeConversationId = useAssistantStore((s) => s.activeConversationId);
   const conversationSessions = useAssistantStore((s) => s.conversationSessions);
   const conversationsError = useAssistantStore((s) => s.conversationsError);
   const loadConversationSessions = useAssistantStore(

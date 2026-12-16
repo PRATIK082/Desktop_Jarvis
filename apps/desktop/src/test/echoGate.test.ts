@@ -377,9 +377,9 @@ describe("mic button stays steady in continuous mode", () => {
   });
 
   it("goes dark when muted or before permission is granted", () => {
-    expect(micButtonListening({ ...armed, isRecording: false, muted: true })).toBe(
-      false,
-    );
+    expect(
+      micButtonListening({ ...armed, isRecording: false, muted: true }),
+    ).toBe(false);
     expect(
       micButtonListening({
         ...armed,
@@ -437,7 +437,9 @@ describe("hands-free loop can never be parked forever", () => {
 
   it("bounds how many consecutive parks may block a restart", () => {
     expect(handsFreeShouldForceKick(0)).toBe(false);
-    expect(handsFreeShouldForceKick(HANDS_FREE_MAX_PARK_RETRIES - 1)).toBe(false);
+    expect(handsFreeShouldForceKick(HANDS_FREE_MAX_PARK_RETRIES - 1)).toBe(
+      false,
+    );
     expect(handsFreeShouldForceKick(HANDS_FREE_MAX_PARK_RETRIES)).toBe(true);
   });
 });

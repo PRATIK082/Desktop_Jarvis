@@ -65,7 +65,6 @@ export function buildUserInputPayload(
   };
 }
 
-
 /**
  * Authoritative voice-pipeline state. Exactly one value describes what the
  * voice stack is doing; the orb, mic button and audio meter read this instead
@@ -480,8 +479,7 @@ function parseConversationSession(value: unknown): ConversationSession | null {
         ? row.title
         : "Untitled conversation",
     updatedAt: typeof row.updated_at === "string" ? row.updated_at : "",
-    messageCount:
-      typeof row.message_count === "number" ? row.message_count : 0,
+    messageCount: typeof row.message_count === "number" ? row.message_count : 0,
   };
 }
 
