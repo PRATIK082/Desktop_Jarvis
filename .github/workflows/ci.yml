@@ -104,7 +104,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "24"
-          cache: "npm"
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -113,16 +112,18 @@ jobs:
           cache: "pip"
 
       - name: Install Node dependencies
-        run: npm ci --workspaces
+        run: npm install --workspaces --no-audit --no-fund
 
       - name: Install Python dependencies
-        run: pip install -e services/assistant
+        run: |
+          pip install -e services/assistant
+          pip install pip-audit
 
       - name: npm audit
         run: npm audit --workspaces || true
 
       - name: pip audit
-        run: pip audit || true
+        run: pip-audit || true
 
       - name: Review lockfile changes
         run: git diff --exit-code -- package-lock.json services/assistant/requirements.txt || echo "Lockfile changes detected - review before merging"

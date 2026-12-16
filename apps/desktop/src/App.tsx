@@ -17,6 +17,8 @@ import { Badge } from "./components/common/Badge";
 import type { AssistantEvent } from "../../../packages/contracts/src/index.ts";
 import { useAudioLevel } from "./hooks/useAudioLevel";
 import { useLayoutPrefs } from "./hooks/useLayoutPrefs";
+import { isChatCapableModel } from "./models";
+import { splitForSpeech } from "./speech";
 import {
   ACCENT_PRESETS,
   applyAccent,
@@ -24,6 +26,12 @@ import {
   loadAccent,
   type AccentSelection,
 } from "./theme";
+
+// How often the speech watchdog re-checks, and how long the synthesizer may
+// report itself busy without any utterance starting or finishing before the
+// queue is treated as hung. Long enough that a normal sentence never trips it.
+const SPEECH_WATCHDOG_MS = 3000;
+const SPEECH_STALL_CANCEL_MS = 20000;
 
 export default function App() {
   const {
@@ -105,6 +113,17 @@ export default function App() {
   const speechSafetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
+  // Utterances we queued that have not finished yet. The synthesizer briefly
+  // reports speaking=false and pending=false between two queued utterances,
+  // so its own flags cannot be trusted to mean "the reply is over".
+  const ttsPendingRef = useRef(0);
+  // When speech last actually progressed (queued, started or finished). The
+  // stall watchdog measures silence against this, never against the stream:
+  // a news reply streams in a second but takes a minute to speak.
+  const ttsLastActivityRef = useRef(0);
+  // Bumped on every settle so a late onend from a cancelled queue cannot
+  // settle (or un-cancel) a newer reply.
+  const ttsGenerationRef = useRef(0);
 
   // Single place that settles the speech state, so the staging timestamp,
   // buffers and cancel flag stay consistent across every exit path.
@@ -114,6 +133,9 @@ export default function App() {
         clearTimeout(speechSafetyTimerRef.current);
         speechSafetyTimerRef.current = null;
       }
+      ttsGenerationRef.current += 1;
+      ttsPendingRef.current = 0;
+      ttsLastActivityRef.current = 0;
       ttsBufferRef.current = "";
       ttsStreamedRef.current = false;
       setIsSpeaking(false);
@@ -137,6 +159,36 @@ export default function App() {
     settleSpeech(true);
   }, [settleSpeech]);
 
+  // Queue one sentence. Every utterance records its own start and end as
+  // progress, and the reply only settles when the last one finishes.
+  const speakUtterance = useCallback(
+    (sentence: string) => {
+      const generation = ttsGenerationRef.current;
+      const done = () => {
+        if (generation !== ttsGenerationRef.current) return;
+        ttsLastActivityRef.current = Date.now();
+        ttsPendingRef.current = Math.max(0, ttsPendingRef.current - 1);
+        if (ttsPendingRef.current === 0) settleSpeech(false);
+      };
+      try {
+        const utterance = new SpeechSynthesisUtterance(sentence);
+        ttsPendingRef.current += 1;
+        ttsLastActivityRef.current = Date.now();
+        utterance.onstart = () => {
+          if (generation === ttsGenerationRef.current) {
+            ttsLastActivityRef.current = Date.now();
+          }
+        };
+        utterance.onend = done;
+        utterance.onerror = done;
+        window.speechSynthesis.speak(utterance);
+      } catch {
+        settleSpeech(true);
+      }
+    },
+    [settleSpeech],
+  );
+
   const enqueueSpeech = useCallback(
     (text: string) => {
       const clean = text
@@ -145,69 +197,62 @@ export default function App() {
         .trim();
       if (!clean || !speechEnabled || muted || !("speechSynthesis" in window))
         return;
-      try {
-        setIsSpeaking(true);
-        setSpeechSettledAt(0);
-        setSpeechCancelled(false);
-        // TTS owns the voice UI while it is audible; capture states outrank
-        // it, so a full-duplex clip is never hidden by this write.
-        setVoiceState("speaking", "speech");
-        // Remember what JARVIS actually says: the reply-similarity guard uses
-        // it to drop our own voice captured by the mic.
-        setLastSpokenReply(clean);
-        const utterance = new SpeechSynthesisUtterance(clean);
-        const settle = () => {
-          // Only settle once every queued utterance is done; speaking or
-          // pending stays true between sentences of one reply.
-          if (!speechSynthesis.speaking && !speechSynthesis.pending) {
-            settleSpeech(false);
-          }
-        };
-        utterance.onend = settle;
-        utterance.onerror = settle;
-        speechSynthesis.speak(utterance);
-      } catch {
-        settleSpeech(true);
-      }
+      setIsSpeaking(true);
+      setSpeechSettledAt(0);
+      setSpeechCancelled(false);
+      // TTS owns the voice UI while it is audible; capture states outrank
+      // it, so a full-duplex clip is never hidden by this write.
+      setVoiceState("speaking", "speech");
+      // Remember what JARVIS actually says: the reply-similarity guard uses
+      // it to drop our own voice captured by the mic.
+      setLastSpokenReply(clean);
+      // One sentence per utterance: a single long utterance never reports
+      // progress, which is indistinguishable from a hung queue.
+      for (const sentence of splitForSpeech(clean)) speakUtterance(sentence);
     },
     [
       speechEnabled,
       muted,
       setIsSpeaking,
-      settleSpeech,
       setSpeechSettledAt,
       setSpeechCancelled,
       setVoiceState,
       setLastSpokenReply,
+      speakUtterance,
     ],
   );
 
-  // Safety net for stalls: 5s after the last speech activity, release the
-  // speaking flag only if the synthesizer is actually quiet; if the flags
-  // claim busy for another 10s assume the synth hung (Chrome bug on long
-  // utterances) and force-release so hands-free listening can resume.
+  // Watchdog for a hung synthesizer. It never measures the reply by the
+  // stream: a long news answer streams in under a second and then talks for
+  // a minute, and the old timer cancelled it mid-sentence. Only real
+  // inactivity cancels, and only once nothing we queued is still waiting.
   const armSpeechSafety = useCallback(() => {
     if (speechSafetyTimerRef.current) {
       clearTimeout(speechSafetyTimerRef.current);
     }
-    speechSafetyTimerRef.current = setTimeout(() => {
+    const check = () => {
       const synth = window.speechSynthesis;
-      if (!synth || (!synth.speaking && !synth.pending)) {
+      const quiet = !synth || (!synth.speaking && !synth.pending);
+      if (ttsPendingRef.current === 0 && quiet) {
         settleSpeech(false);
         return;
       }
-      speechSafetyTimerRef.current = setTimeout(() => {
-        // Never record over a live synthesizer: cancel the hung queue first,
-        // then settle and explicitly mark the cancel so the echo gate knows
-        // a stuck `speaking` flag is stale.
+      const idleMs = Date.now() - ttsLastActivityRef.current;
+      if (ttsLastActivityRef.current > 0 && idleMs >= SPEECH_STALL_CANCEL_MS) {
+        // Nothing started or finished for this long: the queue is hung.
+        // Cancel it explicitly so the stale `speaking` flag clears, then
+        // settle and mark the cancel so the echo gate knows it was stale.
         try {
-          synth.cancel();
+          synth?.cancel();
         } catch {
           // ignore
         }
         settleSpeech(true);
-      }, 10000);
-    }, 5000);
+        return;
+      }
+      speechSafetyTimerRef.current = setTimeout(check, SPEECH_WATCHDOG_MS);
+    };
+    speechSafetyTimerRef.current = setTimeout(check, SPEECH_WATCHDOG_MS);
   }, [settleSpeech]);
 
   // Feed streamed answer deltas: every completed sentence is spoken at once.
@@ -367,9 +412,11 @@ export default function App() {
             if (preferred && names.includes(preferred)) {
               setSelectedModel(preferred);
             } else if (!selectedModelRef.current && names.length > 0) {
-              // Auto-select: first non-embedding model, else first model.
+              // Auto-select a text chat model. Audio/omni/vision models
+              // (lfm3-audio, lfm3-omni, *-vl) answer with scratchpad text, so
+              // picking one made every reply a planning trace.
               const chatModel =
-                names.find((n) => !/embed|bge-|nomic|e5-/i.test(n)) ?? names[0];
+                names.find((n) => isChatCapableModel(n)) ?? names[0];
               setSelectedModel(chatModel);
             }
           })
@@ -892,9 +939,7 @@ function ConversationsScreen() {
   const messages = useAssistantStore((s) => s.messages);
   const streamingText = useAssistantStore((s) => s.streamingText);
   const liveTranscript = useAssistantStore((s) => s.liveTranscript);
-  const activeConversationId = useAssistantStore(
-    (s) => s.activeConversationId,
-  );
+  const activeConversationId = useAssistantStore((s) => s.activeConversationId);
   const conversationSessions = useAssistantStore((s) => s.conversationSessions);
   const conversationsError = useAssistantStore((s) => s.conversationsError);
   const loadConversationSessions = useAssistantStore(
@@ -1114,7 +1159,15 @@ function ModelsScreen() {
           },
           body: JSON.stringify({ model: name }),
         });
-        if (!res.ok) throw new Error(`select HTTP ${res.status}`);
+        if (!res.ok) {
+          // Surface the sidecar's own explanation ("audio models cannot hold a
+          // conversation") instead of a bare "select HTTP 400".
+          const body = (await res.json().catch(() => null)) as {
+            detail?: unknown;
+          } | null;
+          const detail = typeof body?.detail === "string" ? body.detail : "";
+          throw new Error(detail || `select HTTP ${res.status}`);
+        }
         const data = await res.json();
         if (typeof data.selected === "string" && data.selected) {
           setSelectedModel(data.selected);
@@ -1174,6 +1227,7 @@ function ModelsScreen() {
           ) : (
             installedModels.map((name) => {
               const active = name === selectedModel;
+              const chatCapable = isChatCapableModel(name);
               return (
                 <div
                   key={name}
@@ -1186,7 +1240,7 @@ function ModelsScreen() {
                   <span className="truncate">{name}</span>
                   {active ? (
                     <Badge variant="ok">selected</Badge>
-                  ) : (
+                  ) : chatCapable ? (
                     <Button
                       variant="ghost"
                       size="sm"
@@ -1196,6 +1250,9 @@ function ModelsScreen() {
                     >
                       Select
                     </Button>
+                  ) : (
+                    // Selecting one used to fail with a bare "HTTP 400".
+                    <Badge variant="idle">speech/vision only</Badge>
                   )}
                 </div>
               );

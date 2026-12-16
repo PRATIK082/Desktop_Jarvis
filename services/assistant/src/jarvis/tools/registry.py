@@ -35,7 +35,7 @@ import urllib.request
 import webbrowser
 import xml.etree.ElementTree as ET
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -43,10 +43,23 @@ import psutil  # type: ignore[import-untyped]
 
 from jarvis.policy.engine import RiskLevel
 
-# Workspace root for file tools. Constrained to user-selected workspaces.
-# Defaults to the repository root; operators must point this at a real user
-# workspace before enabling file write tools.
+# Workspace roots for file tools. Constrained to user-selected workspaces:
+# a path is only usable when it lives inside one of these roots, so a spoken
+# "open my project" can never reach the rest of the disk.
 ALLOWED_WORKSPACE = os.path.abspath(os.environ.get("JARVIS_WORKSPACE", os.getcwd()))
+
+
+def _initial_workspace_roots() -> list[str]:
+    """Roots the file tools may touch, from JARVIS_WORKSPACE_ROOTS or the repo."""
+    raw = os.environ.get("JARVIS_WORKSPACE_ROOTS", "")
+    roots = [item.strip() for item in raw.split(os.pathsep) if item.strip()]
+    if not roots:
+        roots = [ALLOWED_WORKSPACE]
+    return [_canonicalize(root) for root in roots]
+
+
+# Mutable at runtime: grant_workspace_access adds a folder after approval.
+_WORKSPACE_ROOTS: list[str] = []
 
 # Application allowlist for open_application (never arbitrary executables).
 ALLOWED_APPLICATIONS: dict[str, str] = {
@@ -97,7 +110,13 @@ _SSID_ALLOWED = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
 NEWS_FEEDS: dict[str, str] = {
     "general": "https://feeds.bbci.co.uk/news/rss.xml",
     "world": "https://feeds.bbci.co.uk/news/world/rss.xml",
-    "india": "https://feeds.bbci.co.uk/news/world/asia/india/rss.xml",
+    # BBC's India feed is world coverage *about* India, written in London.
+    # Indian requests get Google News India, which is Indian outlets.
+    "india": "https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en",
+    "india_business": "https://news.google.com/rss/search?q=business+India&hl=en-IN&gl=IN&ceid=IN:en",
+    # US market coverage from the US edition: "USA share market" must not be
+    # answered with BBC business stories written in London.
+    "us_business": "https://news.google.com/rss/search?q=US+stock+market&hl=en-US&gl=US&ceid=US:en",
     "business": "https://feeds.bbci.co.uk/news/business/rss.xml",
     "technology": "https://feeds.bbci.co.uk/news/technology/rss.xml",
     "science": "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml",
@@ -148,6 +167,10 @@ class ToolDefinition:
     timeout_s: float
     dry_run: bool = False
     audit: bool = True
+    # Family the tool belongs to ("apps", "files", "office", ...). The
+    # orchestrator advertises only the families a sentence points at: with
+    # sixty tools in one prompt a 3B model picks the wrong one every time.
+    group: str = "core"
 
 
 class Tool(ABC):
@@ -176,12 +199,31 @@ def _is_within_workspace(path: str, workspace: str) -> bool:
     return canon == ws or canon.startswith(ws + os.sep)
 
 
-def _validate_path(path: str, workspace: str = ALLOWED_WORKSPACE) -> str:
+def _validate_path(path: str, workspace: str | None = None) -> str:
     """Validate and canonicalize a path; reject traversal/symlink escapes."""
     canon = _canonicalize(path)
-    if not _is_within_workspace(canon, workspace):
+    roots = [_canonicalize(workspace)] if workspace else _workspace_roots()
+    if not any(_is_within_workspace(canon, root) for root in roots):
         _msg = f"path outside allowed workspace: {path}"
         raise ValueError(_msg)
+    return canon
+
+
+def _workspace_roots() -> list[str]:
+    """Every folder the file tools may touch (env roots plus granted ones)."""
+    if not _WORKSPACE_ROOTS:
+        _WORKSPACE_ROOTS.extend(_initial_workspace_roots())
+    return _WORKSPACE_ROOTS
+
+
+def _grant_workspace(path: str) -> str:
+    """Add a real folder to the allowed roots; returns its canonical form."""
+    canon = _canonicalize(path)
+    if not os.path.isdir(canon):
+        _msg = f"not a folder: {path}"
+        raise ValueError(_msg)
+    if canon not in _workspace_roots():
+        _WORKSPACE_ROOTS.append(canon)
     return canon
 
 
@@ -189,6 +231,9 @@ def _validate_path(path: str, workspace: str = ALLOWED_WORKSPACE) -> str:
 
 _IS_WINDOWS = os.name == "nt"
 _NO_WINDOW = 0x08000000 if _IS_WINDOWS else 0  # CREATE_NO_WINDOW
+# Launching a .cmd shim (code, opencode) needs the shell host, but the command
+# itself is always fixed by us: no model-supplied text ever reaches it.
+_COMSPEC = os.environ.get("COMSPEC", "cmd.exe")
 
 
 def _run_powershell(
@@ -319,7 +364,10 @@ def _enum_windows() -> list[dict[str, Any]]:
 
     user32 = _user32()
     windows: list[dict[str, Any]] = []
-    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+    winfunctype: Any = getattr(ctypes, "WINFUNCTYPE", None)
+    if winfunctype is None:
+        return windows
+    enum_proc = winfunctype(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def _callback(hwnd: int, _lparam: int) -> bool:
         if user32.IsWindowVisible(hwnd):
@@ -458,7 +506,13 @@ class ToolRegistry:
         return self._tools.get(tool_id)
 
     def list_tools(self) -> list[ToolDefinition]:
-        return [t.definition for t in self._tools.values()]
+        # The family is resolved here rather than at registration so that the
+        # modules under jarvis.tools.win, which register themselves, are grouped
+        # by the same table as the built-in tools.
+        return [
+            replace(t.definition, group=_TOOL_GROUPS.get(t.definition.id, t.definition.group))
+            for t in self._tools.values()
+        ]
 
     def execute(self, tool_id: str, args: dict[str, Any]) -> ToolResult:
         tool = self._tools.get(tool_id)
@@ -1654,11 +1708,18 @@ class GetTopNews(Tool):
             link = _xml_child_text(element, "link")
             if not link.startswith(("http://", "https://")):
                 link = ""
+            title = _xml_child_text(element, "title")[:200]
+            source = _xml_child_text(element, "source") or default_source
+            # Google News appends " - Publisher" to every title; the publisher
+            # is already in its own element, so speaking it twice is noise.
+            suffix = f" - {source}"
+            if title.endswith(suffix):
+                title = title[: -len(suffix)].strip()
             items.append(
                 {
-                    "title": _xml_child_text(element, "title")[:200],
+                    "title": title,
                     "link": link,
-                    "source": _xml_child_text(element, "source") or default_source,
+                    "source": source,
                     "published": _xml_child_text(element, "pubDate")[:64],
                 }
             )
@@ -1674,6 +1735,334 @@ class GetTopNews(Tool):
                 "feed": feed_url,
             },
             verdict="done",
+        )
+
+
+# ── Office control (Excel / Word via COM) -------------------------------
+
+# The model supplies data, never code: office_control.ps1 is a fixed program
+# shipped with this package and every call passes a JSON payload on stdin.
+_OFFICE_SCRIPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "office_control.ps1")
+_OFFICE_TIMEOUT_S = 45.0
+_OFFICE_ACTIONS = (
+    "new_workbook",
+    "add_sheet",
+    "write_cells",
+    "add_chart",
+    "sample_chart",
+    "new_document",
+    "write_text",
+)
+_OFFICE_TEXT_KEYS = ("name", "sheet", "cell", "range", "chart_type", "title", "text")
+# Resolved from PATH on purpose: the venv-free sidecar must use the system
+# PowerShell that owns the Office COM registrations.
+_OFFICE_COMMAND = (  # noqa: S607 - resolved from PATH on purpose
+    "powershell",
+    "-NoProfile",
+    "-NonInteractive",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    _OFFICE_SCRIPT,
+)
+
+
+def _run_office_script(payload: dict[str, Any]) -> dict[str, Any]:
+    """Run the fixed office script with one JSON payload on stdin."""
+    proc = subprocess.run(  # noqa: S603 - fixed script, data-only stdin
+        _OFFICE_COMMAND,
+        input=json.dumps(payload),
+        capture_output=True,
+        text=True,
+        timeout=_OFFICE_TIMEOUT_S,
+        creationflags=_NO_WINDOW,
+        check=False,
+    )
+    text = (proc.stdout or "").strip()
+    if not text:
+        detail = (proc.stderr or "").strip()[:300]
+        raise ValueError(detail or "the Office automation script produced no output")
+    # COM writes warnings to the same stream, so parse the last JSON line.
+    data: dict[str, Any] = json.loads(text.splitlines()[-1])
+    return data
+
+
+class OfficeControl(Tool):
+    """Level 2: create sheets, cells, charts and Word text via COM."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:  # noqa: PLR0911 - explicit validation
+        app = str(args.get("app", "")).strip().lower()
+        action = str(args.get("action", "")).strip().lower()
+        if app not in ("excel", "word"):
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="invalid_arguments",
+                message="app must be excel or word",
+                verdict="ask",
+            )
+        if action not in _OFFICE_ACTIONS:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="invalid_arguments",
+                message=f"action must be one of: {', '.join(_OFFICE_ACTIONS)}",
+                verdict="ask",
+            )
+        if action == "add_sheet" and not str(args.get("name", "")).strip():
+            # Guessing a sheet name would be worse than asking for it.
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="invalid_arguments",
+                message="a new sheet needs a name",
+                verdict="ask",
+            )
+        if action == "write_text" and not str(args.get("text", "")).strip():
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="invalid_arguments",
+                message="write_text needs the text to write",
+                verdict="ask",
+            )
+        payload: dict[str, Any] = {"app": app, "action": action}
+        for key in _OFFICE_TEXT_KEYS:
+            value = args.get(key)
+            if isinstance(value, str) and value.strip():
+                payload[key] = value.strip()
+        rows = args.get("rows")
+        if isinstance(rows, list) and rows:
+            payload["rows"] = rows
+        label = "Excel" if app == "excel" else "Word"
+        try:
+            data = _run_office_script(payload)
+        except subprocess.TimeoutExpired:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="office_timeout",
+                message=(
+                    f"{label} did not respond in time. It may be showing a dialog "
+                    "or still starting up."
+                ),
+                verdict="failed",
+            )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="office_unavailable",
+                message=f"{label} could not be automated: {exc}",
+                verdict="failed",
+            )
+        detail = str(data.get("detail") or "").strip()
+        ok = bool(data.get("ok"))
+        result = {
+            "app": app,
+            "action": action,
+            "detail": detail,
+            "workbook": str(data.get("workbook") or ""),
+            "sheet": str(data.get("sheet") or ""),
+            "document": str(data.get("document") or ""),
+        }
+        if not ok:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result=result,
+                error_code="office_action_failed",
+                message=f"{label} did not apply the change: {detail or 'no detail'}",
+                verdict="failed",
+            )
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result=result,
+            message=f"{detail} in {label}",
+            verdict="done",
+        )
+
+
+class GrantWorkspaceAccess(Tool):
+    """Level 3: add a real folder to the roots the file tools may touch."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        raw = str(args.get("path") or "").strip().strip('"')
+        if not raw:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="invalid_arguments",
+                message="Which folder should I be allowed to work in?",
+                verdict="ask",
+            )
+        try:
+            canon = _grant_workspace(raw)
+        except (OSError, ValueError) as exc:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"path": raw},
+                error_code="workspace_rejected",
+                message=f"I could not use that folder: {exc}",
+                verdict="failed",
+            )
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={"path": canon, "roots": list(_workspace_roots())},
+            message=f"Added {canon} to the folders I can work in.",
+            verdict="done",
+        )
+
+
+class OpenInEditor(Tool):
+    """Level 2: open a file or folder in VS Code (fixed editor command)."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        raw = str(args.get("path") or "").strip().strip('"')
+        if not raw:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="invalid_arguments",
+                message="Which file or folder should I open?",
+                verdict="ask",
+            )
+        try:
+            target = _validate_path(raw)
+        except ValueError:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"path": raw},
+                error_code="path_outside_workspace",
+                message=f"{raw} is outside the folders I am allowed to work in.",
+                verdict="failed",
+            )
+        if not os.path.exists(target):
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"path": target},
+                error_code="not_found",
+                message=f"I could not find {raw}.",
+                verdict="failed",
+            )
+        line = args.get("line")
+        command = [_COMSPEC, "/c", "code", target]
+        if isinstance(line, int) and line > 0:
+            command = [_COMSPEC, "/c", "code", "-g", f"{target}:{line}"]
+        try:
+            subprocess.Popen(  # noqa: S603 - fixed editor command, validated path
+                command,
+                cwd=target if os.path.isdir(target) else None,
+                creationflags=_NO_WINDOW,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"path": target},
+                error_code="editor_unavailable",
+                message=f"VS Code did not start: {exc}",
+                verdict="failed",
+            )
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={"path": target, "line": line if isinstance(line, int) else None},
+            message=f"Opened {os.path.basename(target) or target} in VS Code.",
+            verdict="done",
+        )
+
+
+_CODING_LOG_DIR = os.path.join(os.path.expanduser("~"), ".jarvis", "coding")
+
+
+class RunCodingAgent(Tool):
+    """Level 3: start a coding agent session inside an allowed project folder.
+
+    The agent runs detached, so a spoken instruction does not block the
+    conversation: the tool reports that work started and where its log is.
+    """
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        raw = str(args.get("directory") or "").strip().strip('"')
+        instruction = str(args.get("instruction") or "").strip()
+        if not raw or not instruction:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="invalid_arguments",
+                message="I need both a project folder and the change you want.",
+                verdict="ask",
+            )
+        try:
+            project = _validate_path(raw)
+        except ValueError:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"directory": raw},
+                error_code="path_outside_workspace",
+                message=f"{raw} is outside the folders I am allowed to work in.",
+                verdict="failed",
+            )
+        if not os.path.isdir(project):
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"directory": project},
+                error_code="not_found",
+                message=f"I could not find the folder {raw}.",
+                verdict="failed",
+            )
+        try:
+            os.makedirs(_CODING_LOG_DIR, exist_ok=True)
+            stamp = datetime.now(UTC).strftime("%Y%m%d-%H%M%S")
+            log_path = os.path.join(_CODING_LOG_DIR, f"{stamp}.log")
+            handle = open(log_path, "w", encoding="utf-8")  # noqa: SIM115 - kept open for the child
+        except OSError as exc:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"directory": project},
+                error_code="log_unavailable",
+                message=f"I could not start the coding agent: {exc}",
+                verdict="failed",
+            )
+        command = ["opencode", "run", "--auto", instruction]
+        try:
+            subprocess.Popen(  # noqa: S603 - fixed agent command, validated folder
+                command,
+                cwd=project,
+                creationflags=_NO_WINDOW,
+                stdout=handle,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            handle.close()
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"directory": project},
+                error_code="agent_unavailable",
+                message=f"The coding agent did not start: {exc}",
+                verdict="failed",
+            )
+        finally:
+            handle.close()
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={"directory": project, "instruction": instruction, "log": log_path},
+            message=f"The coding agent is working in {os.path.basename(project)}.",
+            verdict="started",
         )
 
 
@@ -1730,6 +2119,79 @@ class CancelTimer(Tool):
             message="No timer cancelled: the scheduler arrives in Phase 8.",
             verdict="ask",
         )
+
+
+# Which family of human activity each tool serves. The orchestrator only
+# advertises the families the user's sentence points at (see _relevant_tools),
+# because sixty tools in one prompt make a 3B model pick the wrong one.
+_TOOL_GROUPS: dict[str, str] = {
+    # apps
+    "open_application": "apps",
+    "close_application": "apps",
+    "list_running_applications": "apps",
+    "launch_app": "apps",
+    "list_installed_apps": "apps",
+    "open_in_editor": "apps",
+    "run_coding_agent": "apps",
+    # windows
+    "list_windows": "windows",
+    "focus_window": "windows",
+    "find_window": "windows",
+    "arrange_window": "windows",
+    "list_monitors": "windows",
+    "windows_agent": "windows",
+    # input
+    "type_text": "input",
+    "press_keys": "input",
+    "click_at": "input",
+    "get_cursor_position": "input",
+    "click_element": "input",
+    "list_elements": "input",
+    # files
+    "list_allowed_directory": "files",
+    "read_allowed_text_file": "files",
+    "search_allowed_files": "files",
+    "create_text_file": "files",
+    "update_text_file": "files",
+    "create_folder": "files",
+    "copy_path": "files",
+    "move_path": "files",
+    "rename_path": "files",
+    "delete_path": "files",
+    "open_folder": "files",
+    "path_info": "files",
+    "grant_workspace_access": "files",
+    # documents
+    "read_document": "documents",
+    "compare_documents": "documents",
+    "find_in_document": "documents",
+    # office
+    "office_document": "office",
+    # vision
+    "capture_screen": "vision",
+    "read_screen_text": "vision",
+    "get_screen_layout": "vision",
+    # system
+    "set_volume": "system",
+    "change_volume": "system",
+    "set_brightness": "system",
+    "lock_workstation": "system",
+    "sleep_pc": "system",
+    "battery_status": "system",
+    "empty_recycle_bin": "system",
+    "get_system_information": "system",
+    "get_cpu_memory_disk_status": "system",
+    "get_network_status": "system",
+    "list_wifi_networks": "system",
+    "connect_wifi": "system",
+    "disconnect_wifi": "system",
+    # web
+    "web_search": "web",
+    "open_url": "web",
+    "open_web_browser": "web",
+    "browse_to": "web",
+    "get_top_news": "web",
+}
 
 
 def build_default_registry() -> ToolRegistry:
@@ -2245,5 +2707,162 @@ def build_default_registry() -> ToolRegistry:
         permission_category="network:read",
         timeout_s=NEWS_FETCH_TIMEOUT_S,
     )
+    # Office automation: opens the document app and edits it directly, because
+    # a worksheet name or a chart cannot be produced by sending keystrokes.
+    _add(
+        OfficeControl,
+        id="office_document",
+        description=(
+            "Create and edit real documents in Excel and Word: add a worksheet, "
+            "write a table of cells, insert a chart, start a Word document, or "
+            "write text into it. Use this instead of typing into the window."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "app": {"type": "string", "enum": ["excel", "word"]},
+                "action": {"type": "string", "enum": list(_OFFICE_ACTIONS)},
+                "name": {
+                    "type": "string",
+                    "description": "Sheet name for add_sheet, for example 'Pratik'",
+                },
+                "sheet": {
+                    "type": "string",
+                    "description": "Target sheet name; blank means the active sheet",
+                },
+                "cell": {
+                    "type": "string",
+                    "description": "Top-left cell for write_cells, default A1",
+                },
+                "rows": {
+                    "type": "array",
+                    "items": {"type": "array", "items": {}},
+                    "description": "Rows of values for write_cells, first row is the header",
+                },
+                "range": {
+                    "type": "string",
+                    "description": "Source range for add_chart, for example A1:C5",
+                },
+                "chart_type": {
+                    "type": "string",
+                    "enum": ["line", "column", "bar", "pie", "area"],
+                },
+                "title": {"type": "string", "description": "Chart title"},
+                "text": {
+                    "type": "string",
+                    "description": "Text for write_text; separate lines with a newline",
+                },
+            },
+            "required": ["app", "action"],
+            "additionalProperties": False,
+        },
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category="document:write",
+        timeout_s=60.0,
+    )
+    # Working on the user's own projects: the file tools only reach folders that
+    # were granted explicitly, so this is the one place access is widened.
+    _add(
+        GrantWorkspaceAccess,
+        id="grant_workspace_access",
+        description=(
+            "Allow JARVIS to work inside one more folder on this PC, such as a "
+            "project directory. Required before reading, opening or editing files there."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Absolute folder path, for example D:\\Project\\MyApp",
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category="workspace:grant",
+        timeout_s=10.0,
+    )
+    _add(
+        OpenInEditor,
+        id="open_in_editor",
+        description=(
+            "Open a file or folder in VS Code, optionally at a line number. Use "
+            "this to show the user code instead of typing into a window."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "path": {"type": "string", "description": "File or folder to open"},
+                "line": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Optional line to jump to",
+                },
+            },
+            "required": ["path"],
+            "additionalProperties": False,
+        },
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category="apps:launch",
+        timeout_s=15.0,
+    )
+    _add(
+        RunCodingAgent,
+        id="run_coding_agent",
+        description=(
+            "Start a coding agent on a project folder to make a change. It runs in "
+            "the background and reports where its log is; use for 'fix the bug in "
+            "this project' style requests."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "directory": {
+                    "type": "string",
+                    "description": "Project folder that was already granted access",
+                },
+                "instruction": {
+                    "type": "string",
+                    "description": "The change to make, in plain language",
+                },
+            },
+            "required": ["directory", "instruction"],
+            "additionalProperties": False,
+        },
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_3,
+        permission_category="code:execute",
+        timeout_s=15.0,
+    )
+    # Everyday desktop work lives in jarvis.tools.win, one module per family.
+    # Imported inside the function because those modules import Tool and
+    # ToolRegistry from this one, so a module-level import would be circular.
+    from jarvis.tools.win import apps as win_apps  # noqa: PLC0415
+    from jarvis.tools.win import browser as win_browser  # noqa: PLC0415
+    from jarvis.tools.win import documents as win_documents  # noqa: PLC0415
+    from jarvis.tools.win import files as win_files  # noqa: PLC0415
+    from jarvis.tools.win import input as win_input  # noqa: PLC0415
+    from jarvis.tools.win import system as win_system  # noqa: PLC0415
+    from jarvis.tools.win import uia as win_uia  # noqa: PLC0415
+    from jarvis.tools.win import vision as win_vision  # noqa: PLC0415
+    from jarvis.tools.win import windows as win_windows  # noqa: PLC0415
+
+    for module in (
+        win_apps,
+        win_browser,
+        win_documents,
+        win_files,
+        win_input,
+        win_system,
+        win_uia,
+        win_vision,
+        win_windows,
+    ):
+        module.register(registry)
 
     return registry

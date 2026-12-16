@@ -65,7 +65,6 @@ export function buildUserInputPayload(
   };
 }
 
-
 /**
  * Authoritative voice-pipeline state. Exactly one value describes what the
  * voice stack is doing; the orb, mic button and audio meter read this instead
@@ -480,8 +479,7 @@ function parseConversationSession(value: unknown): ConversationSession | null {
         ? row.title
         : "Untitled conversation",
     updatedAt: typeof row.updated_at === "string" ? row.updated_at : "",
-    messageCount:
-      typeof row.message_count === "number" ? row.message_count : 0,
+    messageCount: typeof row.message_count === "number" ? row.message_count : 0,
   };
 }
 
@@ -831,6 +829,26 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
     // sentence is not rendered twice. Short window keeps genuine repeats.
     const TRANSCRIPT_DEDUPE_WINDOW_MS = 8000;
     switch (event.type) {
+      case "session":
+        // The sidecar cannot change the active conversation: it asks, and the
+        // store switches. "new" clears the thread, "resume" reopens the most
+        // recent conversation other than the one in use.
+        void (async () => {
+          if (event.action === "new") {
+            get().startNewSession();
+            return;
+          }
+          if (get().conversationSessions.length === 0) {
+            await get().loadConversationSessions();
+          }
+          const target = get().conversationSessions.find(
+            (session) => session.id !== get().activeConversationId,
+          );
+          if (target) {
+            await get().loadConversation(target.id);
+          }
+        })();
+        break;
       case "state_transition":
         set({
           state: (event.to_state ?? "idle") as AssistantStateStrict,

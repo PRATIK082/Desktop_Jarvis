@@ -1501,7 +1501,10 @@ export function BottomDock({
           // Recording anyway produced a blind 20s clip that STT rejected on
           // every cycle, so the app looked like it was listening while
           // capturing nothing. End this clip now and say so instead.
-          voiceTrace("hf_monitor_unavailable", "AudioContext/AnalyserNode failed");
+          voiceTrace(
+            "hf_monitor_unavailable",
+            "AudioContext/AnalyserNode failed",
+          );
           handsFreeBlindClipRef.current += 1;
           handsFreeDiscardRef.current = true;
           if (handsFreeBlindClipRef.current >= 2) {
@@ -1551,7 +1554,10 @@ export function BottomDock({
       speaking: isSpeakingRef.current,
     });
     if (action === "retry") {
-      voiceTrace("hf_kick_blocked", `recording=${handsFreeRecordingRef.current}`);
+      voiceTrace(
+        "hf_kick_blocked",
+        `recording=${handsFreeRecordingRef.current}`,
+      );
       scheduleHandsFreeRestart(500);
       return;
     }

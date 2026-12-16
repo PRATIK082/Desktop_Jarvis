@@ -28,11 +28,12 @@ import hashlib
 import json
 import re
 import time
-from collections import deque
+from collections import Counter, deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
+from urllib.parse import quote_plus
 
 from jarvis.config import settings
 from jarvis.conversations import append_turn, get_conversation
@@ -40,6 +41,7 @@ from jarvis.orchestration.events import (
     AssistantErrorEvent,
     AssistantEvent,
     LatencyMetricEvent,
+    SessionEvent,
     StateTransitionEvent,
     StreamChunkEvent,
     ToolProposalEvent,
@@ -50,10 +52,12 @@ from jarvis.policy.engine import PolicyEngine, RiskLevel
 from jarvis.providers.base import LLMProvider
 from jarvis.providers.safety import LLMProviderError, sanitize_untrusted_output
 from jarvis.state import AWAITING_APPROVAL, EXECUTING, IDLE, THINKING
-from jarvis.telemetry.logger import get_logger
+from jarvis.telemetry.logger import get_logger, log_event
 from jarvis.tools.registry import (
+    ALLOWED_APPLICATIONS,
     MAX_NEWS_ITEMS,
     MAX_NEWS_ITEMS_REQUEST,
+    ToolDefinition,
     ToolRegistry,
     ToolResult,
 )
@@ -120,10 +124,13 @@ DEFAULT_MAX_TOOL_ITERATIONS = 3
 TOOL_PROPOSAL_TIMEOUT_S = 15.0
 # Bound the wait for the *first* token separately: the startup warm-up makes a
 # cold 60-120 s load a startup concern, so a live turn that has emitted nothing
-# after 20 s is treated as stalled and cancelled with a clear error.
-FIRST_TOKEN_TIMEOUT_S = 20.0
+# after 8 s is treated as stalled and cancelled with a spoken notice.
+FIRST_TOKEN_TIMEOUT_S = 8.0
 # Once tokens are flowing, allow a generous per-token window for slower models.
 TOKEN_TIMEOUT_S = 120.0
+# The scratchpad retry is a last resort, so it gets a short bound: a second
+# stall is worse than an honest apology.
+RETRY_ANSWER_TIMEOUT_S = 8.0
 
 # Model families that cannot hold a plain text conversation. Embeddings are
 # obvious; audio/omni/vision models (lfm3-audio, lfm3-omni, *-vl) answer with
@@ -144,18 +151,80 @@ def is_chat_capable_model(name: str) -> bool:
 # sentence three times. None of that may ever reach the user.
 _PLANNING_SENTENCE = re.compile(
     r"^(?:no tool call is needed|the user'?s request is|therefore,? ?no tool call"
-    r"|i (?:will|should|need to) (?:inform|check|first|now)"
+    r"|i (?:will|should|need to|am going to|'m going to)\b"
     r"|let me (?:check|see|think)|asks? for clarification"
     r"|based on the (?:user'?s )?request|i am checking|i'?ll check"
     r"|nothing (?:needs|is) to be done|no action is (?:needed|required)"
-    r"|which is a general instruction)\b",
+    r"|which is a general instruction"
+    # Reasoning traces: the model narrating its own plan instead of answering
+    # ("I need to retry the request to hear the user. The conversation shows
+    # that the user is asking if I can hear them."). These were spoken aloud
+    # verbatim, so they are treated as scratchpad like any other planning.
+    r"|the conversation (?:shows|indicates|suggests)"
+    r"|the user is (?:asking|requesting|saying)"
+    r"|i should (?:now|first|instead)"
+    r"|i can see the user)\b",
     re.IGNORECASE,
 )
 # A tool verdict is not an answer; these words alone mean the model echoed it.
 _BARE_VERDICTS = frozenset({"done", "unverified", "failed", "ask", "started"})
+# Three identical sentences means the model is looping, not answering.
+_MAX_SENTENCE_REPEATS = 3
+# A model that cannot reach a tool sometimes writes the call out as text
+# instead ("```json { "verdict": "started" } ```"), and the speaker read that
+# JSON aloud. Any object shaped like a tool call means the whole message is a
+# failed attempt rather than an answer.
+_PSEUDO_TOOL_JSON = re.compile(
+    r"\{\s*\"(?:verdict|tool_calls?|tool_id|tool|args|name)\"\s*:",
+    re.IGNORECASE,
+)
+_FENCED_BLOCK = re.compile(r"```.*?(?:```|$)", re.DOTALL)
 
 
-def clean_spoken_text(text: str) -> str:
+def _sentence_fingerprints(sentences: list[str]) -> list[str]:
+    """Lowercase, punctuation-free forms used to spot verbatim repetition."""
+    return [re.sub(r"[^a-z0-9 ]", "", sentence.lower()).strip() for sentence in sentences]
+
+
+def _repeats_verbatim(sentences: list[str]) -> bool:
+    """True when one sentence appears `_MAX_SENTENCE_REPEATS` times or more."""
+    if not sentences:
+        return False
+    return Counter(_sentence_fingerprints(sentences)).most_common(1)[0][1] >= _MAX_SENTENCE_REPEATS
+
+
+def _is_repetition_loop(text: str) -> bool:
+    """True when text has collapsed into one sentence repeated over and over.
+
+    Used on already-released output as well, because a small model can answer
+    the first sentence normally and then fall into a loop mid-reply.
+    """
+    sentences = [s.strip() for s in re.findall(r"[^.!?]+[.!?]*", text or "") if s.strip()]
+    return _repeats_verbatim(sentences)
+
+
+def _plain_retry_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build a minimal prompt for one last attempt at a real answer.
+
+    The full system prompt carries a long tool-rule list. A 3B model sometimes
+    answers it with pure scratchpad, so a bare prompt gives it a second, cheap
+    chance to say something rather than the caller apologising.
+    """
+    last_user = ""
+    for message in reversed(messages):
+        if message.get("role") == "user":
+            content = message.get("content")
+            last_user = content if isinstance(content, str) else ""
+            break
+    if not last_user.strip():
+        return []
+    return [
+        {"role": "system", "content": "Answer the user in one short spoken sentence."},
+        {"role": "user", "content": last_user},
+    ]
+
+
+def clean_spoken_text(text: str) -> str:  # noqa: PLR0911 - early exits are the policy
     """Strip leaked model planning/repetition from a user-facing answer.
 
     Returns an empty string when nothing legitimate survives, so the caller
@@ -164,12 +233,23 @@ def clean_spoken_text(text: str) -> str:
     cleaned = (text or "").strip()
     if not cleaned:
         return ""
+    if _PSEUDO_TOOL_JSON.search(cleaned):
+        # The model described a tool call instead of making one; the sentence
+        # around it is narration, so nothing here may be spoken.
+        return ""
+    cleaned = _FENCED_BLOCK.sub(" ", cleaned).strip()
+    if not cleaned:
+        return ""
     if cleaned.strip(" .!\"'").lower() in _BARE_VERDICTS:
         return ""
     # Split on sentence boundaries but keep the terminators.
     sentences = re.findall(r"[^.!?]+[.!?]*", cleaned)
     stripped_sentences = [s.strip() for s in sentences if s.strip()]
     if not stripped_sentences:
+        return ""
+    # A model that repeats one sentence three or more times is looping, not
+    # answering: the reply is degenerate however readable the words look.
+    if _repeats_verbatim(stripped_sentences):
         return ""
     # A reply that OPENS with planning is scratchpad end to end: the rest is
     # elaboration of the same reasoning, never a real answer.
@@ -207,6 +287,61 @@ def honest_tool_reply(tool_id: str, verdict: str, message: str | None) -> str:
     else:
         base = "That did not work"
     return f"{base}: {detail}" if detail else f"{base}."
+
+
+def spoken_tool_success(message: str | None) -> str:
+    """Deterministic confirmation for a tool that verified success.
+
+    Asking a 3B model to phrase an action it just completed made it propose
+    the same call again, hit loop prevention, and then answer with nothing —
+    so a launch that demonstrably worked was followed by "I did not get a
+    reply from the language model". A verified result needs no model round.
+    """
+    detail = _humanize_tool_message(message)
+    if not detail:
+        return "Done."
+    if detail[0].islower():
+        detail = detail[0].upper() + detail[1:]
+    return detail if detail.endswith((".", "!", "?")) else f"{detail}."
+
+
+# A model with no tool behind it still narrates success: "I have already
+# searched for AI learning videos on YouTube" while no browser was ever
+# touched, and the user went looking for a window that did not exist. A
+# completion claim with no tool result is a lie, so it is replaced with the
+# truth instead of being spoken.
+_COMPLETION_CLAIM = re.compile(
+    r"\bi (?:have|'ve)\s+(?:already\s+)?(?:opened|searched|refreshed|created|updated|"
+    r"checked|done|played|started|written|saved|moved|closed|deleted|typed|clicked)\b"
+    r"|\bi (?:opened|searched|refreshed|played|created|updated|saved|moved|closed)\b"
+    r"|\b(?:it|that) (?:is|'s) done\b",
+    re.IGNORECASE,
+)
+_UNVERIFIED_ACTION_REPLY = (
+    "Nothing was actually run, so nothing changed. Say it again and I will do it."
+)
+
+
+def _guard_completion_claim(
+    turn: TurnRecord, final_response: str, request_id: str
+) -> str:
+    """Replace a claimed action that never ran with the truth.
+
+    `turn.tool_results` only grows after a tool actually executed, so an empty
+    list plus a completion claim means the sentence was invented.
+    """
+    if not final_response or turn.tool_results:
+        return final_response
+    if not _COMPLETION_CLAIM.search(final_response):
+        return final_response
+    log_event(
+        "jarvis.orchestration.orchestrator",
+        "unverified_completion_claim",
+        level="warning",
+        details={"chars": len(final_response), "turn_id": request_id},
+    )
+    turn.final_response = _UNVERIFIED_ACTION_REPLY
+    return _UNVERIFIED_ACTION_REPLY
 
 
 # A tool message is a human sentence, not a traceback: cut exception tails and
@@ -321,12 +456,45 @@ _NEWS_CATEGORY_HINTS: tuple[tuple[str, str], ...] = (
     ("cricket", "sports"),
     ("sport", "sports"),
     ("world", "world"),
-    ("india", "india"),
-    ("indian", "india"),
 )
-# "top 10 news" / "10 headlines": the feed decides how many actually exist.
+# The country decides the feed; the topic only narrows it. Checking "share
+# market" first used to send "top ten news of India from the share market" to
+# the BBC business feed, which answered with UK and US headlines.
+_INDIA_HINTS = ("india", "indian")
+_MARKET_HINTS = ("share market", "stock market", "market", "sensex", "nifty", "business")
+# "global share market news of USA" used to fall through to BBC business, which
+# is London coverage of the world. A US market request gets Google News US.
+_US_HINTS = (
+    "usa",
+    "u.s.",
+    "united states",
+    "america",
+    "american",
+    "wall street",
+    "nasdaq",
+    "dow jones",
+)
+# "top 10 news" / "top ten news" / "10 headlines" / "brief me in three points":
+# the feed decides how many actually exist. Spoken requests say "ten", not "10".
+_NUMBER_WORDS = {
+    "one": 1,
+    "two": 2,
+    "three": 3,
+    "four": 4,
+    "five": 5,
+    "six": 6,
+    "seven": 7,
+    "eight": 8,
+    "nine": 9,
+    "ten": 10,
+}
+# Only a real number word may stand in for a count: the loose "[a-z]+" form let
+# "share market news" read "market" as the count and fall back to eight.
+_COUNT_TOKEN = rf"(?:\d{{1,2}}|{'|'.join(_NUMBER_WORDS)})"
 _TOP_N_REQUEST = re.compile(
-    r"\btop\s+(\d{1,2})\b|\b(\d{1,2})\s+(?:news|headlines|stories)\b",
+    rf"\btop\s+({_COUNT_TOKEN})\b"
+    rf"|\b({_COUNT_TOKEN})\s+(?:news|headlines|stories|points)\b"
+    rf"|\bin\s+({_COUNT_TOKEN})\s+(?:points|lines|sentences)\b",
     re.IGNORECASE,
 )
 _OPEN_BROWSER_REQUEST = re.compile(
@@ -334,6 +502,11 @@ _OPEN_BROWSER_REQUEST = re.compile(
     r"|\b(?:go|take me) to (?:the )?(?:browser|internet|web)\b",
     re.IGNORECASE,
 )
+# "open Excel", "launch notepad", "bring up task manager". Matching the app name
+# anywhere after the verb keeps it working when speech adds filler ("open excel
+# sheet" arrives from the recogniser as "open excel seat").
+_OPEN_APP_VERB = re.compile(r"\b(?:open|launch|start|run|bring up)\b", re.IGNORECASE)
+_APP_NAMES_BY_LENGTH = tuple(sorted(ALLOWED_APPLICATIONS, key=len, reverse=True))
 _NETWORK_STATUS_INTENT = re.compile(
     r"\b(?:network|wifi|wi-fi|internet)\b[^.]{0,24}"
     r"\b(?:status|state|connected|connection|signal)\b"
@@ -351,14 +524,55 @@ _SYSTEM_STATUS_INTENT = re.compile(
 _CATEGORY_LABELS = {
     "general": "top",
     "india": "Indian",
+    "india_business": "Indian business",
+    "us_business": "US market",
     "business": "business",
     "technology": "technology",
     "science": "science",
     "sports": "sports",
     "world": "world",
 }
+# Which tool families are worth advertising for a sentence. The catalog used
+# to list every registered tool with its full argument schema; a 3B model
+# handed sixty tools picks the wrong one, so only the families the sentence
+# points at are shown. Anything unmatched still sees the core tools.
+_TOOL_GROUP_HINTS: dict[str, tuple[str, ...]] = {
+    "apps": (
+        "open",
+        "launch",
+        "start",
+        "close",
+        "app",
+        "application",
+        "program",
+        "software",
+    ),
+    "windows": (
+        "window",
+        "monitor",
+        "maximise",
+        "maximize",
+        "minimise",
+        "minimize",
+        "side by side",
+        "snap",
+        "arrange",
+        "screen",
+    ),
+    "input": ("press", "hotkey", "shortcut", "key", "click", "typing"),
+    "files": ("file", "folder", "copy", "move", "rename", "delete", "directory"),
+    "documents": ("document", "pdf", "docx", "spreadsheet", "compare", "resume"),
+    "vision": ("screenshot", "what do you see", "read the screen", "on my screen"),
+    "system": ("volume", "sound", "brightness", "battery", "lock", "sleep", "shut down"),
+    "office": ("excel", "word", "sheet", "chart", "powerpoint", "workbook"),
+    "web": ("search", "browser", "website", "url", "news", "internet"),
+}
+# A prompt longer than this stops being a routing aid and starts being noise.
+_MAX_CATALOG_TOOLS = 18
+
 # Prior turns replayed into the model's context so follow-ups keep working.
 _HISTORY_MESSAGES = 8
+
 _HISTORY_MESSAGE_CHARS = 400
 # The first sentence of a reply is held back until it is complete so leaked
 # planning text ("I will use the get_top_news tool...") is never spoken.
@@ -407,6 +621,17 @@ class DirectIntent:
 
 
 def _news_category(text: str) -> str:
+    # "Indian news from the share market" is an Indian business request: the
+    # country decides the feed, so it is checked before the topic.
+    if any(hint in text for hint in _INDIA_HINTS):
+        if any(hint in text for hint in _MARKET_HINTS):
+            return "india_business"
+        return "india"
+    # A US market request is a US market request, not London coverage of it.
+    if any(hint in text for hint in _US_HINTS):
+        if any(hint in text for hint in _MARKET_HINTS):
+            return "us_business"
+        return "world"
     for hint, category in _NEWS_CATEGORY_HINTS:
         if hint in text:
             return category
@@ -417,15 +642,753 @@ def _requested_news_count(text: str) -> int:
     match = _TOP_N_REQUEST.search(text)
     if match is None:
         return MAX_NEWS_ITEMS
-    raw = match.group(1) or match.group(2) or ""
+    raw = (match.group(1) or match.group(2) or match.group(3) or "").lower()
     try:
         requested = int(raw)
     except ValueError:
-        return MAX_NEWS_ITEMS
+        requested = _NUMBER_WORDS.get(raw, MAX_NEWS_ITEMS)
     return max(1, min(requested, MAX_NEWS_ITEMS_REQUEST))
 
 
-def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
+def _named_app(text: str) -> str | None:
+    """Return the allowlisted application named anywhere in the sentence."""
+    for name in _APP_NAMES_BY_LENGTH:
+        if re.search(rf"\b{re.escape(name)}\b", text):
+            return name
+    return None
+
+
+def _requested_app(text: str) -> str | None:
+    """Return the allowlisted application named after an open/launch verb."""
+    if not _OPEN_APP_VERB.search(text):
+        return None
+    return _named_app(text)
+
+
+# "open blender" used to be dropped entirely: only the seventeen hardcoded
+# names matched, so anything else fell through to the model, which answered
+# "I cannot open applications". The installed-app catalog can resolve any real
+# name, so the spoken phrase is handed to launch_app instead.
+_APP_NAME_STOP = re.compile(
+    r"\b(?:and|then|to|for|please|now|in|on|with|so|because|again)\b", re.IGNORECASE
+)
+_NON_APP_STARTS = frozenset(
+    {
+        "it",
+        "this",
+        "that",
+        "these",
+        "those",
+        "me",
+        "you",
+        "the",
+        "a",
+        "an",
+        "my",
+        "your",
+        "everything",
+        "all",
+        "some",
+        "something",
+        "work",
+        "coding",
+        "files",
+        "folder",
+        "document",
+        "documents",
+        "music",
+        "video",
+        "news",
+    }
+)
+_MAX_APP_NAME = 60
+# Only an instruction counts: "open blender" or "can you open blender", never
+# "tell me about open source" where the verb is part of a topic.
+_APP_VERB_LEAD = re.compile(
+    r"^(?:(?:please|can you|could you|would you|will you"
+    r"|i want you to|i need you to|just|now|hey jarvis|jarvis)\s*)*$",
+    re.IGNORECASE,
+)
+
+
+def _spoken_app_name(text: str) -> str | None:
+    """Return the app phrase spoken after an open/launch verb, if it is one."""
+    match = _OPEN_APP_VERB.search(text)
+    if match is None:
+        return None
+    if not _APP_VERB_LEAD.match(text[: match.start()].strip()):
+        return None
+    rest = _APP_NAME_STOP.split(text[match.end() :])[0]
+    name = rest.strip(" .,;:'\"-")
+    if not name or len(name) > _MAX_APP_NAME:
+        return None
+    first = name.split()[0].lower()
+    # "start typing", "open everything": a gerund or a determiner is a task,
+    # not the name of a program.
+    if first in _NON_APP_STARTS or first.endswith("ing"):
+        return None
+    return name
+
+
+# Office work that needs no model judgement. A 3B model asked to "create a
+# sheet named Pratik" answered with a planning trace and never called a tool,
+# so the unambiguous forms are dispatched straight to office_document.
+_NEW_SHEET_REQUEST = re.compile(
+    r"\b(?:create|add|insert|make)\b[^.]{0,40}\b(?:sheet|worksheet|tab|page)\b",
+    re.IGNORECASE,
+)
+_SHEET_NAME_PATTERNS = (
+    re.compile(r"\bsheet name (?:as|is|to)\s+(.{1,40})", re.IGNORECASE),
+    re.compile(r"\b(?:named|called)\s+(.{1,40})", re.IGNORECASE),
+    re.compile(r"\bname (?:it|the sheet|the page)\s+(.{1,40})", re.IGNORECASE),
+)
+_SHEET_NAME_STOP = re.compile(r"\b(?:in|on|for|with|and|to|inside)\b", re.IGNORECASE)
+_CHART_REQUEST = re.compile(
+    r"\b(?:create|add|insert|make|draw|build)\b[^.]{0,40}\b(?:chart|graph|plot)\b",
+    re.IGNORECASE,
+)
+_CHART_RANGE = re.compile(r"\b([A-Za-z]{1,2}\d{1,3}:[A-Za-z]{1,2}\d{1,3})\b")
+_CHART_TYPES = (
+    ("pie", "pie"),
+    ("bar", "bar"),
+    ("column", "column"),
+    ("area", "area"),
+    ("line", "line"),
+)
+_RESUME_REQUEST = re.compile(
+    r"\b(?:create|make|write|draft|prepare|build|start|update|add|type|fill)\b[^.]{0,40}\b(?:resume|cv)\b"
+    r"|\bresume (?:template|format|draft)\b",
+    re.IGNORECASE,
+)
+# "write this in Word: <text>" appends exactly what was dictated. The text has
+# to be explicit: guessing that a long sentence is document content would type
+# ordinary conversation into the user's file.
+_WRITE_TO_WORD_REQUEST = re.compile(
+    r"\b(?:write|type|put|add|insert)\b[^.]{0,40}\b(?:word|document|doc)\b\s*[:,;-]?\s*(?P<text>.{3,})",
+    re.IGNORECASE,
+)
+# A spoken absolute path is the only way a folder can be named unambiguously,
+# so it is safe to act on without the model.
+# A dictated body shorter than this is a misheard fragment, not content.
+_MIN_DICTATED_CHARS = 3
+_WINDOWS_PATH = re.compile(r"\b([A-Za-z]:\\[^\s,;\"']+)")
+_EDITOR_HINT = re.compile(r"\b(?:vs ?code|visual studio code|editor|ide)\b", re.IGNORECASE)
+_ACCESS_HINT = re.compile(
+    r"\b(?:access|allowed|permission|grant|work|read|modify|code)\b", re.IGNORECASE
+)
+# Excel rejects sheet names over 31 characters.
+_MAX_SHEET_NAME = 31
+# A fixed skeleton: a resume template is a format, not invented history, so
+# every placeholder is a bracket the user fills in.
+_RESUME_TEMPLATE = "\n".join(  # noqa: FLY002 - a 25-line literal reads better as a tuple
+    (
+        "YOUR NAME",
+        "[City, Country] | [phone] | [email] | [LinkedIn]",
+        "",
+        "PROFESSIONAL SUMMARY",
+        "[Two lines: your role, years of experience, strongest result.]",
+        "",
+        "CORE SKILLS",
+        "[Skill one] | [Skill two] | [Skill three] | [Skill four]",
+        "",
+        "EXPERIENCE",
+        "[Job title] - [Company], [City] ([Month Year] - [Month Year])",
+        "- [Achievement with a number, for example: cut report time by 40%.]",
+        "- [Responsibility or second achievement.]",
+        "",
+        "[Job title] - [Company], [City] ([Month Year] - [Month Year])",
+        "- [Achievement.]",
+        "",
+        "EDUCATION",
+        "[Degree], [Institution], [Year]",
+        "",
+        "PROJECTS",
+        "[Project name] - [One line on what it does and the stack.]",
+    )
+)
+
+
+def _new_sheet_name(text: str) -> str | None:
+    """The sheet name in "create a new sheet named Pratik", if there is one."""
+    if not _NEW_SHEET_REQUEST.search(text):
+        return None
+    for pattern in _SHEET_NAME_PATTERNS:
+        match = pattern.search(text)
+        if match is None:
+            continue
+        raw = _SHEET_NAME_STOP.split(match.group(1))[0]
+        name = re.sub(r"^(?:a|an|the)\s+", "", raw.strip(), flags=re.IGNORECASE)
+        name = name.strip(" .,'\"-")
+        if name:
+            return name[:_MAX_SHEET_NAME]
+    return None
+
+
+def _chart_type(text: str) -> str:
+    for hint, value in _CHART_TYPES:
+        if hint in text:
+            return value
+    return "line"
+
+
+_QUESTION_LEAD = re.compile(
+    r"^(?:what|how|why|when|where|who|which|is|are|do|does|did|explain|tell me about)\b",
+    re.IGNORECASE,
+)
+_VOLUME_SET = re.compile(
+    r"\bvolume\s+(?:to|at)\s+(\d{1,3})\b|\bvolume\s+(\d{1,3})\b", re.IGNORECASE
+)
+_VOLUME_UP = re.compile(
+    r"\b(?:turn (?:the )?volume up|volume up|louder|increase (?:the )?volume)\b",
+    re.IGNORECASE,
+)
+_VOLUME_DOWN = re.compile(
+    r"\b(?:turn (?:the )?volume down|volume down|quieter|lower (?:the )?volume"
+    r"|decrease (?:the )?volume)\b",
+    re.IGNORECASE,
+)
+_MUTE_REQUEST = re.compile(
+    r"\b(?:mute|unmute)\b|\bsilence (?:the )?(?:sound|audio)\b", re.IGNORECASE
+)
+_BRIGHTNESS_SET = re.compile(r"\bbrightness\s+(?:to|at)\s+(\d{1,3})\b", re.IGNORECASE)
+_LOCK_REQUEST = re.compile(
+    r"\block (?:the |my )?(?:screen|pc|computer|workstation|windows)\b|\block (?:it|this)\b",
+    re.IGNORECASE,
+)
+_BATTERY_REQUEST = re.compile(
+    r"\b(?:battery|charge) (?:status|level|percentage|percent)\b"
+    r"|\bhow much (?:battery|charge)\b|\bam i (?:on|running on) battery\b",
+    re.IGNORECASE,
+)
+
+
+_SCREENSHOT_REQUEST = re.compile(
+    r"\b(?:take|capture|grab|save) (?:a |the |my )?(?:screenshot|screen shot|screen capture)\b"
+    r"|\b(?:capture|grab|save) (?:the |my )?screen\b"
+    r"|\bscreenshot\b",
+    re.IGNORECASE,
+)
+_READ_SCREEN_REQUEST = re.compile(
+    r"\b(?:read|look at) (?:the |my )?screen\b"
+    r"|\bwhat(?:'s| is) (?:on|in) (?:the |my )?screen\b"
+    r"|\bwhat do you see\b",
+    re.IGNORECASE,
+)
+
+
+def _system_intent(user_input: str, text: str) -> DirectIntent | None:  # noqa: PLR0911
+    """Volume, brightness, lock and battery asks that need no model at all.
+
+    These are the commands a person repeats every day, so a 3B model must not
+    be in the loop: it used to answer "the volume is a system setting" instead
+    of changing it. Only an instruction counts - "how do I lock my screen" is
+    a question and must stay with the model.
+    """
+    if _BATTERY_REQUEST.search(text):
+        return DirectIntent("battery_status")
+    if _SCREENSHOT_REQUEST.search(text):
+        return DirectIntent("capture_screen")
+    if _READ_SCREEN_REQUEST.search(text):
+        return DirectIntent("read_screen_text")
+    if _QUESTION_LEAD.match(text):
+        return None
+    if _LOCK_REQUEST.search(text):
+        return DirectIntent("lock_workstation")
+    match = _VOLUME_SET.search(text)
+    if match:
+        level = int(match.group(1) or match.group(2))
+        return DirectIntent("set_volume", {"level": max(0, min(level, 100))})
+    if _MUTE_REQUEST.search(text):
+        action = "unmute" if "unmute" in text else "mute"
+        return DirectIntent("change_volume", {"action": action})
+    if _VOLUME_UP.search(text):
+        return DirectIntent("change_volume", {"action": "up", "steps": 2})
+    if _VOLUME_DOWN.search(text):
+        return DirectIntent("change_volume", {"action": "down", "steps": 2})
+    match = _BRIGHTNESS_SET.search(text)
+    if match:
+        level = max(0, min(int(match.group(1)), 100))
+        return DirectIntent("set_brightness", {"level": level})
+    return None
+
+
+# Moving a window is the one desktop action people phrase without naming
+# anything: "move this to the other screen", "put it on the left half". The
+# window in front is the target, and "the other screen" is resolved at run time
+# because it is not a number the user knows.
+_WINDOW_VERB = re.compile(r"\b(?:move|put|send|shift|drag|snap|arrange|throw)\b", re.IGNORECASE)
+_OTHER_SCREEN = re.compile(r"\b(?:other|another)\s+(?:screen|monitor|display)\b", re.IGNORECASE)
+_ORDINAL_SCREEN = re.compile(
+    r"\b(second|2nd|third|3rd|fourth|4th)\s+(?:screen|monitor|display)\b",
+    re.IGNORECASE,
+)
+_NUMBERED_SCREEN = re.compile(r"\b(?:screen|monitor|display)\s+(\d)\b", re.IGNORECASE)
+_SCREEN_ORDINALS = {"second": 1, "2nd": 1, "third": 2, "3rd": 2, "fourth": 3, "4th": 3}
+_MAXIMIZE_REQUEST = re.compile(
+    r"\b(?:maximi[sz]e|full ?screen|make it (?:bigger|full))\b", re.IGNORECASE
+)
+_MINIMIZE_REQUEST = re.compile(r"\b(?:minimi[sz]e|hide (?:it|this window))\b", re.IGNORECASE)
+_RESTORE_REQUEST = re.compile(r"\b(?:restore|unmaximi[sz]e)\b", re.IGNORECASE)
+_CENTER_REQUEST = re.compile(r"\bcent(?:er|re) (?:it|this|the window)\b", re.IGNORECASE)
+_SNAP_LEFT_REQUEST = re.compile(
+    r"\b(?:left (?:half|side)|to the left|on the left|snap (?:it )?left)\b", re.IGNORECASE
+)
+_SNAP_RIGHT_REQUEST = re.compile(
+    r"\b(?:right (?:half|side)|to the right|on the right|snap (?:it )?right)\b", re.IGNORECASE
+)
+
+
+# A spoken browser name is a PROCESS, not a window title: no Edge window is
+# called "browser" (it reads "Wikipedia - Microsoft Edge"), so matching the
+# title is why "minimize the second web browser" always failed.
+_BROWSER_PROCESS: dict[str, str] = {
+    "web browser": "",
+    "browser": "",
+    "google chrome": "chrome",
+    "chrome": "chrome",
+    "edge": "msedge",
+    "firefox": "firefox",
+    "brave": "brave",
+    "opera": "opera",
+}
+
+
+def _window_target(text: str) -> dict[str, Any]:
+    """Which window the sentence is about: a process for browsers, else a title."""
+    lower = text.lower()
+    for word in sorted(_BROWSER_PROCESS, key=len, reverse=True):
+        if re.search(rf"\b{re.escape(word)}\b", lower):
+            process = _BROWSER_PROCESS[word]
+            return {"title": "", "process": process} if process else {"title": ""}
+    app = _named_app(text)
+    return {"title": app or ""}
+
+
+def _window_intent(text: str) -> DirectIntent | None:  # noqa: PLR0911, PLR0912
+    """Arrange the window the user means, even when they never name it."""
+    if _QUESTION_LEAD.match(text):
+        return None
+    target = _window_target(text)
+    # A screen move needs a movement verb ("move this to the other screen"),
+    # while maximize/minimize/snap are verbs on their own ("maximize this").
+    if _WINDOW_VERB.search(text):
+        if _OTHER_SCREEN.search(text):
+            return DirectIntent("arrange_window", {"action": "monitor", "monitor": -2, **target})
+        ordinal = _ORDINAL_SCREEN.search(text)
+        if ordinal:
+            index = _SCREEN_ORDINALS.get(ordinal.group(1).lower(), 1)
+            return DirectIntent("arrange_window", {"action": "monitor", "monitor": index, **target})
+        numbered = _NUMBERED_SCREEN.search(text)
+        if numbered:
+            index = max(int(numbered.group(1)) - 1, 0)
+            return DirectIntent("arrange_window", {"action": "monitor", "monitor": index, **target})
+    else:
+        # "minimize the browser on the second monitor" names WHERE it is, not
+        # where it should go, so the monitor becomes a selector instead.
+        ordinal = _ORDINAL_SCREEN.search(text)
+        numbered = _NUMBERED_SCREEN.search(text)
+        if ordinal:
+            target["monitor_from"] = _SCREEN_ORDINALS.get(ordinal.group(1).lower(), 1)
+        elif numbered:
+            target["monitor_from"] = max(int(numbered.group(1)) - 1, 0)
+    if _MAXIMIZE_REQUEST.search(text):
+        return DirectIntent("arrange_window", {"action": "maximize", **target})
+    if _MINIMIZE_REQUEST.search(text):
+        return DirectIntent("arrange_window", {"action": "minimize", **target})
+    if _RESTORE_REQUEST.search(text):
+        return DirectIntent("arrange_window", {"action": "restore", **target})
+    if _CENTER_REQUEST.search(text):
+        return DirectIntent("arrange_window", {"action": "center", **target})
+    if _SNAP_LEFT_REQUEST.search(text):
+        return DirectIntent("arrange_window", {"action": "left", **target})
+    if _SNAP_RIGHT_REQUEST.search(text):
+        return DirectIntent("arrange_window", {"action": "right", **target})
+    return None
+
+
+# Site search URLs. "Open YouTube and search the Indian news" used to run the
+# news tool, because nothing in the pipeline knew that a site name plus a
+# search verb means "show me that site's results page".
+_SEARCH_VERB = re.compile(r"\b(?:search(?:\s+for)?|look\s+up|google)\b", re.IGNORECASE)
+_SEARCH_SITE = re.compile(
+    r"\b(youtube|google|amazon|flipkart|github|bing|wikipedia|maps|linkedin|reddit)\b",
+    re.IGNORECASE,
+)
+_SEARCH_URLS: dict[str, str] = {
+    "youtube": "https://www.youtube.com/results?search_query={query}",
+    "google": "https://www.google.com/search?q={query}",
+    "amazon": "https://www.amazon.in/s?k={query}",
+    "flipkart": "https://www.flipkart.com/search?q={query}",
+    "github": "https://github.com/search?q={query}",
+    "bing": "https://www.bing.com/search?q={query}",
+    "wikipedia": "https://en.wikipedia.org/w/index.php?search={query}",
+    "maps": "https://www.google.com/maps/search/{query}",
+    "linkedin": "https://www.linkedin.com/search/results/all/?keywords={query}",
+    "reddit": "https://www.reddit.com/search/?q={query}",
+}
+_SEARCH_FILLER = re.compile(
+    r"^(?:me|for|about|the|a|an|please|and|to|on|in)\b[\s,]*",
+    re.IGNORECASE,
+)
+# "search about Indian cricket in Wikipedia" leaves "in" behind once the site
+# name is cut out, so trailing filler goes too.
+_SEARCH_TAIL_FILLER = re.compile(r"[\s,]*\b(?:in|on|at|for|about|and|the|of)\b$", re.IGNORECASE)
+# "open a new tab and search ..." must keep the page the user is reading.
+_NEW_TAB_HINT = re.compile(
+    r"\b(?:new|another|separate|different)\s+tab\b|\bin\s+a\s+new\s+tab\b", re.IGNORECASE
+)
+
+# "How many apps and windows are open" is a question about this machine, so it
+# is answered by listing windows instead of by a model that invents a tool call.
+_DESKTOP_INVENTORY = re.compile(
+    r"\b(?:how many|what|which|list|show)\b[^.?]{0,20}"
+    r"\b(?:apps?|applications?|programs?|windows?)\b"
+    r"[^.?]{0,60}\b(?:open|opened|running)\b"
+    r"|\bwhat(?:'s| is) (?:open|running)\b",
+    re.IGNORECASE,
+)
+
+# The columns a finance sheet needs before any row can be entered. Day, week
+# and month are the three groupings the user asked for, so they are columns
+# rather than something to derive later.
+_EXPENSE_HEADERS = ["Date", "Category", "Description", "Amount", "Payment Method", "Week", "Month"]
+_COLUMNS_REQUEST = re.compile(
+    r"\b(?:add|create|insert|put|include|set up|setup)\b[^.]{0,40}"
+    r"\b(?:columns?|headers?|fields?|table)\b"
+    r"|\bstandard columns?\b|\bday\s*wise\b|\bweek\s*wise\b|\bmonth\s*wise\b"
+    r"|\bexpense categories?\b",
+    re.IGNORECASE,
+)
+
+
+def _browser_search_intent(user_input: str) -> DirectIntent | None:
+    """Open a site's own search results instead of asking a model about it."""
+    text = user_input or ""
+    verb = _SEARCH_VERB.search(text)
+    if not verb:
+        return None
+    if _ORDINAL_TOKEN.search(text) and _RESULT_NOUN.search(text) and _PICK_VERB.search(text):
+        # "in that search open Indian Cricket second one" points at a result on
+        # the page already open; searching again is the opposite of what was
+        # asked, so the click intent gets it.
+        return None
+    site_match = _SEARCH_SITE.search(text)
+    if not site_match and _NEWS_KEYWORD.search(text):
+        # "search the news" is a news request, not a web search.
+        return None
+    site = site_match.group(1).lower() if site_match else "google"
+    # Everything after the search verb is the query. A site named after the
+    # verb ("search youtube for X") is removed; a site named before it ("open
+    # youtube and search X") is already outside the slice.
+    after = text[verb.end() :]
+    if site_match and site_match.start() >= verb.end():
+        after = after[: site_match.start() - verb.end()] + after[site_match.end() - verb.end() :]
+    query = after.strip(" .,;:!?\"'")
+    for _ in range(3):
+        stripped = _SEARCH_FILLER.sub("", query).strip()
+        if stripped == query:
+            break
+        query = stripped
+    for _ in range(3):
+        trimmed = _SEARCH_TAIL_FILLER.sub("", query).strip()
+        if trimmed == query:
+            break
+        query = trimmed
+    if not query:
+        return None
+    template = _SEARCH_URLS.get(site, _SEARCH_URLS["google"])
+    args: dict[str, Any] = {"url": template.format(query=quote_plus(query))}
+    if _NEW_TAB_HINT.search(text):
+        # "open a new tab and search ..." keeps the page being read.
+        args["new_tab"] = True
+    # browse_to reuses the browser window the user already has open, so a
+    # second search replaces the page in that window instead of opening
+    # another YouTube and leaving the first one behind.
+    return DirectIntent("browse_to", args)
+
+
+def _desktop_inventory_intent(text: str) -> DirectIntent | None:
+    """'What is open on my desktop' is answered by listing windows, not a model."""
+    if _DESKTOP_INVENTORY.search(text):
+        return DirectIntent("list_windows")
+    return None
+
+
+# Clicking is the other half of browsing: "open the second result", "click
+# Indian Cricket", "go to the File tab". Keyboard emulation cannot do that, so
+# these go to the UI Automation tool, which works in browsers, Office, editors
+# and any other program that exposes its controls to Windows.
+_CLICK_VERB = re.compile(r"\b(?:click|press|tap|select|choose|hit)\b", re.IGNORECASE)
+_ORDINAL_TOKEN = re.compile(
+    r"\b(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th"
+    r"|seventh|7th|eighth|8th|ninth|9th|tenth|10th)\b",
+    re.IGNORECASE,
+)
+_ORDINAL_VALUES: dict[str, int] = {
+    "first": 1,
+    "1st": 1,
+    "second": 2,
+    "2nd": 2,
+    "third": 3,
+    "3rd": 3,
+    "fourth": 4,
+    "4th": 4,
+    "fifth": 5,
+    "5th": 5,
+    "sixth": 6,
+    "6th": 6,
+    "seventh": 7,
+    "7th": 7,
+    "eighth": 8,
+    "8th": 8,
+    "ninth": 9,
+    "9th": 9,
+    "tenth": 10,
+    "10th": 10,
+}
+_RESULT_NOUN = re.compile(
+    r"\b(?:result|link|item|entry|video|article|story|option|match|row|one)\b",
+    re.IGNORECASE,
+)
+_PICK_VERB = re.compile(r"\b(?:open|click|select|play|choose|go\s+to)\b", re.IGNORECASE)
+_GO_TO_TARGET = re.compile(
+    r"\bgo\s+to\s+(?:the\s+)?([a-z0-9 &'\-]{2,40}?)\s+(?:tab|menu|button|option|section|panel)\b",
+    re.IGNORECASE,
+)
+_CLICK_TARGET = re.compile(
+    r"\b(?:click|press|tap|select|choose|hit)\s+(?:on\s+)?(?:the\s+)?([^.,;!?]{2,50})",
+    re.IGNORECASE,
+)
+_CLICK_FILLER = re.compile(r"^(?:on|the|a|an|that|this|it|please|now)\b[\s,]*", re.IGNORECASE)
+_MAX_CLICK_TARGET = 40
+
+
+def _click_intent(text: str) -> DirectIntent | None:  # noqa: PLR0911
+    """Click the item the user points at instead of running a fresh search."""
+    if _QUESTION_LEAD.match(text):
+        return None
+    if _OTHER_SCREEN.search(text) or _ORDINAL_SCREEN.search(text):
+        # A monitor phrase belongs to arrange_window, not to a page item.
+        return None
+    ordinal = _ORDINAL_TOKEN.search(text)
+    if ordinal and _RESULT_NOUN.search(text) and _PICK_VERB.search(text):
+        index = _ORDINAL_VALUES.get(ordinal.group(1).lower(), 1)
+        args: dict[str, Any] = {"index": index}
+        named = re.search(
+            rf"\b(?:open|click|select|play|choose)\s+(?:the\s+)?(.+?)\s+{_ORDINAL_TOKEN.pattern}",
+            text,
+            re.IGNORECASE,
+        )
+        if named:
+            candidate = _CLICK_FILLER.sub("", named.group(1).strip(" .,;:'\"-")).strip()
+            if candidate and candidate.lower() not in {"result", "link", "one", "item"}:
+                args["name"] = candidate
+        return DirectIntent("click_element", args)
+    go = _GO_TO_TARGET.search(text)
+    if go:
+        target = _CLICK_FILLER.sub("", go.group(1).strip(" .,;:'\"-")).strip()
+        if target:
+            return DirectIntent("click_element", {"name": target})
+    click = _CLICK_TARGET.search(text)
+    if not click:
+        return None
+    target = click.group(1)
+    for _ in range(3):
+        stripped = _CLICK_FILLER.sub("", target).strip(" .,;:'\"-")
+        if stripped == target:
+            break
+        target = stripped
+    target = target.strip(" .,;:'\"-")
+    if not target or len(target) > _MAX_CLICK_TARGET:
+        return None
+    # "open excel" is a launch and "search youtube" is a browse; neither is a click.
+    if _named_app(target) or _SEARCH_SITE.search(target) or _SEARCH_VERB.search(text):
+        return None
+    return DirectIntent("click_element", {"name": target})
+
+
+_NEW_SESSION_REQUEST = re.compile(
+    r"\b(?:start|begin|open|create)\s+(?:a\s+|the\s+)?new\s+"
+    r"(?:session|conversation|chat)\b"
+    r"|\bnew\s+(?:session|conversation|chat)\b"
+    r"|\bstart\s+over\b|\bfresh\s+(?:session|conversation|start)\b",
+    re.IGNORECASE,
+)
+_RESUME_SESSION_REQUEST = re.compile(
+    r"\b(?:go\s+back\s+to|return\s+to|switch\s+to|open|resume|continue)\b[^.]{0,30}"
+    r"\b(?:previous|last|earlier|old|another)\b[^.]{0,20}"
+    r"\b(?:session|conversation|chat)\b"
+    r"|\b(?:resume|continue|pick\s+up)\b[^.]{0,20}"
+    r"\b(?:where\s+we\s+left\s+off|previous\s+session|last\s+session)\b",
+    re.IGNORECASE,
+)
+
+
+def _session_intent(text: str) -> str | None:
+    """Detect a request to start a fresh session or return to an older one."""
+    if _QUESTION_LEAD.match(text):
+        return None
+    if _NEW_SESSION_REQUEST.search(text):
+        return "new"
+    if _RESUME_SESSION_REQUEST.search(text):
+        return "resume"
+    return None
+
+
+def _path_intent(user_input: str) -> DirectIntent | None:
+    """A spoken absolute folder path means open it or allow work in it."""
+    match = _WINDOWS_PATH.search(user_input or "")
+    if not match:
+        return None
+    path = match.group(1).rstrip(".,;:")
+    if _EDITOR_HINT.search(user_input):
+        return DirectIntent("open_in_editor", {"path": path})
+    if _ACCESS_HINT.search(user_input):
+        return DirectIntent("grant_workspace_access", {"path": path})
+    return None
+
+
+def _office_intent(user_input: str, text: str) -> DirectIntent | None:
+    """Sheet, chart and resume requests that map to one office_document call."""
+    # The name comes from the original text: "named Pratik" must not become
+    # the sheet "pratik" just because the intent text was lowercased.
+    sheet_name = _new_sheet_name(user_input or text)
+    wants_columns = bool(_COLUMNS_REQUEST.search(text))
+    if sheet_name:
+        sheet_args: dict[str, Any] = {
+            "app": "excel",
+            "action": "add_sheet",
+            "name": sheet_name,
+        }
+        if wants_columns:
+            # One action, not two: the sheet arrives with its header row.
+            sheet_args["rows"] = [_EXPENSE_HEADERS]
+        return DirectIntent("office_document", sheet_args)
+    if wants_columns:
+        # No sheet name was spoken, so the user means the sheet in front of
+        # them: write the header row into the active one.
+        return DirectIntent(
+            "office_document",
+            {
+                "app": "excel",
+                "action": "write_cells",
+                "cell": "A1",
+                "rows": [_EXPENSE_HEADERS],
+            },
+        )
+    if _CHART_REQUEST.search(text):
+        args: dict[str, Any] = {
+            "app": "excel",
+            "action": "add_chart",
+            "chart_type": _chart_type(text),
+        }
+        range_match = _CHART_RANGE.search(user_input or "")
+        if range_match:
+            args["range"] = range_match.group(1).upper()
+        else:
+            # No range named: build the labelled sample table so the chart has
+            # data instead of plotting an empty sheet.
+            args["action"] = "sample_chart"
+        return DirectIntent("office_document", args)
+    dictated = _WRITE_TO_WORD_REQUEST.search(user_input or text)
+    if dictated:
+        body = dictated.group("text").strip(" .,;:-")
+        if len(body) >= _MIN_DICTATED_CHARS:
+            return DirectIntent(
+                "office_document",
+                {"app": "word", "action": "write_text", "text": body},
+            )
+    if _RESUME_REQUEST.search(text):
+        return DirectIntent(
+            "office_document",
+            {"app": "word", "action": "write_text", "text": _RESUME_TEMPLATE},
+        )
+    return None
+
+
+# Keyboard shortcuts the desktop uses every day. Walking a menu by voice
+# ("go to File, then Save As") is slower and more brittle than the accelerator
+# the application already ships with, and the keys go to whatever window has
+# focus, which is the one the user is looking at.
+_SHORTCUTS: tuple[tuple[str, str], ...] = (
+    (r"\bsave\s+as\b", "ctrl+shift+s"),
+    (r"\b(?:save|save\s+the\s+(?:file|document|sheet|project))\b", "ctrl+s"),
+    (r"\bundo\b", "ctrl+z"),
+    (r"\bredo\b", "ctrl+y"),
+    (r"\b(?:copy|copy\s+that|copy\s+this)\b", "ctrl+c"),
+    (r"\b(?:paste|paste\s+that|paste\s+this)\b", "ctrl+v"),
+    (r"\b(?:cut|cut\s+that|cut\s+this)\b", "ctrl+x"),
+    (r"\bselect\s+all\b", "ctrl+a"),
+    (r"\bfind\s+(?:in\s+this\s+page|on\s+this\s+page|the\s+word)\b", "ctrl+f"),
+    (r"\b(?:print|print\s+the\s+(?:file|document))\b", "ctrl+p"),
+    (r"\bnew\s+tab\b", "ctrl+t"),
+    (r"\b(?:close|shut)\s+(?:the\s+|this\s+)?tab\b", "ctrl+w"),
+    (r"\b(?:reopen|restore)\s+(?:the\s+)?(?:closed\s+)?tab\b", "ctrl+shift+t"),
+    (r"\b(?:switch|change)\s+(?:the\s+)?(?:window|app|application)\b", "alt+tab"),
+    (r"\brename\s+(?:it|this|that|the\s+(?:file|sheet|tab))\b", "f2"),
+    (r"\brefresh\s+(?:the\s+|this\s+)?(?:page|browser|window)\b", "f5"),
+)
+
+
+def _shortcut_intent(text: str) -> DirectIntent | None:
+    """Map "save as" and friends onto the accelerator the app already has."""
+    if _QUESTION_LEAD.match(text):
+        return None
+    if _WINDOWS_PATH.search(text):
+        # "copy the report to D:\Archive" is a file operation, not Ctrl+C.
+        return None
+    for pattern, keys in _SHORTCUTS:
+        if re.search(pattern, text, re.IGNORECASE):
+            return DirectIntent("press_keys", {"keys": keys})
+    return None
+
+
+# Well-known sites, so "open YouTube" goes to youtube.com instead of hunting
+# the Start Menu for a program that was never installed.
+_SITE_URLS: dict[str, str] = {
+    "youtube": "https://www.youtube.com",
+    "gmail": "https://mail.google.com",
+    "google": "https://www.google.com",
+    "wikipedia": "https://en.wikipedia.org",
+    "google maps": "https://maps.google.com",
+    "maps": "https://maps.google.com",
+    "github": "https://github.com",
+    "linkedin": "https://www.linkedin.com",
+    "reddit": "https://www.reddit.com",
+    "amazon": "https://www.amazon.in",
+    "flipkart": "https://www.flipkart.com",
+    "calendar": "https://calendar.google.com",
+    "drive": "https://drive.google.com",
+    "docs": "https://docs.google.com",
+    "sheets": "https://sheets.google.com",
+    "chatgpt": "https://chatgpt.com",
+    "stack overflow": "https://stackoverflow.com",
+}
+_SITE_VERB = re.compile(
+    r"\b(?:open|launch|start|go\s+to|show\s+me|bring\s+up|take\s+me\s+to)\b",
+    re.IGNORECASE,
+)
+
+
+def _site_intent(user_input: str) -> DirectIntent | None:
+    """Map "open YouTube" to the site, not to a program of that name."""
+    text = user_input or ""
+    if _QUESTION_LEAD.match(text) or not _SITE_VERB.search(text):
+        return None
+    if _named_app(text):
+        # "open outlook" is the installed program; only sites win here.
+        return None
+    lower = text.lower()
+    for name in sorted(_SITE_URLS, key=len, reverse=True):
+        if re.search(rf"\b{re.escape(name)}\b", lower):
+            args: dict[str, Any] = {"url": _SITE_URLS[name]}
+            if _NEW_TAB_HINT.search(text):
+                args["new_tab"] = True
+            return DirectIntent("browse_to", args)
+    return None
+
+
+def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911, PLR0912
     """Map an unambiguous spoken request to its single correct tool.
 
     Returns None for anything that needs the model (chatter, ambiguous asks,
@@ -435,6 +1398,11 @@ def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
     text = (user_input or "").lower().strip()
     if not text:
         return None
+    # A named site plus a search verb wins over the news tool: "open YouTube
+    # and search the Indian news" wants YouTube, not a headline list.
+    search_intent = _browser_search_intent(user_input)
+    if search_intent:
+        return search_intent
     if _NEWS_KEYWORD.search(text) or _NEWS_REQUEST.search(text):
         return DirectIntent(
             "get_top_news",
@@ -446,9 +1414,86 @@ def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
         return DirectIntent("get_network_status")
     if _SYSTEM_STATUS_INTENT.search(text):
         return DirectIntent("get_cpu_memory_disk_status")
+    system_intent = _system_intent(user_input, text)
+    if system_intent:
+        return system_intent
+    window_intent = _window_intent(text)
+    if window_intent:
+        return window_intent
+    # Accelerators first: "select all" and "click save" are the same keystroke
+    # the menu would send, and they do not depend on finding a control.
+    shortcut_intent = _shortcut_intent(user_input or text)
+    if shortcut_intent:
+        return shortcut_intent
+    click_intent = _click_intent(text)
+    if click_intent:
+        return click_intent
+    inventory = _desktop_inventory_intent(text)
+    if inventory:
+        return inventory
     if _OPEN_BROWSER_REQUEST.search(text):
         return DirectIntent("open_web_browser")
+    path_intent = _path_intent(user_input)
+    if path_intent:
+        return path_intent
+    office = _office_intent(user_input, text)
+    if office:
+        return office
+    site_intent = _site_intent(user_input or text)
+    if site_intent:
+        return site_intent
+    app = _requested_app(text)
+    if app:
+        return DirectIntent("open_application", {"name": app})
+    spoken_app = _spoken_app_name(user_input or text)
+    if spoken_app:
+        return DirectIntent("launch_app", {"name": spoken_app})
     return None
+
+
+# One spoken sentence often asks for several actions: "open Excel and add a
+# chart", "make a folder and copy the report into it". Splitting on the
+# conjunctions people actually say is what turns a command-by-command
+# assistant into one that finishes the job it was given.
+_SEQUENCE_SPLIT = re.compile(
+    r"\s*(?:;\s*|,?\s+and\s+then\s+|,?\s+then\s+|,?\s+after that\s+"
+    r"|,?\s+and\s+also\s+|,?\s+plus\s+|,?\s+and\s+)\s*",
+    re.IGNORECASE,
+)
+
+# A search or news request carries its payload in the whole sentence, so
+# splitting it would cut the query in half.
+_ATOMIC_TOOL_IDS = frozenset({"browse_to", "open_url", "get_top_news", "web_search"})
+
+# Two actions is the smallest thing worth calling a sequence.
+_MIN_SEQUENCE_STEPS = 2
+
+
+def plan_intent_sequence(user_input: str) -> list[DirectIntent]:
+    """Every action one sentence asks for, in the order it was spoken.
+
+    The single-intent planner keeps only one action per turn, so a compound
+    request silently lost the rest of itself. This returns all of them, and
+    falls back to the whole-sentence intent whenever splitting would do harm.
+    """
+    text = (user_input or "").strip()
+    if not text:
+        return []
+    whole = plan_direct_intent(text)
+    clauses = [clause.strip() for clause in _SEQUENCE_SPLIT.split(text) if clause.strip()]
+    if len(clauses) < _MIN_SEQUENCE_STEPS:
+        return [whole] if whole else []
+    steps = [intent for intent in (plan_direct_intent(clause) for clause in clauses) if intent]
+    if len(steps) < _MIN_SEQUENCE_STEPS:
+        return [whole] if whole else steps
+    if whole is not None and (whole.tool_id in _ATOMIC_TOOL_IDS or whole.args.get("rows")):
+        # The whole sentence is one action with a payload of its own.
+        return [whole]
+    return steps
+
+
+# Speaking every open window would take a minute; the rest are summarised.
+_MAX_LISTED_WINDOWS = 8
 
 
 def format_direct_result(  # noqa: PLR0911, PLR0912
@@ -503,6 +1548,53 @@ def format_direct_result(  # noqa: PLR0911, PLR0912
         if not parts:
             return "I could not read the system load."
         return f"Current load: {', '.join(parts)}."
+    if intent.tool_id == "open_application":
+        return f"Opening {intent.args.get('name', 'the app')}."
+    if intent.tool_id == "list_windows":
+        windows = data.get("windows") or []
+        count = int(data.get("count") or len(windows))
+        if not windows:
+            return "I cannot see any open windows."
+        titles = [
+            str(item.get("title", "")).strip()
+            for item in windows
+            if str(item.get("title", "")).strip()
+        ]
+        unique = list(dict.fromkeys(titles))
+        listing = "; ".join(unique[:_MAX_LISTED_WINDOWS])
+        hidden = len(unique) - _MAX_LISTED_WINDOWS
+        more = f" and {hidden} more" if hidden > 0 else ""
+        return f"You have {count} windows open: {listing}{more}."
+    # Everything else answers with the tool's own verified sentence: the tool
+    # only speaks after it re-read the machine and confirmed the change, and
+    # "Moved Chrome to the right half of the screen." beats a template.
+    if intent.tool_id in (
+        "launch_app",
+        "arrange_window",
+        "press_keys",
+        "set_volume",
+        "change_volume",
+        "set_brightness",
+        "lock_workstation",
+        "capture_screen",
+        "read_screen_text",
+        "create_folder",
+        "copy_path",
+        "open_folder",
+        "read_document",
+        "compare_documents",
+        "find_in_document",
+        "office_document",
+        "grant_workspace_access",
+        "open_in_editor",
+        "run_coding_agent",
+        "open_url",
+        "browse_to",
+        "click_element",
+        "list_elements",
+    ):
+        detail = _humanize_tool_message(result.message)
+        return f"{detail}." if detail else "Done."
     if intent.tool_id == "open_web_browser":
         return "Opening your browser."
     return ""
@@ -548,6 +1640,18 @@ class TurnRecord:
     context: dict[str, Any] = field(default_factory=dict)
     started_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     completed_at: str | None = None
+
+
+def _relevant_tools(tools: list[ToolDefinition], user_input: str) -> list[ToolDefinition]:
+    """Tools worth advertising for this sentence, core families first."""
+    text = (user_input or "").lower()
+    groups = {"core"}
+    for group, hints in _TOOL_GROUP_HINTS.items():
+        if any(hint in text for hint in hints):
+            groups.add(group)
+    chosen = [tool for tool in tools if tool.group in groups]
+    chosen.sort(key=lambda tool: (tool.group != "core", tool.id))
+    return chosen[:_MAX_CATALOG_TOOLS]
 
 
 class Orchestrator:
@@ -614,6 +1718,31 @@ class Orchestrator:
                 turn_id=request_id,
             )
 
+            # ── Step 1b: session control -----------------------------------
+            # The desktop owns the active conversation id, so switching
+            # sessions is a request to the UI, not a sidecar write.
+            session_action = _session_intent(user_input)
+            if session_action:
+                turn.category = CATEGORY_CONVERSATION
+                turn.final_response = (
+                    "Starting a new session."
+                    if session_action == "new"
+                    else "Picking up the previous session."
+                )
+                yield SessionEvent(action=session_action, conversation_id=conversation_id)
+                yield TranscriptEvent(
+                    role="assistant",
+                    text=turn.final_response,
+                    is_final=True,
+                    turn_id=request_id,
+                )
+                turn.completed_at = datetime.now(UTC).isoformat()
+                self._persist_turn(turn)
+                yield self._turn_latency(turn_started, request_id)
+                async for event in self._emit_idle_transition(request_id, conversation_id):
+                    yield event
+                return
+
             # ── Step 2: classify request ----------------------------------
             category = self._classify(user_input)
             turn.category = category
@@ -651,6 +1780,9 @@ class Orchestrator:
             else:
                 turn.final_response = direct_response
                 final_response = direct_response
+
+            # Nothing may claim an action that never ran.
+            final_response = _guard_completion_claim(turn, final_response, request_id)
 
             # ── Step 10 (cont.): produce final response -------------------
             if final_response:
@@ -699,50 +1831,58 @@ class Orchestrator:
         request needs the model, or that policy wants an approval card — the
         regular tool loop handles confirmation in that case.
         """
-        intent = plan_direct_intent(user_input)
-        if intent is None:
+        intents = plan_intent_sequence(user_input)
+        if not intents:
             return None, None
-        tool = self.registry.get(intent.tool_id)
-        if tool is None:
-            return None, None
-        definition = tool.definition
-        policy_result = self.policy.evaluate(
-            tool_id=intent.tool_id,
-            args=intent.args,
-            risk_level=RiskLevel(int(definition.risk_level)),
-            permission_category=definition.permission_category,
-        )
-        if policy_result.decision.value != "allow":
-            return None, None
+        # Authorize every step before running any of them: a half-finished
+        # sequence would leave the desktop in a state nobody asked for.
+        for intent in intents:
+            tool = self.registry.get(intent.tool_id)
+            if tool is None:
+                return None, None
+            definition = tool.definition
+            policy_result = self.policy.evaluate(
+                tool_id=intent.tool_id,
+                args=intent.args,
+                risk_level=RiskLevel(int(definition.risk_level)),
+                permission_category=definition.permission_category,
+            )
+            if policy_result.decision.value != "allow":
+                return None, None
 
-        started = time.monotonic()
-        result = self.registry.execute(intent.tool_id, intent.args)
-        duration_ms = (time.monotonic() - started) * 1000
-        turn.tool_calls.append(
-            {
-                "tool_id": intent.tool_id,
-                "arguments": intent.args,
-                "source": "direct_intent",
-            }
-        )
-        turn.tool_results.append(
-            {
-                "tool_id": intent.tool_id,
-                "ok": result.ok,
-                "verdict": result.verdict or ("done" if result.ok else "failed"),
-            }
-        )
-        response = format_direct_result(intent, result)
-        event = ToolResultEvent(
-            tool_id=intent.tool_id,
-            success=result.ok,
-            error=result.message if not result.ok else None,
-            duration_ms=duration_ms,
-            request_id=request_id,
-            conversation_id=conversation_id,
-            verdict=result.verdict or ("done" if result.ok else "failed"),
-        )
-        return event, (response or None)
+        responses: list[str] = []
+        last_event: ToolResultEvent | None = None
+        for intent in intents:
+            started = time.monotonic()
+            result = self.registry.execute(intent.tool_id, intent.args)
+            duration_ms = (time.monotonic() - started) * 1000
+            turn.tool_calls.append(
+                {
+                    "tool_id": intent.tool_id,
+                    "arguments": intent.args,
+                    "source": "direct_intent",
+                }
+            )
+            turn.tool_results.append(
+                {
+                    "tool_id": intent.tool_id,
+                    "ok": result.ok,
+                    "verdict": result.verdict or ("done" if result.ok else "failed"),
+                }
+            )
+            response = format_direct_result(intent, result)
+            if response:
+                responses.append(response)
+            last_event = ToolResultEvent(
+                tool_id=intent.tool_id,
+                success=result.ok,
+                error=result.message if not result.ok else None,
+                duration_ms=duration_ms,
+                request_id=request_id,
+                conversation_id=conversation_id,
+                verdict=result.verdict or ("done" if result.ok else "failed"),
+            )
+        return last_event, (" ".join(responses) or None)
 
     # ── classification -----------------------------------------------------
 
@@ -861,7 +2001,7 @@ class Orchestrator:
             catalog = "\n".join(
                 f"- {tool.id}: {tool.description} "
                 f"args={json.dumps(tool.input_schema.get('properties', {}))}"
-                for tool in self.registry.list_tools()
+                for tool in _relevant_tools(self.registry.list_tools(), user_input)
             )
             messages.append(
                 {
@@ -869,11 +2009,14 @@ class Orchestrator:
                     "content": (
                         "Available tools (use only these exact ids):\n"
                         f"{catalog}\n"
-                        "For multi-step desktop work — clicking, typing inside an "
-                        "app, navigating a UI, or any task phrased as operating "
-                        "the computer — propose windows_agent with the user's "
-                        "request. Use open_application only to launch an app and "
-                        "focus_window to bring one forward. "
+                        "Prefer the concrete tool that does the job: launch_app to "
+                        "start anything installed, arrange_window to move or snap a "
+                        "window, press_keys or click_at to drive an app, "
+                        "office_document to change an Excel or Word file, "
+                        "read_document/compare_documents for files, capture_screen "
+                        "or read_screen_text to see the screen, and set_volume, "
+                        "set_brightness, lock_workstation or battery_status for the "
+                        "machine. Use windows_agent only when no concrete tool fits. "
                         "Propose at most one tool call. If no tool is needed, answer "
                         "the user directly in plain text."
                     ),
@@ -897,10 +2040,15 @@ class Orchestrator:
             for event in events:
                 yield event
             if should_stop:
-                if proposal_text.strip():
-                    turn.final_response = proposal_text
+                # A text-only "proposal" is still raw model output and is often
+                # a reasoning trace ("The conversation shows that the user is
+                # asking for information about a meeting"), so it goes through
+                # the same guard as a streamed answer.
+                cleaned_proposal = clean_spoken_text(proposal_text)
+                if cleaned_proposal:
+                    turn.final_response = cleaned_proposal
                     return
-                # Empty proposal → fall through to a streamed answer.
+                # Empty or pure scratchpad → fall through to a streamed answer.
                 break
 
         # Final conversational answer: streamed token by token. Also the safety
@@ -917,7 +2065,7 @@ class Orchestrator:
             yield event
         turn.final_response = "".join(chunks)
 
-    async def _handle_tool_category(  # noqa: PLR0911, PLR0915 - explicit pipeline
+    async def _handle_tool_category(  # noqa: PLR0911, PLR0912, PLR0915 - explicit pipeline
         self,
         messages: list[dict[str, Any]],
         category: str,
@@ -1171,6 +2319,22 @@ class Orchestrator:
 
         # ── Step 9: answer honestly, then return the result to the model ------
         verdict = result.verdict or ("done" if result.ok else "failed")
+        if verdict == "done":
+            # Speak the verified outcome ourselves and stop. Returning to the
+            # model for a second round is what produced the silent failures:
+            # it re-proposed the same call, loop prevention rejected it, and
+            # the turn ended on the canned "I did not get a reply" line even
+            # though the action had already succeeded.
+            final_response = spoken_tool_success(result.message)
+            events.append(
+                TranscriptEvent(
+                    role="assistant",
+                    text=final_response,
+                    is_final=False,
+                    turn_id=request_id,
+                )
+            )
+            return True, final_response
         if verdict in ("unverified", "failed", "ask", "started"):
             # Asking a small model to rephrase a non-success verdict produced
             # the bare word "unverified" as the whole reply. Say it ourselves.
@@ -1257,7 +2421,10 @@ class Orchestrator:
             f"Current local date and time: {now}. "
             "Available context: " + json.dumps(context)[:1000] + ". "
             "Rules: (1) Never pretend you performed an action you did not. "
-            "(2) Every tool call must be approved by the user unless level 0. "
+            "(2) Read-only tools and reversible desktop actions run without a "
+            "prompt; destructive ones (delete, move, rename, clicking, sleep, "
+            "coding agents) show the user an approval card, so never claim you "
+            "already did one of those. "
             "(3) Never execute shell, eval, or arbitrary commands. "
             "(4) Keep responses concise and helpful. "
             "(5) Every tool result carries a verdict you must speak honestly: "
@@ -1322,6 +2489,27 @@ class Orchestrator:
             return None
         return bool(loaded)
 
+    async def _retry_simple_answer(
+        self, messages: list[dict[str, Any]], model: str | None = None
+    ) -> str:
+        """One plain-prompt attempt at a real answer after a scratchpad-only reply."""
+        retry_messages = _plain_retry_messages(messages)
+        if not retry_messages:
+            return ""
+        parts: list[str] = []
+
+        async def _collect() -> None:
+            stream = self.llm.chat_stream(
+                messages=retry_messages, temperature=0.3, model=model
+            ).__aiter__()
+            parts.extend([delta async for delta in stream if delta])
+
+        try:
+            await asyncio.wait_for(_collect(), timeout=RETRY_ANSWER_TIMEOUT_S)
+        except Exception:  # noqa: BLE001 — a failed retry is not a turn error
+            return ""
+        return clean_spoken_text("".join(parts))
+
     async def _stream_conversational(  # noqa: PLR0912, PLR0915
         self,
         messages: list[dict[str, Any]],
@@ -1343,6 +2531,10 @@ class Orchestrator:
         # unfiltered, so normal answers keep their streaming feel.
         held = ""
         released = False
+        # Everything actually spoken this turn, so a loop that starts after the
+        # opening sentence is cut instead of repeating to the token limit.
+        emitted = ""
+        yielded = 0
         try:
             stream = self.llm.chat_stream(
                 messages=messages, temperature=0.3, model=model
@@ -1362,13 +2554,29 @@ class Orchestrator:
                     continue
                 if first_token:
                     first_token = False
-                    extra: dict[str, object] = {
-                        "duration_ms": (time.monotonic() - started) * 1000.0
+                    details: dict[str, object] = {
+                        "duration_ms": round((time.monotonic() - started) * 1000.0)
                     }
                     if warm is not None:
-                        extra["warm"] = warm
-                    logger.info("first_token_latency_ms", extra=extra)
+                        details["warm"] = warm
+                    if model:
+                        details["model"] = model
+                    log_event(
+                        "jarvis.orchestration.orchestrator",
+                        "first_token_latency",
+                        details=details,
+                    )
                 if released:
+                    emitted += delta
+                    if _is_repetition_loop(emitted):
+                        log_event(
+                            "jarvis.orchestration.orchestrator",
+                            "repetition_loop_truncated",
+                            level="warning",
+                            details={"chars": len(emitted)},
+                        )
+                        break
+                    yielded += 1
                     yield StreamChunkEvent(delta=delta, turn_id=turn_id)
                     continue
                 held += delta
@@ -1380,27 +2588,41 @@ class Orchestrator:
                     # Everything held so far was scratchpad; keep holding.
                     continue
                 released = True
+                emitted += cleaned
+                yielded += 1
                 yield StreamChunkEvent(delta=cleaned, turn_id=turn_id)
             if held:
                 cleaned = clean_spoken_text(held)
                 if cleaned:
                     released = True
+                    emitted += cleaned
+                    yielded += 1
                     yield StreamChunkEvent(delta=cleaned, turn_id=turn_id)
-                else:
+                elif not _is_repetition_loop(held):
                     # The guard may only ever trim scratchpad, never swallow a
                     # whole answer: the user asked a question and the model
                     # replied with something, so speak it rather than apologise.
                     released = True
+                    yielded += 1
                     yield StreamChunkEvent(delta=held.strip(), turn_id=turn_id)
-            if not released:
+            if yielded == 0:
+                # Nothing survived the scratchpad filter. Give the model one
+                # plain-prompt chance, then apologise in plain language instead
+                # of the old technical "language model" wording.
+                retry = await self._retry_simple_answer(messages, model=model)
                 yield StreamChunkEvent(
-                    delta="I did not get a reply from the language model. "
-                    "Please try that again.",
+                    delta=retry or "Sorry, I didn't catch that. Could you say it again?",
                     turn_id=turn_id,
                 )
         except TimeoutError:
             await self._cancel_generation()
             if first_token:
+                # Silence was the worst possible outcome: the user heard
+                # nothing for 20 s and asked "are you there?". Always speak.
+                yield StreamChunkEvent(
+                    delta="The model is not responding. Please try again.",
+                    turn_id=turn_id,
+                )
                 yield AssistantErrorEvent(
                     code="first_token_timeout",
                     message="The language model took too long to start responding. "

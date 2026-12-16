@@ -148,9 +148,7 @@ export function VoiceOrb({ className = "" }: VoiceOrbProps) {
         </p>
       ) : null}
       {isThinking && (
-        <p className="text-xs text-status-idle">
-          Generating reply… (large models can take 30-120s)
-        </p>
+        <p className="text-xs text-status-idle">Generating reply…</p>
       )}
       {!micEnabled && (
         <p className="text-xs text-status-idle">Microphone disabled</p>

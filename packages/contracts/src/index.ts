@@ -104,6 +104,12 @@ export interface ModelStatusEvent {
   error?: string;
 }
 
+export interface SessionEvent {
+  type: "session";
+  action: "new" | "resume";
+  conversation_id?: string;
+}
+
 export type AssistantEvent =
   | StateTransitionEvent
   | AssistantErrorEvent
@@ -114,7 +120,8 @@ export type AssistantEvent =
   | ApprovalEvent
   | TranscriptEvent
   | StreamChunkEvent
-  | ModelStatusEvent;
+  | ModelStatusEvent
+  | SessionEvent;
 
 export interface ToolSchema {
   id: string;

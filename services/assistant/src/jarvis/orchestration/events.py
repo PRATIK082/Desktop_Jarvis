@@ -158,6 +158,19 @@ class ModelStatusEvent:
     error: str | None = None
 
 
+@dataclass
+class SessionEvent:
+    """The user asked to start a fresh session or go back to an older one.
+
+    The desktop owns the active conversation id, so the sidecar cannot switch
+    it: it asks, and the store does the switch.
+    """
+
+    type: Literal["session"] = "session"
+    action: str = "new"
+    conversation_id: str | None = None
+
+
 # Union type for type checking.
 AssistantEvent = (
     StateTransitionEvent
@@ -170,6 +183,7 @@ AssistantEvent = (
     | TranscriptEvent
     | StreamChunkEvent
     | ModelStatusEvent
+    | SessionEvent
 )
 
 
