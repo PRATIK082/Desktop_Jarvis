@@ -33,9 +33,20 @@ def test_read_only_spoken_tools_are_auto_approved(tool_id: str, category: str) -
 
 def test_bumping_the_risk_level_restores_the_approval_card() -> None:
     result = PolicyEngine().evaluate(
-        tool_id="get_top_news",
+        tool_id="get_network_status",
         args={},
         risk_level=RiskLevel.LEVEL_2,
         permission_category="network:read",
     )
     assert result.decision is PolicyDecision.REQUIRE_APPROVAL
+
+
+def test_benign_news_read_is_still_auto_approved_at_level2() -> None:
+    """get_top_news is on the benign desktop map, so a bump still allows it."""
+    result = PolicyEngine().evaluate(
+        tool_id="get_top_news",
+        args={},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category="network:read",
+    )
+    assert result.decision is PolicyDecision.ALLOW

@@ -32,6 +32,7 @@ _NOTEPAD_ENTRY = {"name": "Notepad", "target": "n.exe", "source": "start_menu"}
 @pytest.fixture
 def windows(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(win_backend, "_is_windows", lambda: True)
+    monkeypatch.setattr(win_backend, "_CLIPBOARD_RESTORE_DELAY_S", 0.0)
 
 
 def _forbidden(*_args: Any, **_kwargs: Any) -> Any:
@@ -152,7 +153,7 @@ def test_click_delegates_to_input_bridge(monkeypatch: pytest.MonkeyPatch, window
 
     def fake_click(x: int, y: int, button: str, clicks: int) -> dict[str, Any]:
         calls.append((x, y, button, clicks))
-        return {"ok": True, "clicks": clicks}
+        return {"ok": True, "clicks": clicks, "moved": True, "cursor_x": x, "cursor_y": y}
 
     monkeypatch.setattr(input_mod, "_send_click", fake_click)
     backend = win_backend.WindowsBackend()
@@ -173,6 +174,8 @@ def test_click_rejects_bad_button_and_failed_script(
         backend.click(1, 2, "sideways")
     with pytest.raises(RuntimeError, match="whole number"):
         backend.click(1, 2, count=True)  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="at least 1"):
+        backend.click(1, 2, count=0)
 
     monkeypatch.setattr(
         input_mod,
@@ -183,12 +186,43 @@ def test_click_rejects_bad_button_and_failed_script(
         backend.click(1, 2)
 
 
+def test_click_verifies_pointer_readback(monkeypatch: pytest.MonkeyPatch, windows: None) -> None:
+    backend = win_backend.WindowsBackend()
+    monkeypatch.setattr(
+        input_mod,
+        "_send_click",
+        lambda x, y, button, clicks: {
+            "ok": True,
+            "clicks": clicks,
+            "moved": False,
+            "cursor_x": x,
+            "cursor_y": y,
+        },
+    )
+    with pytest.raises(RuntimeError, match="could not move the pointer"):
+        backend.click(10, 20)
+
+    monkeypatch.setattr(
+        input_mod,
+        "_send_click",
+        lambda x, y, button, clicks: {
+            "ok": True,
+            "clicks": clicks,
+            "moved": True,
+            "cursor_x": 3,
+            "cursor_y": 4,
+        },
+    )
+    with pytest.raises(RuntimeError, match="read back as 3,4"):
+        backend.click(10, 20)
+
+
 def test_double_click_sends_two_left_clicks(monkeypatch: pytest.MonkeyPatch, windows: None) -> None:
     calls: list[tuple[int, int, str, int]] = []
 
     def fake_click(x: int, y: int, button: str, clicks: int) -> dict[str, Any]:
         calls.append((x, y, button, clicks))
-        return {"ok": True, "clicks": clicks}
+        return {"ok": True, "clicks": clicks, "moved": True, "cursor_x": x, "cursor_y": y}
 
     monkeypatch.setattr(input_mod, "_send_click", fake_click)
 
@@ -203,7 +237,7 @@ def test_drag_sends_start_and_end_payload(monkeypatch: pytest.MonkeyPatch, windo
 
     def fake_ps(script: str, payload: dict[str, Any] | None, timeout: float) -> dict[str, Any]:
         calls.update({"script": script, "payload": payload})
-        return {"ok": True}
+        return {"ok": True, "moved": True, "cursor_x": 30, "cursor_y": 40}
 
     monkeypatch.setattr(win_backend, "_run_ps_json", fake_ps)
 
@@ -211,7 +245,34 @@ def test_drag_sends_start_and_end_payload(monkeypatch: pytest.MonkeyPatch, windo
 
     assert calls["script"] == win_backend._DRAG_SCRIPT
     assert calls["payload"] == {"x1": 1, "y1": 2, "x2": 30, "y2": 40}
+    assert "EnableDpiAwareness" in calls["script"]
     assert message == "Dragged from 1,2 to 30,40."
+
+
+def test_drag_reports_move_failure_and_unconfirmed_end(
+    monkeypatch: pytest.MonkeyPatch, windows: None
+) -> None:
+    backend = win_backend.WindowsBackend()
+    monkeypatch.setattr(
+        win_backend,
+        "_run_ps_json",
+        lambda script, payload, timeout: {"ok": False, "error": "move_failed"},
+    )
+    with pytest.raises(RuntimeError, match="could not move the pointer to 1,2"):
+        backend.drag(1, 2, 30, 40)
+
+    monkeypatch.setattr(
+        win_backend,
+        "_run_ps_json",
+        lambda script, payload, timeout: {
+            "ok": True,
+            "moved": True,
+            "cursor_x": 90,
+            "cursor_y": 90,
+        },
+    )
+    with pytest.raises(RuntimeError, match="read back as 90,90"):
+        backend.drag(1, 2, 30, 40)
 
 
 def test_scroll_clamps_and_reports(monkeypatch: pytest.MonkeyPatch, windows: None) -> None:
@@ -219,7 +280,7 @@ def test_scroll_clamps_and_reports(monkeypatch: pytest.MonkeyPatch, windows: Non
 
     def fake_ps(script: str, payload: dict[str, Any] | None, timeout: float) -> dict[str, Any]:
         calls.update({"script": script, "payload": payload})
-        return {"ok": True}
+        return {"ok": True, "moved": True, "cursor_x": 7, "cursor_y": 8}
 
     monkeypatch.setattr(win_backend, "_run_ps_json", fake_ps)
     backend = win_backend.WindowsBackend()
@@ -228,18 +289,46 @@ def test_scroll_clamps_and_reports(monkeypatch: pytest.MonkeyPatch, windows: Non
 
     assert calls["script"] == win_backend._SCROLL_SCRIPT
     assert calls["payload"] == {"x": 7, "y": 8, "dx": 20, "dy": -4}
+    assert "EnableDpiAwareness" in calls["script"]
     assert message == "Scrolled by 20,-4 at 7,8."
 
     monkeypatch.setattr(win_backend, "_run_ps_json", _forbidden)
     assert backend.scroll(7, 8, 0, 0) == "Nothing to scroll."
 
 
-def test_type_text_uses_clipboard_and_paste_shortcut(
+def test_scroll_reports_move_failure_and_unconfirmed_pointer(
+    monkeypatch: pytest.MonkeyPatch, windows: None
+) -> None:
+    backend = win_backend.WindowsBackend()
+    monkeypatch.setattr(
+        win_backend,
+        "_run_ps_json",
+        lambda script, payload, timeout: {"ok": False, "error": "move_failed"},
+    )
+    with pytest.raises(RuntimeError, match="could not move the pointer to 7,8"):
+        backend.scroll(7, 8, 0, 2)
+
+    monkeypatch.setattr(
+        win_backend,
+        "_run_ps_json",
+        lambda script, payload, timeout: {
+            "ok": True,
+            "moved": True,
+            "cursor_x": 0,
+            "cursor_y": 0,
+        },
+    )
+    with pytest.raises(RuntimeError, match="read back as 0,0"):
+        backend.scroll(7, 8, 0, 2)
+
+
+def test_type_text_uses_clipboard_restores_it_and_pastes(
     monkeypatch: pytest.MonkeyPatch, windows: None
 ) -> None:
     clipboard: list[str] = []
     combos: list[str] = []
 
+    monkeypatch.setattr(win_backend, "_get_clipboard_text", lambda: "previous")
     monkeypatch.setattr(win_backend, "_set_clipboard", lambda text: clipboard.append(text) or True)
     monkeypatch.setattr(
         input_mod,
@@ -250,21 +339,139 @@ def test_type_text_uses_clipboard_and_paste_shortcut(
 
     message = backend.type_text("hello")
 
-    assert clipboard == ["hello"]
+    assert clipboard == ["hello", "previous"]
     assert combos == ["Ctrl+V"]
     assert message == "Typed 5 characters into the focused window."
     assert backend.type_text("") == "No text to type."
-    assert clipboard == ["hello"]
+    assert clipboard == ["hello", "previous"]
+    assert combos == ["Ctrl+V"]
 
 
-def test_type_text_fails_when_clipboard_or_paste_fails(
+def test_type_text_notes_when_clipboard_cannot_be_restored(
     monkeypatch: pytest.MonkeyPatch, windows: None
 ) -> None:
+    calls: list[str] = []
+
+    def fake_set(text: str) -> bool:
+        calls.append(text)
+        return text != "previous"
+
+    monkeypatch.setattr(win_backend, "_get_clipboard_text", lambda: "previous")
+    monkeypatch.setattr(win_backend, "_set_clipboard", fake_set)
+    monkeypatch.setattr(
+        input_mod, "_send_combo", lambda combo, repeat: {"ok": True, "sent": ["Ctrl", "V"]}
+    )
+
+    message = win_backend.WindowsBackend().type_text("hello")
+
+    assert calls == ["hello", "previous"]
+    assert message.endswith("The previous clipboard could not be restored.")
+
+
+def test_type_text_falls_back_to_direct_typing_without_clipboard(
+    monkeypatch: pytest.MonkeyPatch, windows: None
+) -> None:
+    scripts: list[str] = []
+    monkeypatch.setattr(win_backend, "_get_clipboard_text", lambda: None)
+    monkeypatch.setattr(win_backend, "_set_clipboard", _forbidden)
+    monkeypatch.setattr(input_mod, "_send_combo", _forbidden)
+
+    def fake_ps(script: str, payload: dict[str, Any] | None, timeout: float) -> dict[str, Any]:
+        scripts.append(script)
+        assert payload == {"text": "hello"}
+        return {"ok": True, "typed": 5}
+
+    monkeypatch.setattr(win_backend, "_run_ps_json", fake_ps)
+
+    message = win_backend.WindowsBackend().type_text("hello")
+
+    assert scripts == [win_backend._TYPE_TEXT_SCRIPT]
+    assert message == "Typed 5 characters into the focused window."
+
+
+def test_type_text_falls_back_when_clipboard_or_paste_fails(
+    monkeypatch: pytest.MonkeyPatch, windows: None
+) -> None:
+    clipboard: list[str] = []
+    monkeypatch.setattr(win_backend, "_get_clipboard_text", lambda: "previous")
+    monkeypatch.setattr(win_backend, "_set_clipboard", lambda text: clipboard.append(text) or False)
+    monkeypatch.setattr(
+        win_backend,
+        "_run_ps_json",
+        lambda script, payload, timeout: {"ok": True, "typed": 5},
+    )
+
+    message = win_backend.WindowsBackend().type_text("hello")
+
+    assert clipboard == ["hello"]
+    assert message == "Typed 5 characters into the focused window."
+
+    clipboard.clear()
+    restored: list[str] = []
+    monkeypatch.setattr(
+        win_backend,
+        "_set_clipboard",
+        lambda text: restored.append(text) or (text == "hello"),
+    )
+    monkeypatch.setattr(
+        input_mod,
+        "_send_combo",
+        lambda combo, repeat: {"ok": False, "error": "unsupported_key", "token": "V"},
+    )
+
+    message = win_backend.WindowsBackend().type_text("hello")
+
+    assert restored == ["hello", "previous"]
+    assert message == "Typed 5 characters into the focused window."
+
+
+def test_type_text_reports_failure_when_clipboard_and_typing_fail(
+    monkeypatch: pytest.MonkeyPatch, windows: None
+) -> None:
+    monkeypatch.setattr(win_backend, "_get_clipboard_text", lambda: "previous")
     monkeypatch.setattr(win_backend, "_set_clipboard", lambda text: False)
+    monkeypatch.setattr(
+        win_backend,
+        "_run_ps_json",
+        lambda script, payload, timeout: {"ok": False, "error": "sendinput_failed"},
+    )
     backend = win_backend.WindowsBackend()
 
-    with pytest.raises(RuntimeError, match="clipboard"):
+    with pytest.raises(RuntimeError, match="could not type the text"):
         backend.type_text("hello")
+
+
+def test_clipboard_helpers_use_fixed_scripts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: dict[str, Any] = {}
+
+    def fake_ps(script: str, *, timeout: float = 0.0, stdin_text: str | None = None) -> Any:
+        calls.update({"script": script, "timeout": timeout, "stdin_text": stdin_text})
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(common_mod, "run_powershell", fake_ps)
+    assert win_backend._set_clipboard("hi there") is True
+    assert calls["script"] == win_backend._SET_CLIPBOARD_SCRIPT
+    assert calls["stdin_text"] == "hi there"
+    assert "Set-Clipboard -Value" in calls["script"]
+
+    monkeypatch.setattr(
+        common_mod,
+        "run_powershell_json",
+        lambda script, *, timeout=0.0, stdin_text=None: {
+            "ok": True,
+            "text": "old text",
+        },
+    )
+    assert win_backend._get_clipboard_text() == "old text"
+
+    monkeypatch.setattr(
+        common_mod,
+        "run_powershell_json",
+        lambda script, *, timeout=0.0, stdin_text=None: {"ok": False, "text": ""},
+    )
+    assert win_backend._get_clipboard_text() is None
 
 
 def test_press_keys_validates_and_maps_aliases(
@@ -328,6 +535,31 @@ def test_hold_and_release_send_canonical_key(
         backend.hold_key("definitely-not-a-key")
 
 
+def test_hold_key_accepts_cmd_and_meta_aliases(
+    monkeypatch: pytest.MonkeyPatch, windows: None
+) -> None:
+    keys: list[str] = []
+
+    def fake_ps(script: str, payload: dict[str, Any] | None, timeout: float) -> dict[str, Any]:
+        assert payload is not None
+        keys.append(str(payload["key"]))
+        return {"ok": True}
+
+    monkeypatch.setattr(win_backend, "_run_ps_json", fake_ps)
+    backend = win_backend.WindowsBackend()
+
+    assert backend.hold_key("cmd") == "Holding Win."
+    assert backend.release_key("meta") == "Released Win."
+    assert keys == ["Win", "Win"]
+
+
+def test_hold_script_supports_every_allowlisted_key() -> None:
+    script = win_backend._HOLD_SCRIPT
+    names = set(input_mod._NAMED_KEYS.values()) | set(input_mod._MODIFIERS.values())
+    missing = [name for name in sorted(names) if f"'{name}'" not in script]
+    assert missing == []
+
+
 # ── open_target ─────────────────────────────────────────────────────────
 
 
@@ -361,6 +593,18 @@ def test_open_target_rejects_unsafe_schemes_and_control_chars(
             backend.open_target(target)
     with pytest.raises(RuntimeError, match="control characters"):
         backend.open_target("https://example.com/\ncalc")
+
+
+def test_open_target_rejects_incomplete_links(
+    monkeypatch: pytest.MonkeyPatch, windows: None
+) -> None:
+    monkeypatch.setattr(win_backend, "_open_in_browser", _forbidden)
+
+    backend = win_backend.WindowsBackend()
+    with pytest.raises(RuntimeError, match="needs a web address"):
+        backend.open_target("https://")
+    with pytest.raises(RuntimeError, match="no recipient"):
+        backend.open_target("mailto:")
 
 
 def test_open_target_fails_when_browser_refuses(
@@ -398,6 +642,23 @@ def test_open_target_rejects_missing_windows_path(
 
     with pytest.raises(RuntimeError, match="does not exist"):
         win_backend.WindowsBackend().open_target(r"C:\definitely\missing\file.txt")
+
+
+def test_open_target_normalizes_bare_drive_and_drive_phrase(
+    monkeypatch: pytest.MonkeyPatch, windows: None
+) -> None:
+    opened: list[str] = []
+    monkeypatch.setattr(win_backend.os.path, "exists", lambda path: path == "C:\\")
+    monkeypatch.setattr(win_backend, "_startfile", opened.append)
+    monkeypatch.setattr(win_backend, "_launch_app_by_name", _forbidden)
+    backend = win_backend.WindowsBackend()
+
+    assert backend.open_target("C:") == "Opened C:\\."
+    assert backend.open_target("C:/") == "Opened C:\\."
+    assert backend.open_target("c drive") == "Opened C:\\."
+    assert backend.open_target("drive C") == "Opened C:\\."
+    assert backend.open_target("the C drive") == "Opened C:\\."
+    assert opened == ["C:\\"] * 5
 
 
 def test_open_target_resolves_app_name_dynamically(
@@ -578,6 +839,32 @@ def test_copy_region_copies_text_to_clipboard(
     assert clipboard == ["hello screen"]
 
 
+def test_inspect_truncates_but_copy_region_copies_full_text(
+    monkeypatch: pytest.MonkeyPatch, windows: None
+) -> None:
+    long_text = "x" * (win_backend._MAX_INSPECT_CHARS + 500)
+    _fake_vision(
+        monkeypatch,
+        image={"bytes": 2048, "width": 100, "height": 50},
+        error=None,
+        text=long_text,
+        engine="windows",
+    )
+    clipboard: list[str] = []
+    monkeypatch.setattr(win_backend, "_set_clipboard", lambda text: clipboard.append(text) or True)
+    backend = win_backend.WindowsBackend()
+
+    inspected = backend.inspect(10, 20, 100, 50)
+    assert inspected["ok"] is True
+    assert len(inspected["text"]) == win_backend._MAX_INSPECT_CHARS
+    assert inspected["truncated"] is True
+
+    copied = backend.copy_region(10, 20, 100, 50)
+    assert copied["ok"] is True
+    assert copied["copied"] is True
+    assert clipboard == [long_text]
+
+
 def test_copy_region_reports_empty_and_clipboard_failures(
     monkeypatch: pytest.MonkeyPatch, windows: None
 ) -> None:
@@ -648,13 +935,18 @@ def test_focus_element_uses_uia_and_falls_back_to_bounds(
         lambda element: {"ok": True, "focused": False, "element": "Save"},
     )
     clicks: list[tuple[int, int, str, int]] = []
-    monkeypatch.setattr(
-        input_mod,
-        "_send_click",
-        lambda x, y, button, clicks_count: (
-            clicks.append((x, y, button, clicks_count)) or {"ok": True, "clicks": clicks_count}
-        ),
-    )
+
+    def fake_click(x: int, y: int, button: str, clicks_count: int) -> dict[str, Any]:
+        clicks.append((x, y, button, clicks_count))
+        return {
+            "ok": True,
+            "clicks": clicks_count,
+            "moved": True,
+            "cursor_x": x,
+            "cursor_y": y,
+        }
+
+    monkeypatch.setattr(input_mod, "_send_click", fake_click)
     element = {
         "name": "Save",
         "role": "button",
@@ -662,6 +954,37 @@ def test_focus_element_uses_uia_and_falls_back_to_bounds(
     }
     assert backend.focus_element(element) == "Focused Save at 60,40."
     assert clicks == [(60, 40, "left", 1)]
+
+
+def test_focus_element_falls_back_to_bounds_when_uia_fails(
+    monkeypatch: pytest.MonkeyPatch, windows: None
+) -> None:
+    def broken_focus(element: dict[str, Any]) -> dict[str, Any]:
+        message = "element not found"
+        raise win_backend.BackendError(message)
+
+    clicks: list[tuple[int, int, str, int]] = []
+
+    def fake_click(x: int, y: int, button: str, clicks_count: int) -> dict[str, Any]:
+        clicks.append((x, y, button, clicks_count))
+        return {
+            "ok": True,
+            "clicks": clicks_count,
+            "moved": True,
+            "cursor_x": x,
+            "cursor_y": y,
+        }
+
+    monkeypatch.setattr(win_backend, "_uia_focus", broken_focus)
+    monkeypatch.setattr(input_mod, "_send_click", fake_click)
+    backend = win_backend.WindowsBackend()
+    element = {"name": "Save", "bounds": [10, 20, 100, 40]}
+
+    assert backend.focus_element(element) == "Focused Save at 60,40."
+    assert clicks == [(60, 40, "left", 1)]
+
+    with pytest.raises(win_backend.BackendError, match="element not found"):
+        backend.focus_element({"name": "Save"})
 
 
 def test_focus_element_requires_name_or_bounds(
@@ -697,13 +1020,18 @@ def test_click_element_uses_bounds_for_non_left_or_non_selector(
     monkeypatch: pytest.MonkeyPatch, windows: None
 ) -> None:
     clicks: list[tuple[int, int, str, int]] = []
-    monkeypatch.setattr(
-        input_mod,
-        "_send_click",
-        lambda x, y, button, clicks_count: (
-            clicks.append((x, y, button, clicks_count)) or {"ok": True, "clicks": clicks_count}
-        ),
-    )
+
+    def fake_click(x: int, y: int, button: str, clicks_count: int) -> dict[str, Any]:
+        clicks.append((x, y, button, clicks_count))
+        return {
+            "ok": True,
+            "clicks": clicks_count,
+            "moved": True,
+            "cursor_x": x,
+            "cursor_y": y,
+        }
+
+    monkeypatch.setattr(input_mod, "_send_click", fake_click)
     monkeypatch.setattr(win_backend, "_uia_click", _forbidden)
     element = {
         "name": "Save",
@@ -719,6 +1047,37 @@ def test_click_element_uses_bounds_for_non_left_or_non_selector(
         backend.click_element({"role": "button"}, "right", 1)
 
 
+def test_click_element_falls_back_to_bounds_when_uia_click_fails(
+    monkeypatch: pytest.MonkeyPatch, windows: None
+) -> None:
+    def broken_click(element: dict[str, Any]) -> dict[str, Any]:
+        message = "element not found"
+        raise win_backend.BackendError(message)
+
+    clicks: list[tuple[int, int, str, int]] = []
+
+    def fake_click(x: int, y: int, button: str, clicks_count: int) -> dict[str, Any]:
+        clicks.append((x, y, button, clicks_count))
+        return {
+            "ok": True,
+            "clicks": clicks_count,
+            "moved": True,
+            "cursor_x": x,
+            "cursor_y": y,
+        }
+
+    monkeypatch.setattr(win_backend, "_uia_click", broken_click)
+    monkeypatch.setattr(input_mod, "_send_click", fake_click)
+    backend = win_backend.WindowsBackend()
+    element = {"name": "Save", "bounds": "10,20,100,40"}
+
+    assert backend.click_element(element) == "Clicked Save at 60,40."
+    assert clicks == [(60, 40, "left", 1)]
+
+    with pytest.raises(win_backend.BackendError, match="element not found"):
+        backend.click_element({"name": "Save"})
+
+
 def test_type_into_element_focuses_then_pastes(
     monkeypatch: pytest.MonkeyPatch, windows: None
 ) -> None:
@@ -731,6 +1090,7 @@ def test_type_into_element_focuses_then_pastes(
             focused.append(element) or {"ok": True, "focused": True, "element": "Search"}
         ),
     )
+    monkeypatch.setattr(win_backend, "_get_clipboard_text", lambda: "previous")
     monkeypatch.setattr(win_backend, "_set_clipboard", lambda text: clipboard.append(text) or True)
     monkeypatch.setattr(
         input_mod, "_send_combo", lambda combo, repeat: {"ok": True, "sent": ["Ctrl", "V"]}
@@ -740,9 +1100,9 @@ def test_type_into_element_focuses_then_pastes(
 
     assert backend.type_into_element(element, "cats") == "Typed 4 characters into Search."
     assert len(focused) == 1
-    assert clipboard == ["cats"]
+    assert clipboard == ["cats", "previous"]
     assert backend.type_into_element(element, "") == "Nothing to type into Search."
-    assert clipboard == ["cats"]
+    assert clipboard == ["cats", "previous"]
 
 
 def test_list_elements_normalizes_uia_rows(monkeypatch: pytest.MonkeyPatch, windows: None) -> None:
@@ -766,6 +1126,49 @@ def test_list_elements_normalizes_uia_rows(monkeypatch: pytest.MonkeyPatch, wind
     assert [row["index"] for row in rows] == [1, 2]
     assert [row["name"] for row in rows] == ["Save", "Cancel"]
     assert all(row["value"] == "" for row in rows)
+
+
+def test_list_elements_keeps_bounds_value_and_sensitive_flags(
+    monkeypatch: pytest.MonkeyPatch, windows: None
+) -> None:
+    monkeypatch.setattr(
+        win_backend,
+        "_uia_json",
+        lambda script, timeout, payload: {
+            "ok": True,
+            "elements": [
+                {
+                    "index": 4,
+                    "name": "Password",
+                    "role": "text_field",
+                    "value": "",
+                    "bounds": {"x": 10, "y": 20, "width": 100, "height": 30},
+                    "sensitive": True,
+                }
+            ],
+        },
+    )
+
+    rows = win_backend.WindowsBackend().list_elements()
+
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["index"] == 1
+    assert row["name"] == "Password"
+    assert row["role"] == "text_field"
+    assert row["value"] == ""
+    assert row["bounds"] == {"x": 10, "y": 20, "width": 100, "height": 30}
+    assert row["sensitive"] is True
+    assert win_backend._element_point(rows[0]) == (60, 35)
+    assert win_backend._element_bounds({"bounds": "1,2,30,40"}) == (1, 2, 30, 40)
+    assert win_backend._element_bounds({"rect": [1, 2, 30, 40]}) == (1, 2, 30, 40)
+    assert win_backend._element_bounds({"left": 1, "top": 2, "right": 31, "bottom": 42}) == (
+        1,
+        2,
+        30,
+        40,
+    )
+    assert win_backend._element_point({"center": {"x": 5, "y": 6}}) == (5, 6)
 
 
 def test_list_elements_reports_failures(monkeypatch: pytest.MonkeyPatch, windows: None) -> None:

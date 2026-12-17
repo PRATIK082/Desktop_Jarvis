@@ -1,5 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  Activity,
+  BookOpen,
+  Bot,
+  Brain,
+  Clock,
+  Gauge,
+  Home,
+  MessageSquare,
+  Mic,
+  Settings,
+  ShieldCheck,
+  Sparkles,
+  type LucideIcon,
+} from "lucide-react";
+import {
   useAssistantStore,
   voiceStateShowsListening,
   voiceStateTimeout,
@@ -8,7 +23,6 @@ import type { TurnMode, VoiceState } from "../../stores/assistant";
 import { useActStore } from "../../stores/act";
 import { MODE_META } from "../enhance/format";
 import { ModeSwitcher } from "../enhance/ModeSwitcher";
-import { TaskSteps } from "../enhance/TaskSteps";
 import { VoiceOrb } from "../voice/VoiceOrb";
 
 // Minimal Web Speech API shapes (not in this project's TS DOM lib).
@@ -28,17 +42,16 @@ interface SpeechRecognitionResultEvent {
 }
 import { Badge } from "../common/Badge";
 import { Button } from "../common/Button";
-import { Card, CardHeader } from "../common/Card";
 
-const NAV_ITEMS: { id: string; label: string; icon: string }[] = [
-  { id: "home", label: "Home", icon: "🏠" },
-  { id: "conversations", label: "Conversations", icon: "💬" },
-  { id: "memory", label: "Memory", icon: "🧠" },
-  { id: "knowledge", label: "Knowledge", icon: "📚" },
-  { id: "automations", label: "Automations", icon: "⚙️" },
-  { id: "activity", label: "Activity", icon: "📋" },
-  { id: "models", label: "Models", icon: "🤖" },
-  { id: "settings", label: "Settings", icon: "⚙️" },
+const NAV_ITEMS: { id: string; label: string; icon: LucideIcon }[] = [
+  { id: "home", label: "Home", icon: Home },
+  { id: "conversations", label: "Conversations", icon: MessageSquare },
+  { id: "memory", label: "Memory", icon: Brain },
+  { id: "knowledge", label: "Knowledge", icon: BookOpen },
+  { id: "automations", label: "Automations", icon: Clock },
+  { id: "activity", label: "Activity", icon: Activity },
+  { id: "models", label: "Models", icon: Bot },
+  { id: "settings", label: "Settings", icon: Settings },
 ];
 
 import { useLayoutPrefs } from "../../hooks/useLayoutPrefs";
@@ -406,61 +419,88 @@ export function LeftNav({ onOpenGuide }: { onOpenGuide?: () => void } = {}) {
 
   return (
     <nav
-      className={`fixed left-0 top-0 bottom-0 z-20 flex flex-col border-r border-surface-panel transition-[width] duration-150 ${
+      className={`hud-sidebar fixed left-0 top-0 bottom-0 z-20 flex flex-col border-r border-surface-panel transition-[width] duration-150 ${
         collapsed ? "w-16" : "w-64"
       }`}
       style={{
-        backgroundColor: `rgba(30, 41, 59, ${prefs.panelOpacity})`,
-        backdropFilter: prefs.panelOpacity < 0.95 ? "blur(8px)" : undefined,
+        backgroundColor: `rgba(9, 15, 28, ${prefs.panelOpacity})`,
+        backgroundImage:
+          "linear-gradient(180deg, rgb(var(--accent) / 0.08), transparent 26%)",
+        backdropFilter: prefs.panelOpacity < 0.95 ? "blur(12px)" : undefined,
       }}
       aria-label="Main navigation"
     >
-      <div className="p-4 border-b border-surface-panel">
-        <div className="flex items-center gap-2">
-          <div className="w-8 h-8 rounded-lg bg-accent-cyan/20 flex items-center justify-center text-accent-cyan font-bold">
+      <div className="border-b border-surface-panel/70 p-4">
+        <div className="flex items-center gap-3">
+          <div
+            className="hud-brand-mark flex h-9 w-9 shrink-0 items-center justify-center font-display text-base font-bold"
+            aria-hidden="true"
+          >
             J
           </div>
           {!collapsed && (
-            <span className="font-semibold text-light text-sm">JARVIS</span>
+            <div className="min-w-0">
+              <span className="block truncate font-display text-sm font-bold tracking-[0.2em] text-light">
+                JARVIS
+              </span>
+              <span className="block truncate text-[9px] uppercase tracking-[0.22em] text-accent-cyan/75">
+                Command OS
+              </span>
+            </div>
           )}
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-2 py-3 space-y-1">
+      <div className="scrollbar-hud flex-1 space-y-1 overflow-y-auto px-2 py-3">
+        <p
+          className={
+            collapsed
+              ? "sr-only"
+              : "px-3 pb-1 text-[9px] font-semibold uppercase tracking-[0.22em] text-status-idle/70"
+          }
+        >
+          Modules
+        </p>
         {NAV_ITEMS.map((item) => {
           const active = activeScreen === item.id;
+          const Icon = item.icon;
           return (
             <button
               key={item.id}
+              type="button"
               onClick={() => setActiveScreen(item.id as any)}
               title={collapsed ? item.label : undefined}
-              className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm transition-colors ${
-                active
-                  ? "bg-accent-cyan/20 text-accent-cyan"
-                  : "text-surface-panel hover:bg-surface-panel hover:text-light"
+              className={`hud-nav-item w-full px-3 py-2.5 text-sm ${
+                active ? "hud-nav-item-active" : ""
               } ${collapsed ? "justify-center" : ""}`}
               aria-pressed={active}
+              aria-label={collapsed ? item.label : undefined}
             >
-              <span className="w-5 text-center">{item.icon}</span>
-              {!collapsed && <span>{item.label}</span>}
+              <Icon className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
+              {!collapsed && <span className="truncate">{item.label}</span>}
+              {!collapsed && active && (
+                <span
+                  className="hud-status-dot ml-auto"
+                  data-tone="live"
+                  aria-hidden="true"
+                />
+              )}
             </button>
           );
         })}
       </div>
 
-      <div className="p-3 border-t border-surface-panel">
+      <div className="space-y-1 border-t border-surface-panel/70 p-3">
         <button
           type="button"
           onClick={handleOpenGuide}
           title={collapsed ? "Open guide" : undefined}
           aria-label="Open guide"
-          className={`mb-2 flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm text-surface-panel transition-colors hover:bg-surface-panel hover:text-accent-cyan ${
+          className={`hud-nav-item mb-2 w-full px-3 py-2 text-sm ${
             collapsed ? "justify-center" : ""
           }`}
         >
-          <span className="w-5 text-center" aria-hidden="true">
-            📖
-          </span>
+          <BookOpen className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
           {!collapsed && <span>Guide</span>}
         </button>
         <CardStatusRow label="Ollama" healthy={ollamaHealthy} />
@@ -478,11 +518,16 @@ function CardStatusRow({
   healthy: boolean;
 }) {
   return (
-    <div className="flex items-center justify-between px-3 py-1.5 text-xs">
-      <span className="text-surface-panel">{label}</span>
-      <Badge variant={healthy ? "ok" : "error"}>
-        {healthy ? "ok" : "unavailable"}
-      </Badge>
+    <div className="flex items-center justify-between gap-2 px-3 py-1.5 text-[10px] uppercase tracking-wider">
+      <span className="truncate text-status-idle">{label}</span>
+      <span className="inline-flex shrink-0 items-center gap-1.5 text-light/80">
+        <span
+          className="hud-status-dot"
+          data-tone={healthy ? "ok" : "error"}
+          aria-hidden="true"
+        />
+        {healthy ? "ok" : "offline"}
+      </span>
     </div>
   );
 }
@@ -602,18 +647,29 @@ export function TelemetryHeader({
 
   return (
     <header
-      className="hud-panel mb-6 flex flex-wrap items-center gap-x-4 gap-y-3 px-4 py-3"
+      className="hud-panel hud-telemetry mb-5 flex flex-wrap items-center gap-x-5 gap-y-3 px-4 py-3.5"
       aria-label="Assistant telemetry"
     >
-      <div className="min-w-0 flex-1">
-        <h1 className="truncate font-display text-xl font-semibold text-light">
+      <div className="min-w-[14rem] flex-1">
+        <div className="flex items-center gap-2">
+          <span className="hud-kicker">JARVIS // Command Center</span>
+          <span
+            className="hud-status-dot"
+            data-tone={sidecarConnected ? "live" : "error"}
+            aria-hidden="true"
+          />
+        </div>
+        <h1 className="mt-1 truncate font-display text-xl font-semibold tracking-wide text-light">
           {title}
         </h1>
-        <p className="text-xs text-surface-panel">{subtitle}</p>
-        <div className="mt-2 flex items-center gap-4" aria-label="Live voice">
+        <p className="text-xs text-status-idle">{subtitle}</p>
+        <div
+          className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2"
+          aria-label="Live voice"
+        >
           <div className="flex items-center gap-2" aria-label="User audio">
             <span
-              className="inline-block w-3 h-3 rounded-full bg-accent-cyan"
+              className="inline-block h-3 w-3 rounded-full bg-accent-cyan"
               style={{
                 transform: `scale(${(1 + audioLevelUser * 0.8).toFixed(2)})`,
                 boxShadow: `0 0 ${Math.round(8 + audioLevelUser * 20)}px rgb(var(--accent) / ${(
@@ -625,13 +681,13 @@ export function TelemetryHeader({
                   : "pulse 1.2s ease-in-out infinite",
               }}
             />
-            <span className="text-[10px] text-surface-panel">
+            <span className="hud-readout text-[10px] uppercase tracking-wider text-status-idle">
               you {Math.round(audioLevelUser * 100)}%
             </span>
           </div>
           <div className="flex items-center gap-2" aria-label="AI audio">
             <span
-              className="inline-block w-3 h-3 rounded-full bg-accent-blue"
+              className="inline-block h-3 w-3 rounded-full bg-accent-blue"
               style={{
                 transform: `scale(${(1 + audioLevelAi * 0.8).toFixed(2)})`,
                 boxShadow: `0 0 ${Math.round(8 + audioLevelAi * 20)}px rgb(var(--accent) / ${(
@@ -643,14 +699,14 @@ export function TelemetryHeader({
                   : "pulse 1.2s ease-in-out infinite",
               }}
             />
-            <span className="text-[10px] text-surface-panel">
+            <span className="hud-readout text-[10px] uppercase tracking-wider text-status-idle">
               ai {Math.round(audioLevelAi * 100)}%
             </span>
           </div>
         </div>
-        <div className="mt-2 flex gap-2 w-full max-w-xs">
+        <div className="mt-2 flex w-full max-w-xs gap-2">
           <div
-            className="h-1 flex-1 overflow-hidden rounded bg-surface-deep"
+            className="hud-meter flex-1"
             role="meter"
             aria-valuenow={levelUser}
             aria-valuemin={0}
@@ -663,7 +719,7 @@ export function TelemetryHeader({
             />
           </div>
           <div
-            className="h-1 flex-1 overflow-hidden rounded bg-surface-deep"
+            className="hud-meter flex-1"
             role="meter"
             aria-valuenow={levelAi}
             aria-valuemin={0}
@@ -677,8 +733,8 @@ export function TelemetryHeader({
           </div>
         </div>
       </div>
-      <div className="flex flex-col items-end gap-2">
-        <div className="flex flex-wrap items-center justify-end gap-2 text-xs">
+      <div className="flex min-w-0 flex-col items-end gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-1.5 text-xs">
           <Badge variant={isListeningState(state) ? "ok" : "idle"}>
             {(state ?? "idle").replace(/_/g, " ")}
           </Badge>
@@ -701,9 +757,11 @@ export function TelemetryHeader({
             <Button
               variant="ghost"
               size="sm"
+              className="hud-button"
               onClick={onOpenGuide}
               title="Open the quick guide"
             >
+              <BookOpen className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
               Guide
             </Button>
           ) : null}
@@ -2007,11 +2065,11 @@ export function BottomDock({
 
   return (
     <div
-      className={`fixed bottom-0 left-0 right-0 h-24 bg-surface-graphite border-t border-surface-panel z-20 flex items-center justify-between px-4`}
+      className={`hud-dock fixed bottom-0 left-0 right-0 z-20 flex h-24 items-center justify-between gap-3 border-t border-surface-panel bg-surface-graphite px-4`}
       aria-label="Interaction dock"
     >
       {/* Left: mic controls */}
-      <div className="flex items-center gap-3">
+      <div className="flex min-w-0 shrink-0 items-center gap-3">
         <MicButtonDock
           onPress={() => {
             if (browserSttEnabled) void startListening();
@@ -2057,11 +2115,11 @@ export function BottomDock({
       </div>
 
       {/* Center: typed input + model indicator */}
-      <div className="flex items-center gap-3 flex-1 max-w-2xl">
-        <div className="flex w-full gap-2">
+      <div className="flex min-w-0 max-w-2xl flex-1 items-center gap-3">
+        <div className="flex w-full min-w-0 gap-2">
           <input
             id="jarvis-chat-input"
-            className="flex-1 rounded-lg border border-surface-panel bg-surface-deep py-2.5 px-3 text-sm text-light placeholder:text-surface-panel/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-cyan"
+            className="hud-command-input min-w-0 flex-1 rounded-lg border border-surface-panel bg-surface-deep px-3 py-2.5 text-sm text-light placeholder:text-surface-panel/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-cyan"
             placeholder={
               sidecarConnected
                 ? "Type a message…"
@@ -2073,6 +2131,7 @@ export function BottomDock({
           />
           <Button
             variant="primary"
+            className="hud-button shrink-0"
             onClick={() => {
               onSendMessage();
             }}
@@ -2081,16 +2140,18 @@ export function BottomDock({
             Send
           </Button>
         </div>
-        <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-surface-deep border border-surface-panel text-xs">
-          <span className="text-surface-panel">Model:</span>
-          <span className="text-light truncate max-w-xs">
-            {selectedModel ?? "none"}
-          </span>
+        <div className="hidden shrink-0 xl:block">
+          <div className="hud-chip items-center gap-2 px-3 py-1.5 text-xs">
+            <span className="text-status-idle">Model</span>
+            <span className="hud-readout max-w-[12rem] truncate text-light">
+              {selectedModel ?? "none"}
+            </span>
+          </div>
         </div>
       </div>
 
       {/* Right: stop + privacy + panel toggle */}
-      <div className="flex items-center gap-2">
+      <div className="flex shrink-0 items-center gap-2">
         <Button
           variant={continuousListening ? "primary" : "ghost"}
           size="sm"
@@ -2197,6 +2258,8 @@ function MicButtonDock({
 
   return (
     <button
+      id="jarvis-mic-button"
+      type="button"
       onMouseDown={(e) => {
         e.preventDefault();
         if (!disabled && micPermissionGranted) onPress();
@@ -2226,11 +2289,11 @@ function MicButtonDock({
       tabIndex={disabled ? -1 : 0}
       aria-pressed={isActive}
       aria-label="Push-to-talk"
-      className={`w-12 h-12 rounded-full flex items-center justify-center transition-all duration-200 ${
+      className={`hud-mic-button flex h-12 w-12 shrink-0 items-center justify-center rounded-full transition-all duration-200 ${
         isActive
           ? "bg-accent-cyan text-surface-deep shadow-[0_0_30px_rgb(var(--accent)/0.6)]"
-          : "bg-surface-panel border border-surface-panel text-light"
-      } ${disabled ? "opacity-50 pointer-events-none" : ""}`}
+          : "border border-surface-panel bg-surface-panel text-light"
+      } ${disabled ? "pointer-events-none opacity-50" : ""}`}
     >
       <svg
         className="w-5 h-5"
@@ -2276,11 +2339,13 @@ export function RightPanel() {
 
   return (
     <aside
-      className="fixed right-0 top-0 bottom-0 z-20 flex flex-col border-l border-surface-panel"
+      className="hud-context-panel fixed right-0 top-0 bottom-0 z-20 flex flex-col border-l border-surface-panel"
       style={{
         width: prefs.rightPanelWidth,
-        backgroundColor: `rgba(30, 41, 59, ${prefs.panelOpacity})`,
-        backdropFilter: prefs.panelOpacity < 0.95 ? "blur(8px)" : undefined,
+        backgroundColor: `rgba(9, 15, 28, ${prefs.panelOpacity})`,
+        backgroundImage:
+          "linear-gradient(180deg, rgb(var(--accent) / 0.07), transparent 30%)",
+        backdropFilter: prefs.panelOpacity < 0.95 ? "blur(12px)" : undefined,
       }}
       aria-label="Context panel"
     >
@@ -2294,35 +2359,54 @@ export function RightPanel() {
         aria-orientation="vertical"
         aria-label="Resize context panel"
       />
-      <div className="p-4 border-b border-surface-panel">
-        <h2 className="text-sm font-semibold text-light">Context</h2>
-        <p className="text-xs text-surface-panel">{state} state</p>
+      <div className="border-b border-surface-panel/70 p-4">
+        <span className="hud-kicker">Side Layer</span>
+        <div className="mt-1 flex items-center justify-between gap-2">
+          <h2 className="font-display text-sm font-semibold tracking-wide text-light">
+            Context
+          </h2>
+          <span className="hud-chip">
+            <span
+              className="hud-status-dot"
+              data-tone={isListeningState(state) ? "live" : "idle"}
+              aria-hidden="true"
+            />
+            {(state ?? "idle").replace(/_/g, " ")}
+          </span>
+        </div>
       </div>
-      <div className="flex-1 overflow-y-auto p-4 space-y-4">
+      <div className="scrollbar-hud flex-1 space-y-4 overflow-y-auto p-4">
         <div className="space-y-2">
-          <h3 className="text-xs font-semibold text-surface-panel uppercase tracking-wider">
+          <h3 className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.18em] text-status-idle">
+            <Gauge className="h-3 w-3" aria-hidden="true" />
             Latency
           </h3>
           {latencyMetrics.length === 0 ? (
-            <p className="text-xs text-surface-panel">No metrics yet</p>
+            <p className="text-xs text-status-idle">No metrics yet</p>
           ) : (
             latencyMetrics
               .slice(-5)
               .map((m: { name: string; duration_ms: number }, i: number) => (
-                <div key={i} className="flex justify-between text-xs">
-                  <span className="text-surface-panel">{m.name}</span>
-                  <span className="text-light">
-                    {m.duration_ms.toFixed(0)}ms
+                <div
+                  key={i}
+                  className="flex items-center justify-between gap-3 rounded border border-white/5 bg-surface-deep/50 px-2.5 py-1.5 text-xs"
+                >
+                  <span className="truncate text-status-idle">{m.name}</span>
+                  <span className="hud-readout shrink-0 text-light">
+                    {m.duration_ms.toFixed(0)} ms
                   </span>
                 </div>
               ))
           )}
         </div>
-        <div className="pt-2 border-t border-surface-panel">
-          <h3 className="text-xs font-semibold text-surface-panel uppercase tracking-wider">
+        <div className="border-t border-surface-panel/70 pt-3">
+          <h3 className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.18em] text-status-idle">
+            <ShieldCheck className="h-3 w-3" aria-hidden="true" />
             Privacy
           </h3>
-          <p className="text-xs text-light">All processing local. No cloud.</p>
+          <p className="mt-1.5 text-xs text-light">
+            All processing local. No cloud.
+          </p>
         </div>
       </div>
     </aside>
@@ -2340,6 +2424,10 @@ export function HomeDashboard({
     audioLevelUser,
     audioLevelAi,
     reducedMotion,
+    voiceState,
+    messages,
+    streamingText,
+    selectedModel,
   } = useAssistantStore();
   const actMode = useActStore((s) => s.mode);
   const modeMeta = MODE_META[actMode] ?? MODE_META.dry_run;
@@ -2347,178 +2435,290 @@ export function HomeDashboard({
     if (onOpenGuide) onOpenGuide();
     else window.dispatchEvent(new Event("jarvis:open-onboarding"));
   };
+  const focusComposer = () => {
+    window.dispatchEvent(new Event("jarvis:focus-input"));
+    document.getElementById("jarvis-chat-input")?.focus();
+  };
+  const triggerPushToTalk = () => {
+    window.dispatchEvent(new Event("jarvis:push-to-talk"));
+    document.getElementById("jarvis-mic-button")?.click();
+  };
+
+  const micReady = micPermissionGranted && micEnabled;
+  const activeState = (state ?? "idle").replace(/_/g, " ");
+  const recentMessages = messages.slice(-5);
+  const stateTone =
+    state === "error"
+      ? "error"
+      : state === "booting" || state === "offline" || state === "degraded"
+        ? "warn"
+        : state === "idle"
+          ? "ok"
+          : "live";
+  const voiceTone = voiceState === "off" ? "idle" : "live";
+  const micTone = micReady ? "ok" : micPermissionGranted ? "warn" : "error";
 
   return (
-    <div className="p-6 space-y-6">
-      <style>{`
-        @keyframes jarvis-voice-float {
-          0%, 100% { transform: translateY(0); }
-          50% { transform: translateY(-8px); }
-        }
-        @keyframes jarvis-bar-bounce {
-          0%, 100% { transform: scaleY(0.35); }
-          50% { transform: scaleY(1); }
-        }
-      `}</style>
-      <div>
-        <h1 className="text-2xl font-bold text-light">Home</h1>
-        <p className="text-surface-panel">
-          Assistant status and quick actions.
-        </p>
-      </div>
+    <div className="command-home space-y-4">
+      <section
+        className="hud-card command-hero"
+        aria-labelledby="home-voice-title"
+      >
+        <div className="hud-pane-header">
+          <div className="flex min-w-0 items-start gap-2.5">
+            <span className="deck-icon-frame" aria-hidden="true">
+              <Sparkles className="h-3.5 w-3.5" />
+            </span>
+            <div className="min-w-0">
+              <p className="hud-kicker">Command Uplink</p>
+              <h2 id="home-voice-title" className="hud-pane-title">
+                Voice Interface
+              </h2>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="hud-chip">
+              <span
+                className="hud-status-dot"
+                data-tone={stateTone}
+                aria-hidden="true"
+              />
+              {activeState}
+            </span>
+            <span className="hud-chip">
+              <span
+                className="hud-status-dot"
+                data-tone={voiceTone}
+                aria-hidden="true"
+              />
+              voice {voiceState}
+            </span>
+          </div>
+        </div>
 
-      <div className="hud-panel flex flex-col items-center justify-center py-6 gap-4">
+        <div className="command-hero-body">
+          <div className="flex min-w-0 flex-col items-center justify-center gap-4 py-2">
+            <div className={reducedMotion ? "" : "hud-orb-float"}>
+              <VoiceOrb />
+            </div>
+            <div className="flex w-full flex-col items-center justify-center gap-5 sm:flex-row">
+              <div className="flex flex-col items-center gap-1">
+                <span className="text-[10px] uppercase tracking-[0.18em] text-status-idle">
+                  You
+                </span>
+                <LiveVoiceWave
+                  audioLevel={audioLevelUser}
+                  reducedMotion={reducedMotion}
+                />
+              </div>
+              <div className="flex flex-col items-center gap-1">
+                <span className="text-[10px] uppercase tracking-[0.18em] text-status-idle">
+                  JARVIS
+                </span>
+                <LiveVoiceWave
+                  audioLevel={audioLevelAi}
+                  reducedMotion={reducedMotion}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="min-w-0 space-y-3">
+            <dl className="hud-data-grid">
+              <div className="hud-data-cell">
+                <dt className="hud-data-label">
+                  <span
+                    className="hud-status-dot"
+                    data-tone={stateTone}
+                    aria-hidden="true"
+                  />
+                  Assistant
+                </dt>
+                <dd className="hud-data-value truncate">{activeState}</dd>
+              </div>
+              <div className="hud-data-cell">
+                <dt className="hud-data-label">
+                  <span
+                    className="hud-status-dot"
+                    data-tone={ollamaHealthy ? "ok" : "error"}
+                    aria-hidden="true"
+                  />
+                  Ollama
+                </dt>
+                <dd className="hud-data-value truncate">
+                  {ollamaHealthy ? "Healthy" : "Unavailable"}
+                </dd>
+              </div>
+              <div className="hud-data-cell">
+                <dt className="hud-data-label">
+                  <span
+                    className="hud-status-dot"
+                    data-tone={micTone}
+                    aria-hidden="true"
+                  />
+                  Microphone
+                </dt>
+                <dd className="hud-data-value truncate">
+                  {micReady
+                    ? "Ready"
+                    : micPermissionGranted
+                      ? "Disabled"
+                      : "Denied"}
+                </dd>
+              </div>
+              <div className="hud-data-cell">
+                <dt className="hud-data-label">
+                  <span
+                    className="hud-status-dot"
+                    data-tone="live"
+                    aria-hidden="true"
+                  />
+                  Act mode
+                </dt>
+                <dd className="hud-data-value truncate">{modeMeta.label}</dd>
+              </div>
+            </dl>
+            <div className="command-model-strip">
+              <span className="text-[10px] uppercase tracking-[0.18em] text-status-idle">
+                Model
+              </span>
+              <span className="hud-readout min-w-0 truncate text-xs text-light">
+                {selectedModel ?? "none"}
+              </span>
+            </div>
+            <p className="text-xs leading-relaxed text-status-idle">
+              {modeMeta.description}
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section
+        className="hud-card command-stream-panel"
+        aria-labelledby="home-stream-title"
+      >
+        <div className="hud-pane-header">
+          <div className="flex min-w-0 items-start gap-2.5">
+            <span className="deck-icon-frame" aria-hidden="true">
+              <MessageSquare className="h-3.5 w-3.5" />
+            </span>
+            <div className="min-w-0">
+              <p className="hud-kicker">Live Feed</p>
+              <h2 id="home-stream-title" className="hud-pane-title">
+                Conversation Stream
+              </h2>
+            </div>
+          </div>
+          <span className="hud-chip hud-readout">
+            {messages.length} msg{messages.length === 1 ? "" : "s"}
+          </span>
+        </div>
         <div
-          style={{
-            animation: reducedMotion
-              ? "none"
-              : "jarvis-voice-float 2.4s ease-in-out infinite",
-          }}
+          className="command-stream-list scrollbar-hud"
+          role="log"
+          aria-live="polite"
+          aria-label="Recent conversation"
         >
-          <VoiceOrb />
+          {recentMessages.length === 0 && !streamingText ? (
+            <div className="hud-empty">
+              <MessageSquare className="h-5 w-5" aria-hidden="true" />
+              <p className="text-sm font-medium text-slate-300">
+                No messages yet
+              </p>
+              <p className="mt-0.5 text-xs text-status-idle">
+                Type below or use push-to-talk to start a command.
+              </p>
+            </div>
+          ) : (
+            <ol className="space-y-2">
+              {recentMessages.map((message) => (
+                <li
+                  key={message.id}
+                  className={`command-stream-row command-stream-row-${message.role}`}
+                >
+                  <span className="command-stream-role">{message.role}</span>
+                  <p className="command-stream-text">{message.text}</p>
+                </li>
+              ))}
+              {streamingText ? (
+                <li className="command-stream-row command-stream-row-assistant">
+                  <span className="command-stream-role">assistant</span>
+                  <p className="command-stream-text">
+                    {streamingText}
+                    <span className="typing-cursor" aria-hidden="true" />
+                  </p>
+                </li>
+              ) : null}
+            </ol>
+          )}
         </div>
-        <div className="flex flex-col sm:flex-row items-center justify-center gap-6 w-full">
-          <div className="flex flex-col items-center gap-1">
-            <span className="text-xs text-surface-panel">You</span>
-            <LiveVoiceWave
-              audioLevel={audioLevelUser}
-              reducedMotion={reducedMotion}
-            />
-          </div>
-          <div className="flex flex-col items-center gap-1">
-            <span className="text-xs text-surface-panel">JARVIS</span>
-            <LiveVoiceWave
-              audioLevel={audioLevelAi}
-              reducedMotion={reducedMotion}
-            />
-          </div>
-        </div>
-      </div>
+      </section>
 
-      <Card padding="lg">
-        <CardHeader title="Assistant status" subtitle="Current system state" />
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <StatusTile
-            label="State"
-            value={(state ?? "idle").replace(/_/g, " ")}
-            variant="info"
-          />
-          <StatusTile
-            label="Ollama"
-            value={ollamaHealthy ? "healthy" : "unavailable"}
-            variant={ollamaHealthy ? "ok" : "error"}
-          />
-          <StatusTile
-            label="Microphone"
-            value={
-              micPermissionGranted && micEnabled
-                ? "ready"
-                : micPermissionGranted
-                  ? "disabled"
-                  : "denied"
-            }
-            variant={
-              micPermissionGranted && micEnabled
-                ? "ok"
-                : micPermissionGranted
-                  ? "warn"
-                  : "error"
-            }
-          />
+      <section className="hud-card" aria-labelledby="home-actions-title">
+        <div className="hud-pane-header">
+          <div className="flex min-w-0 items-start gap-2.5">
+            <span className="deck-icon-frame" aria-hidden="true">
+              <Mic className="h-3.5 w-3.5" />
+            </span>
+            <div className="min-w-0">
+              <p className="hud-kicker">Command Input</p>
+              <h2 id="home-actions-title" className="hud-pane-title">
+                Quick Actions
+              </h2>
+            </div>
+          </div>
+          <span className="hud-chip">{modeMeta.label} mode</span>
         </div>
-      </Card>
-
-      <Card padding="lg">
-        <CardHeader title="Quick actions" subtitle="Start a conversation" />
-        <div className="flex flex-col sm:flex-row gap-3">
+        <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap">
           <Button
             variant="primary"
-            onClick={() =>
-              window.dispatchEvent(new Event("jarvis:focus-input"))
-            }
+            className="hud-button"
+            onClick={focusComposer}
           >
-            {" "}
-            <svg
-              className="w-4 h-4 mr-2"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth="2"
-                d="M11 5.882V19.24a1.76 1.76 0 01-3.417.592l-2.147-6.15M18 13a3 3 0 100-6M5.436 13.683A4.001 4.001 0 017 6h1.832c4.1 0 7.625-1.234 9.168-3v14c-1.543-1.766-5.067-3-9.168-3H7a3.988 3.988 0 01-1.564-.317z"
-              />
-            </svg>
+            <MessageSquare className="mr-2 h-4 w-4" aria-hidden="true" />
             Typed chat
           </Button>
           <Button
             variant="ghost"
-            onClick={() =>
-              window.dispatchEvent(new Event("jarvis:push-to-talk"))
-            }
+            className="hud-button"
+            onClick={triggerPushToTalk}
           >
-            <svg
-              className="w-4 h-4 mr-2"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth="2"
-                d="M15.536 8.464a5 5 0 010 7.072l2.828 2.829a1 1 0 01-1.414 1.414l-2.829-2.829a1 1 0 010-1.414l0 0L1.415 9.171a1 1 0 010-1.414l14.121-14.121A1 1 0 0115.536 8.464z"
-              />
-            </svg>
+            <Mic className="mr-2 h-4 w-4" aria-hidden="true" />
             Push-to-talk
           </Button>
+          <Button
+            variant="ghost"
+            className="hud-button"
+            onClick={handleOpenGuide}
+            title="Open the quick guide"
+          >
+            <BookOpen className="mr-2 h-4 w-4" aria-hidden="true" />
+            Open guide
+          </Button>
         </div>
-      </Card>
+      </section>
 
-      <Card padding="lg">
-        <CardHeader
-          title="Guide & steps"
-          subtitle="Current desktop-action mode and the latest action plan"
-        />
-        <div className="space-y-4">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div className="min-w-0">
-              <p className="text-[11px] uppercase tracking-wider text-surface-panel">
-                Act mode
-              </p>
-              <p className="text-sm font-medium text-light">{modeMeta.label}</p>
-              <p className="text-xs text-surface-panel">
-                {modeMeta.description}
-              </p>
-            </div>
-            <Button
-              variant="ghost"
-              size="sm"
-              onClick={handleOpenGuide}
-              title="Open the quick guide"
-            >
-              Open guide
-            </Button>
-          </div>
-          <div className="border-t border-surface-panel pt-3">
-            <TaskSteps maxItems={5} />
-          </div>
+      <section
+        className="hud-card command-examples"
+        aria-labelledby="home-examples-title"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 id="home-examples-title" className="hud-pane-title">
+            Example Commands
+          </h2>
+          <span className="hud-kicker">Hint</span>
         </div>
-      </Card>
-
-      <div className="bg-surface-graphite/50 rounded-xl p-4 border border-surface-panel">
-        <h3 className="text-sm font-semibold text-light mb-2">
-          Example commands
-        </h3>
-        <ul className="text-xs text-surface-panel space-y-1 list-disc pl-4">
-          <li>"What time is it?"</li>
-          <li>"Open my documents folder"</li>
-          <li>"Create a reminder to call mom at 6pm"</li>
-          <li>"Search my knowledge base for project notes"</li>
+        <ul className="mt-3 grid gap-1.5 text-xs text-status-idle sm:grid-cols-2">
+          <li className="command-example-chip">"What time is it?"</li>
+          <li className="command-example-chip">"Open my documents folder"</li>
+          <li className="command-example-chip">
+            "Create a reminder to call mom at 6pm"
+          </li>
+          <li className="command-example-chip">
+            "Search my knowledge base for project notes"
+          </li>
         </ul>
-      </div>
+      </section>
     </div>
   );
 }
@@ -2564,30 +2764,6 @@ function LiveVoiceWave({
           />
         );
       })}
-    </div>
-  );
-}
-
-function StatusTile({
-  label,
-  value,
-  variant = "idle",
-}: {
-  label: string;
-  value: string;
-  variant?: "ok" | "warn" | "error" | "idle" | "info";
-}) {
-  const colorMap: Record<string, string> = {
-    ok: "text-status-ok",
-    warn: "text-status-warn",
-    error: "text-status-error",
-    idle: "text-status-idle",
-    info: "text-accent-cyan",
-  };
-  return (
-    <div className="bg-surface-deep rounded-lg p-3 border border-surface-panel/50">
-      <p className="text-xs text-surface-panel">{label}</p>
-      <p className={`text-sm font-medium ${colorMap[variant]}`}>{value}</p>
     </div>
   );
 }

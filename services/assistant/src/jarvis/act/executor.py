@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import importlib
+import re
 import time
 import uuid
 from collections.abc import Callable
 from contextlib import suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from typing import Any, Protocol
 
@@ -71,7 +72,7 @@ class ActionBackend(Protocol):
 class ActContext:
     """Per-run inputs that influence safety and target resolution."""
 
-    mode: ActMode = "dry_run"
+    mode: ActMode = "drive"
     elements: list[dict[str, Any]] = field(default_factory=list)
     screen_bounds: dict[str, float] | None = None
     front_app: str | None = None
@@ -95,6 +96,109 @@ _BACKGROUND_BLOCKED = (
 _PAIR_LEN = 2
 _RECT_LEN = 4
 _FIND_RESULT_LEN = 2
+
+_SENSITIVE_VERBS: frozenset[str] = frozenset({"type", "inspect", "copy"})
+_DANGEROUS_TARGET_FIELDS: tuple[str, ...] = (
+    "name",
+    "label",
+    "text",
+    "value",
+    "role",
+    "automation_id",
+    "automationId",
+    "title",
+    "description",
+    "tooltip",
+    "placeholder",
+)
+_DANGEROUS_TARGET_PHRASES: tuple[str, ...] = (
+    "delete",
+    "remove",
+    "erase",
+    "wipe",
+    "trash",
+    "discard",
+    "send",
+    "submit",
+    "confirm",
+    "approve",
+    "accept",
+    "pay",
+    "payment",
+    "purchase",
+    "buy",
+    "checkout",
+    "place order",
+    "buy now",
+    "close",
+    "shut down",
+    "shutdown",
+    "power off",
+    "restart",
+    "reboot",
+    "uninstall",
+    "factory reset",
+    "reset",
+    "format",
+    "log out",
+    "logout",
+    "sign out",
+    "signout",
+    "deactivate",
+    "proceed",
+    "continue",
+)
+_COMPOSER_APP_PHRASES: tuple[str, ...] = (
+    "gmail",
+    "outlook",
+    "thunderbird",
+    "mail",
+    "email",
+    "slack",
+    "discord",
+    "teams",
+    "whatsapp",
+    "telegram",
+    "messenger",
+    "chat",
+    "compose",
+    "message",
+    "signal",
+    "wechat",
+    "twitter",
+    "facebook",
+    "instagram",
+    "linkedin",
+    "reddit",
+    "bluesky",
+    "mastodon",
+)
+_COMPOSER_ELEMENT_FIELDS: tuple[str, ...] = (
+    "name",
+    "label",
+    "placeholder",
+    "automation_id",
+    "automationId",
+    "value",
+    "role",
+)
+_COMPOSER_ELEMENT_PHRASES: tuple[str, ...] = (
+    "compose",
+    "message",
+    "reply",
+    "chat",
+    "email",
+    "mail",
+    "subject",
+    "comment",
+    "tweet",
+    "post",
+    "write a",
+    "type a",
+    "send a",
+)
+_CAMEL_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_LABEL_SPLIT = re.compile(r"[^a-z0-9]+")
 
 
 @dataclass(slots=True)
@@ -209,9 +313,9 @@ def _planned_message(command: ActCommand, args: dict[str, Any]) -> str:  # noqa:
     if verb == "move":
         return f"Would move the pointer to ({args.get('x')}, {args.get('y')})."
     if verb in {"click", "double"}:
-        if "element" in args:
-            return f"Would {verb} element #{args.get('element')}."
         action = "click" if verb == "click" else "double-click"
+        if "element" in args:
+            return f"Would {action} element #{args.get('element')}."
         return f"Would {action} at ({args.get('x')}, {args.get('y')})."
     if verb == "drag":
         return (
@@ -279,20 +383,84 @@ def _single_key(args: dict[str, Any]) -> str:
     return ""
 
 
+def _normalize_label(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    spaced = _CAMEL_BOUNDARY.sub(" ", value)
+    return " ".join(part for part in _LABEL_SPLIT.split(spaced.lower()) if part)
+
+
+def _contains_phrase(normalized: str, phrases: tuple[str, ...]) -> bool:
+    if not normalized:
+        return False
+    padded = f" {normalized} "
+    return any(f" {phrase} " in padded for phrase in phrases)
+
+
+def _element_texts(
+    element: dict[str, Any], fields: tuple[str, ...]
+) -> list[str]:
+    texts: list[str] = []
+    for key in fields:
+        value = element.get(key)
+        if isinstance(value, str):
+            normalized = _normalize_label(value)
+            if normalized:
+                texts.append(normalized)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                if isinstance(item, str):
+                    normalized = _normalize_label(item)
+                    if normalized:
+                        texts.append(normalized)
+    return texts
+
+
+def _element_is_dangerous(element: dict[str, Any] | None) -> bool:
+    if not isinstance(element, dict):
+        return False
+    return any(
+        _contains_phrase(text, _DANGEROUS_TARGET_PHRASES)
+        for text in _element_texts(element, _DANGEROUS_TARGET_FIELDS)
+    )
+
+
+def _front_app_is_composer(front_app: str | None) -> bool:
+    if not isinstance(front_app, str):
+        return False
+    return _contains_phrase(
+        _normalize_label(front_app), _COMPOSER_APP_PHRASES
+    )
+
+
+def _press_includes_enter(args: dict[str, Any]) -> bool:
+    keys_raw = args.get("keys")
+    tokens: list[str] = []
+    if isinstance(keys_raw, list):
+        tokens = [str(item).strip().lower() for item in keys_raw]
+    elif isinstance(keys_raw, str):
+        tokens = [part.strip().lower() for part in keys_raw.split("+")]
+    return any(token in {"enter", "return"} for token in tokens)
+
+
 def _gate_context(
     context: ActContext,
     confirmed: bool,
     *,
     sensitive: bool = False,
     held_keys: set[str] | None = None,
+    last_typed: bool = False,
+    danger_target: bool = False,
+    compose_like: bool = False,
 ) -> dict[str, Any]:
     return {
         "front_app": context.front_app,
         "mode": context.mode,
         "confirmed": bool(confirmed),
-        "compose_like": context.compose_like,
+        "compose_like": bool(context.compose_like or compose_like),
         "sensitive_field": bool(context.sensitive_field or sensitive),
-        "danger_target": context.danger_target,
+        "danger_target": bool(context.danger_target or danger_target),
+        "last_typed": bool(last_typed),
         "held_keys": sorted(held_keys) if held_keys else [],
     }
 
@@ -308,8 +476,7 @@ def _gate_data(decision: GateDecision) -> dict[str, Any]:
 
 
 def _ok_for(outcomes: list[CommandOutcome], pending: PendingConfirmation | None) -> bool:
-    if pending is not None:
-        return True
+    del pending  # awaiting_confirmation is not a failure; earlier failures still count
     return not any(outcome.status in {"failed", "blocked"} for outcome in outcomes)
 
 
@@ -341,6 +508,7 @@ class ActExecutor:
         started_at = datetime.now(UTC).isoformat()
         started = time.perf_counter()
         parsed = parse_script(script)
+        ctx = self._prepare_context(ctx, parsed.commands)
         mapper = _mapper_for(ctx)
         draw = DrawList()
 
@@ -355,189 +523,226 @@ class ActExecutor:
             and self.gate.is_sensitive_element(element)
             for element in ctx.elements
         )
+        inferred_compose_like = (
+            ctx.compose_like
+            or _front_app_is_composer(ctx.front_app)
+            or self._elements_suggest_composer(ctx.elements)
+        )
         held_keys: set[str] = set()
+        last_typed = False
 
         items: list[ParseIssue | ActCommand] = [*parsed.issues, *parsed.commands]
         items.sort(key=lambda item: (item.line, 1 if isinstance(item, ActCommand) else 0))
 
         stopped = False
         index = 0
-        while index < len(items):
-            item = items[index]
-            index += 1
+        try:
+            while index < len(items):
+                item = items[index]
+                index += 1
 
-            if isinstance(item, ParseIssue):
-                outcomes.append(
-                    CommandOutcome(
-                        line=item.line,
-                        raw=item.raw,
-                        verb="parse",
-                        status="failed",
-                        message=item.error,
-                        data={"error": item.error},
+                if isinstance(item, ParseIssue):
+                    outcomes.append(
+                        CommandOutcome(
+                            line=item.line,
+                            raw=item.raw,
+                            verb="parse",
+                            status="failed",
+                            message=item.error,
+                            data={"error": item.error},
+                        )
                     )
-                )
-                continue
+                    continue
 
-            command = item
-            args = command.args if isinstance(command.args, dict) else {}
-            verb = command.verb
+                command = item
+                args = command.args if isinstance(command.args, dict) else {}
+                verb = command.verb
 
-            if verb in META_VERBS:
-                outcome, done_text = self._handle_meta(command, args, spoken, notes, done_text)
-                outcomes.append(outcome)
-                continue
-
-            if verb in ANNOTATION_VERBS or (verb == "point" and "element" in args):
-                annotation_outcome, stop_here = self._handle_annotation(command, args, ctx, draw)
-                outcomes.append(annotation_outcome)
-                if stop_here:
-                    stopped = True
-                    break
-                continue
-
-            if ctx.mode == "guide":
-                outcomes.append(
-                    CommandOutcome(
-                        line=command.line,
-                        raw=command.raw,
-                        verb=verb,
-                        status="skipped",
-                        message=_GUIDE_SKIPPED,
-                        data={"mode": "guide"},
+                if verb in META_VERBS:
+                    outcome, done_text = self._handle_meta(
+                        command, args, spoken, notes, done_text
                     )
-                )
-                continue
+                    outcomes.append(outcome)
+                    continue
 
-            element: dict[str, Any] | None = None
-            if "element" in args:
-                element, error_message = self._resolve_element(args.get("element"), ctx.elements)
-                if error_message is not None:
+                if verb in ANNOTATION_VERBS or (verb == "point" and "element" in args):
+                    annotation_outcome, stop_here = self._handle_annotation(
+                        command, args, ctx, draw
+                    )
+                    outcomes.append(annotation_outcome)
+                    if stop_here:
+                        stopped = True
+                        break
+                    continue
+
+                if ctx.mode == "guide":
                     outcomes.append(
                         CommandOutcome(
                             line=command.line,
                             raw=command.raw,
                             verb=verb,
-                            status="failed",
-                            message=error_message,
-                            data={"reason": "element_not_found", "element": args.get("element")},
+                            status="skipped",
+                            message=_GUIDE_SKIPPED,
+                            data={"mode": "guide"},
+                        )
+                    )
+                    continue
+
+                element: dict[str, Any] | None = None
+                if "element" in args:
+                    element, error_message = self._resolve_element(
+                        args.get("element"), ctx.elements
+                    )
+                    if error_message is not None:
+                        outcomes.append(
+                            CommandOutcome(
+                                line=command.line,
+                                raw=command.raw,
+                                verb=verb,
+                                status="failed",
+                                message=error_message,
+                                data={
+                                    "reason": "element_not_found",
+                                    "element": args.get("element"),
+                                },
+                            )
+                        )
+                        stopped = True
+                        break
+
+                line_confirmed = confirmed or (
+                    confirm_line is not None and command.line == confirm_line
+                )
+                element_sensitive = focused_sensitive or (
+                    element is not None and self.gate.is_sensitive_element(element)
+                )
+                element_dangerous = (
+                    element is not None
+                    and verb in {"click", "double"}
+                    and _element_is_dangerous(element)
+                )
+                decision = self.gate.evaluate(
+                    command,
+                    _gate_context(
+                        ctx,
+                        line_confirmed,
+                        sensitive=element_sensitive,
+                        held_keys=held_keys,
+                        last_typed=last_typed,
+                        danger_target=element_dangerous,
+                        compose_like=inferred_compose_like,
+                    ),
+                )
+                if decision.verdict == "confirm" and not ctx.confirm_enabled:
+                    decision = GateDecision(
+                        verdict="allow",
+                        risk="low",
+                        reason=(
+                            "Confirmation prompts are disabled; allowing this command "
+                            f"without asking ({decision.reason})"
+                        ),
+                        category=decision.category,
+                    )
+
+                if decision.verdict == "deny":
+                    outcomes.append(
+                        CommandOutcome(
+                            line=command.line,
+                            raw=command.raw,
+                            verb=verb,
+                            status="blocked",
+                            message=f"Blocked by safety gate: {decision.reason}",
+                            data=_gate_data(decision),
                         )
                     )
                     stopped = True
                     break
 
-            line_confirmed = confirmed or (
-                confirm_line is not None and command.line == confirm_line
-            )
-            element_sensitive = focused_sensitive or (
-                element is not None and self.gate.is_sensitive_element(element)
-            )
-            decision = self.gate.evaluate(
-                command,
-                _gate_context(
-                    ctx,
-                    line_confirmed,
-                    sensitive=element_sensitive,
-                    held_keys=held_keys,
-                ),
-            )
-            if decision.verdict == "confirm" and not ctx.confirm_enabled:
-                decision = GateDecision(
-                    verdict="allow",
-                    risk="low",
-                    reason=(
-                        "Confirmation prompts are disabled; allowing this command "
-                        f"without asking ({decision.reason})"
-                    ),
-                    category=decision.category,
-                )
-
-            if decision.verdict == "deny":
-                outcomes.append(
-                    CommandOutcome(
-                        line=command.line,
-                        raw=command.raw,
-                        verb=verb,
-                        status="blocked",
-                        message=f"Blocked by safety gate: {decision.reason}",
-                        data=_gate_data(decision),
+                if ctx.mode == "dry_run":
+                    message = _planned_message(command, args)
+                    data: dict[str, Any] = {}
+                    if decision.verdict == "confirm":
+                        message = (
+                            f"{message} This command would require confirmation: "
+                            f"{decision.reason}"
+                        )
+                        data = {
+                            "requires_confirmation": True,
+                            "risk": decision.risk,
+                            "reason": decision.reason,
+                        }
+                    outcomes.append(
+                        CommandOutcome(
+                            line=command.line,
+                            raw=command.raw,
+                            verb=verb,
+                            status="planned",
+                            message=message,
+                            data=data,
+                        )
                     )
-                )
-                stopped = True
-                break
+                    continue
 
-            if ctx.mode == "dry_run":
-                message = _planned_message(command, args)
-                data: dict[str, Any] = {}
-                if decision.verdict == "confirm":
-                    message = (
-                        f"{message} This command would require confirmation: {decision.reason}"
+                if ctx.mode == "background" and _is_pointer_coordinate(command):
+                    outcomes.append(
+                        CommandOutcome(
+                            line=command.line,
+                            raw=command.raw,
+                            verb=verb,
+                            status="blocked",
+                            message=_BACKGROUND_BLOCKED,
+                            data={"reason": "background_pointer_block", "mode": "background"},
+                        )
                     )
-                    data = {
-                        "requires_confirmation": True,
-                        "risk": decision.risk,
-                        "reason": decision.reason,
-                    }
-                outcomes.append(
-                    CommandOutcome(
-                        line=command.line,
-                        raw=command.raw,
-                        verb=verb,
-                        status="planned",
-                        message=message,
-                        data=data,
-                    )
-                )
-                continue
+                    continue
 
-            if ctx.mode == "background" and _is_pointer_coordinate(command):
-                outcomes.append(
-                    CommandOutcome(
-                        line=command.line,
-                        raw=command.raw,
-                        verb=verb,
-                        status="blocked",
-                        message=_BACKGROUND_BLOCKED,
-                        data={"reason": "background_pointer_block", "mode": "background"},
+                if decision.verdict == "confirm" and not line_confirmed:
+                    ttl = float(self.confirm_ttl_s)
+                    pending = PendingConfirmation(
+                        id=uuid.uuid4().hex,
+                        command_line=command.line,
+                        command_raw=command.raw,
+                        reason=decision.reason,
+                        expires_at=time.time() + ttl,
+                        ttl_s=ttl,
                     )
-                )
-                continue
-
-            if decision.verdict == "confirm" and not line_confirmed:
-                ttl = float(self.confirm_ttl_s)
-                pending = PendingConfirmation(
-                    id=uuid.uuid4().hex,
-                    command_line=command.line,
-                    command_raw=command.raw,
-                    reason=decision.reason,
-                    expires_at=time.time() + ttl,
-                    ttl_s=ttl,
-                )
-                outcomes.append(
-                    CommandOutcome(
-                        line=command.line,
-                        raw=command.raw,
-                        verb=verb,
-                        status="awaiting_confirmation",
-                        message=f"Confirmation required: {decision.reason}",
-                        data=_gate_data(decision),
+                    outcomes.append(
+                        CommandOutcome(
+                            line=command.line,
+                            raw=command.raw,
+                            verb=verb,
+                            status="awaiting_confirmation",
+                            message=f"Confirmation required: {decision.reason}",
+                            data=_gate_data(decision),
+                        )
                     )
-                )
-                break
+                    break
 
-            outcome, call_ms = self._run_action(command, args, ctx, mapper, element)
-            app_response_ms += call_ms
-            outcomes.append(outcome)
-            if outcome.status == "done":
-                if verb == "hold":
-                    key = _single_key(args).strip().lower()
-                    if key:
-                        held_keys.add(key)
-                elif verb == "release":
-                    held_keys.discard(_single_key(args).strip().lower())
-            if outcome.status == "failed":
-                stopped = True
-                break
+                outcome, call_ms = self._run_action(command, args, ctx, mapper, element)
+                app_response_ms += call_ms
+                outcomes.append(outcome)
+                if outcome.status == "done":
+                    if verb == "hold":
+                        key = _single_key(args).strip().lower()
+                        if key:
+                            held_keys.add(key)
+                    elif verb == "release":
+                        held_keys.discard(_single_key(args).strip().lower())
+                    elif verb == "type":
+                        if _text(args, "text").strip():
+                            last_typed = True
+                    elif verb == "press" and _press_includes_enter(args):
+                        last_typed = False
+                if outcome.status == "failed":
+                    stopped = True
+                    break
+        finally:
+            if held_keys:
+                # Never leave a key stuck down after a stop, cancel, pending pause
+                # or any unexpected failure.
+                for key in sorted(held_keys):
+                    with suppress(Exception):
+                        self.backend.release_key(key)
 
         if stopped:
             for item in items[index:]:
@@ -563,12 +768,6 @@ class ActExecutor:
                             data={"reason": "stopped"},
                         )
                     )
-
-        if held_keys:
-            # Never leave a key stuck down after a stop, cancel or pending pause.
-            for key in sorted(held_keys):
-                with suppress(Exception):
-                    self.backend.release_key(key)
 
         dispatch_ms = (time.perf_counter() - started) * 1000.0
         finished_at = datetime.now(UTC).isoformat()
@@ -605,6 +804,50 @@ class ActExecutor:
             done=done_text,
             telemetry=telemetry,
         )
+
+    def _prepare_context(
+        self, ctx: ActContext, commands: list[ActCommand]
+    ) -> ActContext:
+        elements = list(ctx.elements)
+        front_app = ctx.front_app
+        has_sensitive = any(command.verb in _SENSITIVE_VERBS for command in commands)
+        has_enter = any(
+            command.verb == "press" and _press_includes_enter(command.args)
+            for command in commands
+        )
+        if has_enter and not front_app:
+            try:
+                detected = self.backend.front_app()
+            except Exception:  # noqa: BLE001 - context lookup is best effort
+                detected = None
+            if isinstance(detected, str) and detected.strip():
+                front_app = detected.strip()
+        need_elements = has_sensitive or (
+            has_enter and not _front_app_is_composer(front_app)
+        )
+        if need_elements and not elements:
+            try:
+                fetched = self.backend.list_elements()
+            except Exception:  # noqa: BLE001 - context lookup is best effort
+                fetched = None
+            if isinstance(fetched, list):
+                elements = [dict(item) for item in fetched if isinstance(item, dict)]
+        if elements == ctx.elements and front_app == ctx.front_app:
+            return ctx
+        return replace(ctx, elements=elements, front_app=front_app)
+
+    def _elements_suggest_composer(self, elements: list[dict[str, Any]]) -> bool:
+        for element in elements:
+            if not isinstance(element, dict):
+                continue
+            if not self.gate.is_focused_element(element):
+                continue
+            if any(
+                _contains_phrase(text, _COMPOSER_ELEMENT_PHRASES)
+                for text in _element_texts(element, _COMPOSER_ELEMENT_FIELDS)
+            ):
+                return True
+        return False
 
     def _handle_meta(
         self,
@@ -803,6 +1046,16 @@ class ActExecutor:
         if not result.ok:
             return ("failed", f"Backend error: {result.detail}", {"error": result.detail})
         value = result.value
+        if isinstance(value, dict):
+            data = dict(value)
+            error = data.get("error") or data.get("message") or data.get("detail")
+            if data.get("ok") is False or (error and data.get("ok") is not True):
+                detail = str(error) if error else "Backend reported failure."
+                payload = dict(data)
+                payload.setdefault("error", detail)
+                return ("failed", f"Backend error: {detail}", payload)
+            message = data.get("message") or data.get("summary") or fallback
+            return ("done", str(message), data)
         text = value.strip() if isinstance(value, str) else ("" if value is None else str(value))
         return ("done", text or fallback, {})
 
@@ -919,20 +1172,36 @@ class ActExecutor:
             keys = [str(key) for key in keys_raw] if isinstance(keys_raw, list) else []
             if not keys and isinstance(keys_raw, str) and keys_raw:
                 keys = [part.strip() for part in keys_raw.split("+") if part.strip()]
+            if not keys:
+                return finish(
+                    "failed",
+                    "No keys were specified to press.",
+                    {"reason": "missing_keys"},
+                )
             result = self._invoke(lambda: backend.press_keys(keys))
             status, message, data = self._string_result(
-                result, f"Pressed {'+'.join(keys)}." if keys else "Pressed keys."
+                result, f"Pressed {'+'.join(keys)}."
             )
             return finish(status, message, data, result.duration_ms)
 
         if verb == "hold":
             key = _single_key(args)
+            if not key:
+                return finish(
+                    "failed", "No key was specified to hold.", {"reason": "missing_key"}
+                )
             result = self._invoke(lambda: backend.hold_key(key))
             status, message, data = self._string_result(result, f"Held key {key}.")
             return finish(status, message, data, result.duration_ms)
 
         if verb == "release":
             key = _single_key(args)
+            if not key:
+                return finish(
+                    "failed",
+                    "No key was specified to release.",
+                    {"reason": "missing_key"},
+                )
             result = self._invoke(lambda: backend.release_key(key))
             status, message, data = self._string_result(result, f"Released key {key}.")
             return finish(status, message, data, result.duration_ms)
@@ -963,8 +1232,8 @@ class ActExecutor:
             value = result.value
             if isinstance(value, dict):
                 data = dict(value)
-                if data.get("ok") is False:
-                    error = data.get("error") or data.get("message") or data.get("detail")
+                error = data.get("error") or data.get("message") or data.get("detail")
+                if data.get("ok") is False or (error and data.get("ok") is not True):
                     return finish(
                         "failed",
                         str(error) if error else "Backend reported failure.",
@@ -1013,7 +1282,11 @@ class ActExecutor:
             found_element: dict[str, Any] | None = None
             if isinstance(raw, tuple) and len(raw) == _FIND_RESULT_LEN:
                 raw_index, raw_element = raw
-                if isinstance(raw_index, int) and not isinstance(raw_index, bool):
+                if (
+                    isinstance(raw_index, int)
+                    and not isinstance(raw_index, bool)
+                    and raw_index >= 1
+                ):
                     found_index = raw_index
                 if isinstance(raw_element, dict):
                     found_element = raw_element

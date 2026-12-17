@@ -108,6 +108,7 @@ def test_definition_schema_and_metadata() -> None:
     assert int(definition.risk_level) == 2  # noqa: PLR2004 - contract risk level
     assert definition.permission_category == "desktop_control"
     properties = definition.input_schema["properties"]
+    assert set(properties) == {"script"}
     assert properties["script"]["type"] == "string"
     assert "confirmed" not in properties
     assert definition.input_schema["required"] == ["script"]
@@ -274,6 +275,59 @@ def test_parse_issue_reports_failed_with_detail(
     assert result.result["outcomes"][0]["status"] == "failed"
 
 
+def test_find_script_loads_elements_and_returns_match(
+    service: tuple[ActService, FakeBackend],
+) -> None:
+    act_service_instance, backend = service
+    act_service_instance.set_mode("drive")
+    element = {"index": 1, "name": "Save", "role": "button"}
+    backend.list_elements = lambda: [element]  # type: ignore[method-assign]
+    result = ActTool().execute({"script": 'find "Save"'})
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.message is not None
+    assert "Drive mode" in result.message
+    outcome = result.result["outcomes"][0]
+    assert outcome["verb"] == "find"
+    assert outcome["status"] == "done"
+    assert outcome["data"]["index"] == 1
+    assert outcome["data"]["element"]["name"] == "Save"
+    assert backend.calls == []
+
+
+def test_wait_command_is_executed_and_bounded(
+    service: tuple[ActService, FakeBackend],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    slept: list[float] = []
+    monkeypatch.setattr("jarvis.act.executor.time.sleep", slept.append)
+    act_service_instance, backend = service
+    act_service_instance.set_mode("drive")
+    result = ActTool().execute({"script": "wait 120"})
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.message is not None
+    assert "Drive mode" in result.message
+    assert result.result["outcomes"][0]["message"] == "Waited 120 ms."
+    assert slept == [0.12]
+    assert backend.calls == []
+
+
+def test_guide_parse_failure_reports_failed_with_detail(
+    service: tuple[ActService, FakeBackend],
+) -> None:
+    act_service_instance, _ = service
+    act_service_instance.set_mode("guide")
+    result = ActTool().execute({"script": "move 1 2\nbogus command"})
+    assert result.ok is False
+    assert result.verdict == "failed"
+    assert result.message is not None
+    assert "Guide mode" in result.message
+    assert "skipped" in result.message
+    assert "Unknown verb" in result.message
+    assert [o["status"] for o in result.result["outcomes"]] == ["skipped", "failed"]
+
+
 def test_service_exception_is_converted_to_failed_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -290,3 +344,115 @@ def test_service_exception_is_converted_to_failed_result(
     assert result.message is not None
     assert "could not be run" in result.message
     assert "boom" in result.message
+
+
+@pytest.mark.parametrize(
+    ("script", "verb"),
+    [
+        ('type "hunter2"', "type"),
+        ("inspect 1 2 3 4", "inspect"),
+        ("copy 1 2 3 4", "copy"),
+    ],
+)
+def test_plain_sensitive_script_blocks_when_focused_password(
+    service: tuple[ActService, FakeBackend], script: str, verb: str
+) -> None:
+    act_service_instance, backend = service
+    act_service_instance.set_mode("drive")
+    password = {
+        "index": 1,
+        "name": "Input",
+        "role": "textbox",
+        "focused": True,
+        "sensitive": True,
+    }
+    backend.list_elements = lambda: [password]  # type: ignore[method-assign]
+    result = ActTool().execute({"script": script})
+    assert result.ok is False
+    assert result.verdict == "failed"
+    assert result.message is not None
+    assert "sensitive field" in result.message
+    assert result.result["outcomes"][0]["verb"] == verb
+    assert result.result["outcomes"][0]["status"] == "blocked"
+    assert result.result["outcomes"][0]["data"]["category"] == "sensitive_field"
+    assert backend.calls == []
+
+
+def test_sensitive_script_snapshots_elements_once_and_runs_safely(
+    service: tuple[ActService, FakeBackend],
+) -> None:
+    act_service_instance, backend = service
+    act_service_instance.set_mode("drive")
+    lookups: list[str] = []
+    benign = {
+        "index": 1,
+        "name": "Search",
+        "role": "textbox",
+        "focused": True,
+    }
+
+    def _list_elements() -> list[dict[str, Any]]:
+        lookups.append("list_elements")
+        return [benign]
+
+    backend.list_elements = _list_elements  # type: ignore[method-assign]
+    result = ActTool().execute({"script": 'type "hi"'})
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert lookups == ["list_elements"]
+    assert backend.calls == [("type_text", ("hi",))]
+
+
+def test_non_sensitive_script_does_not_snapshot_elements(
+    service: tuple[ActService, FakeBackend],
+) -> None:
+    act_service_instance, backend = service
+    act_service_instance.set_mode("drive")
+    lookups: list[str] = []
+
+    def _list_elements() -> list[dict[str, Any]]:
+        lookups.append("list_elements")
+        return []
+
+    def _front_app() -> str:
+        lookups.append("front_app")
+        return "Test App"
+
+    backend.list_elements = _list_elements  # type: ignore[method-assign]
+    backend.front_app = _front_app  # type: ignore[method-assign]
+    result = ActTool().execute({"script": 'move 1 2\nsay "hi"'})
+    assert result.ok is True
+    assert lookups == []
+    assert backend.calls == [("move_pointer", (1, 2))]
+
+
+def test_type_then_enter_returns_ask_without_compose_flags(
+    service: tuple[ActService, FakeBackend],
+) -> None:
+    act_service_instance, backend = service
+    act_service_instance.set_mode("drive")
+    result = ActTool().execute({"script": 'type "hello"\npress enter'})
+    assert result.ok is True
+    assert result.verdict == "ask"
+    assert result.message is not None
+    assert "Confirmation required" in result.message
+    assert result.result["pending"]["command_raw"] == "press enter"
+    assert result.result["outcomes"][1]["data"]["category"] == "risky_enter"
+    assert backend.calls == [("type_text", ("hello",))]
+
+
+def test_dangerous_element_click_returns_ask(
+    service: tuple[ActService, FakeBackend],
+) -> None:
+    act_service_instance, backend = service
+    act_service_instance.set_mode("drive")
+    element = {"index": 1, "name": "Delete", "role": "button"}
+    backend.list_elements = lambda: [element]  # type: ignore[method-assign]
+    result = ActTool().execute({"script": "click #1"})
+    assert result.ok is True
+    assert result.verdict == "ask"
+    assert result.message is not None
+    assert "Confirmation required" in result.message
+    assert result.result["pending"]["command_raw"] == "click #1"
+    assert result.result["outcomes"][0]["data"]["category"] == "dangerous_click"
+    assert backend.calls == []

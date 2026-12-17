@@ -33,6 +33,12 @@ _SENSITIVE_META_KEYS: tuple[str, ...] = (
     "placeholder",
     "autocomplete",
 )
+_SENSITIVE_FLAG_KEYS: tuple[str, ...] = (
+    "sensitive",
+    "password",
+    "is_password",
+    "is_sensitive",
+)
 
 _CAMEL_LOWER_BOUNDARY = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
 _CAMEL_UPPER_BOUNDARY = re.compile(r"(?<=[A-Z])(?=[A-Z][a-z])")
@@ -85,6 +91,7 @@ _DANGEROUS_COMBOS: dict[frozenset[str], tuple[_ConfirmRisk, str]] = {
 }
 
 _DENIED_COMBO = frozenset({"ctrl", "alt", "delete"})
+_MODIFIER_TOKENS = frozenset({"ctrl", "alt", "shift", "win"})
 _SENSITIVE_VERBS = frozenset({"type", "inspect", "copy"})
 _CLICK_VERBS = frozenset({"click", "double"})
 _UNSAFE_SCHEMES = ("javascript:", "data:", "vbscript:", "file:", "shell:")
@@ -188,6 +195,8 @@ class SafetyGate:
         """True when an accessibility element looks like a password/secret field."""
         if not isinstance(element, dict):
             return False
+        if any(bool(element.get(flag)) for flag in _SENSITIVE_FLAG_KEYS):
+            return True
         name = element.get("name")
         meta = {
             key: element[key]
@@ -260,11 +269,25 @@ class SafetyGate:
             tokens = _key_tokens(keys)
             held = _key_tokens(ctx.get("held_keys", []))
             effective = [*held, *tokens]
-            if verb == "press" and len(effective) == 1 and effective[0] in {"enter", "return"}:
+            enter_press = (
+                verb == "press"
+                and "enter" in tokens
+                and tokens.count("enter") == 1
+                and all(
+                    piece in _MODIFIER_TOKENS or piece == "enter" for piece in tokens
+                )
+            )
+            if enter_press:
                 compose_like = bool(ctx.get("compose_like"))
                 last_typed = bool(ctx.get("last_typed"))
                 danger_target = bool(ctx.get("danger_target"))
-                if compose_like or last_typed or danger_target:
+                explicit_modifiers = any(token in _MODIFIER_TOKENS for token in tokens)
+                # Modifiers supplied in the same press combo stay allowed (an
+                # explicit shortcut), but a key held from an earlier command
+                # must not silently bypass the risky-Enter confirmation.
+                if (compose_like or last_typed or danger_target) and (
+                    not explicit_modifiers or held
+                ):
                     return GateDecision(
                         verdict="confirm",
                         risk="medium",

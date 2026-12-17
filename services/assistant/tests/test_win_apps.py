@@ -12,6 +12,7 @@ import json
 import subprocess
 import time
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -121,8 +122,10 @@ def _stub_launch(
 
 
 class _FakeProcess:
-    def __init__(self, name: str) -> None:
-        self.info = {"name": name}
+    def __init__(self, name: str, pid: int | None = None) -> None:
+        self.info: dict[str, Any] = {"name": name}
+        if pid is not None:
+            self.info["pid"] = pid
 
 
 def _stub_processes(monkeypatch: pytest.MonkeyPatch, snapshots: list[list[str]]) -> None:
@@ -134,6 +137,21 @@ def _stub_processes(monkeypatch: pytest.MonkeyPatch, snapshots: list[list[str]])
         index = min(state["calls"], len(snapshots) - 1)
         state["calls"] += 1
         return [_FakeProcess(name) for name in snapshots[index]]
+
+    monkeypatch.setattr(apps_mod.psutil, "process_iter", _process_iter)
+
+
+def _stub_processes_with_pids(
+    monkeypatch: pytest.MonkeyPatch, snapshots: list[list[tuple[int, str]]]
+) -> None:
+    """Variant of _stub_processes that includes real-style PIDs."""
+    state = {"calls": 0}
+
+    def _process_iter(attrs: Any) -> list[_FakeProcess]:
+        del attrs
+        index = min(state["calls"], len(snapshots) - 1)
+        state["calls"] += 1
+        return [_FakeProcess(name, pid) for pid, name in snapshots[index]]
 
     monkeypatch.setattr(apps_mod.psutil, "process_iter", _process_iter)
 
@@ -418,6 +436,31 @@ def test_user_data_shell_uri_alias_launches_as_a_shell_target(
     assert scripts == ["Start-Process 'ms-settings:'"]
 
 
+def test_user_data_alias_with_punctuation_name_still_resolves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        apps_mod,
+        "_resolve_user_app",
+        lambda name: {
+            "name": "My Editor (Work)",
+            "target": r"C:\Apps\Editor.exe",
+            "source": "user_data",
+        }
+        if name == "My Editor (Work)"
+        else None,
+    )
+    scripts = _stub_launch(monkeypatch)
+    _stub_processes(monkeypatch, [["explorer.exe"], ["explorer.exe", "Editor.exe"]])
+
+    result = _registry().execute("launch_app", {"name": "My Editor (Work)", "wait_s": 1})
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["name"] == "My Editor (Work)"
+    assert scripts == ["Start-Process -FilePath 'C:\\Apps\\Editor.exe'"]
+
+
 def test_user_data_alias_invalid_target_is_refused(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -627,6 +670,7 @@ def test_unreadable_catalog_fails_without_launching(
 ) -> None:
     monkeypatch.setenv("JARVIS_APP_CACHE", str(tmp_path / "apps.json"))
     monkeypatch.setattr(apps_mod, "run_powershell_json", _boom)
+    monkeypatch.setattr(apps_mod, "_resolve_executable", lambda name: None)
     scripts = _stub_launch(monkeypatch)
 
     result = _registry().execute("launch_app", {"name": "Figma"})
@@ -655,6 +699,189 @@ def test_missing_name_is_rejected() -> None:
 
     assert result.ok is False
     assert result.error_code == "invalid_arguments"
+
+
+# ── direct targets: drives, folders, URLs, shell URIs, PATH ─────────────
+
+
+@pytest.mark.parametrize(
+    "spoken",
+    ["C:\\", "C:/", "C:", "C drive", "c drive", "drive C", "the C drive"],
+)
+def test_drive_roots_are_normalized_and_opened(
+    monkeypatch: pytest.MonkeyPatch, spoken: str
+) -> None:
+    scripts = _stub_launch(monkeypatch)
+
+    result = _registry().execute("launch_app", {"name": spoken})
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["target"] == "C:\\"
+    assert result.result["source"] == "path"
+    assert result.result["launched"] is True
+    assert result.message == "Opened C:\\."
+    assert scripts == ["Start-Process -FilePath 'C:\\'"]
+
+
+def test_folder_path_is_normalized_and_opened(monkeypatch: pytest.MonkeyPatch) -> None:
+    scripts = _stub_launch(monkeypatch)
+
+    result = _registry().execute("launch_app", {"name": "C:/Users/Me"})
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["target"] == r"C:\Users\Me"
+    assert result.message == r"Opened C:\Users\Me."
+    assert scripts == ["Start-Process -FilePath 'C:\\Users\\Me'"]
+
+
+def test_http_url_opens_via_default_browser_script(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scripts = _stub_launch(monkeypatch)
+    url = "https://example.com/search?q=jarvis&lang=en"
+
+    result = _registry().execute("launch_app", {"name": url})
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["target"] == url
+    assert result.result["source"] == "url"
+    assert result.message == "Opened example.com in the default browser."
+    assert scripts == [f"Start-Process '{url}'"]
+
+
+def test_shell_uri_opens_directly(monkeypatch: pytest.MonkeyPatch) -> None:
+    scripts = _stub_launch(monkeypatch)
+
+    result = _registry().execute("launch_app", {"name": "ms-settings:"})
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["target"] == "ms-settings:"
+    assert result.result["source"] == "uri"
+    assert scripts == ["Start-Process 'ms-settings:'"]
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["javascript:alert(1)", "file:///C:/Windows/System32/cmd.exe", "shell:startup"],
+)
+def test_dangerous_direct_schemes_are_refused(
+    monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    scripts = _stub_launch(monkeypatch)
+
+    result = _registry().execute("launch_app", {"name": target})
+
+    assert result.ok is False
+    assert result.verdict == "failed"
+    assert result.error_code == "invalid_target"
+    assert scripts == []
+
+
+@pytest.mark.parametrize(
+    "bad_name", ["notepad & calc", "calc;whoami", "$(calc)", "a|b", "bad\nname", "a/b"]
+)
+def test_launch_app_rejects_shell_metacharacters(
+    monkeypatch: pytest.MonkeyPatch, bad_name: str
+) -> None:
+    scripts = _stub_launch(monkeypatch)
+
+    result = _registry().execute("launch_app", {"name": bad_name})
+
+    assert result.ok is False
+    assert result.verdict == "failed"
+    assert result.error_code == "invalid_arguments"
+    assert scripts == []
+
+
+def test_launch_app_falls_back_to_path_executable(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _seed_cache(monkeypatch, tmp_path, CATALOG)
+    scripts = _stub_launch(monkeypatch)
+    monkeypatch.setattr(apps_mod, "_resolve_executable", lambda name: r"C:\Tools\mytool.exe")
+    launched: list[list[str]] = []
+    expected_pid = 321
+
+    def fake_popen(argv: list[str], **_kwargs: Any) -> Any:
+        launched.append(argv)
+        return SimpleNamespace(pid=expected_pid, poll=lambda: None)
+
+    monkeypatch.setattr(apps_mod.subprocess, "Popen", fake_popen)
+
+    result = _registry().execute("launch_app", {"name": "mytool"})
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["executable"] == r"C:\Tools\mytool.exe"
+    assert result.result["pid"] == expected_pid
+    assert launched == [[r"C:\Tools\mytool.exe"]]
+    assert scripts == []
+
+
+def test_launch_app_path_fallback_works_when_catalog_scan_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("JARVIS_APP_CACHE", str(tmp_path / "apps.json"))
+    monkeypatch.setattr(apps_mod, "run_powershell_json", _boom)
+    scripts = _stub_launch(monkeypatch)
+    monkeypatch.setattr(
+        apps_mod, "_resolve_executable", lambda name: r"C:\Windows\System32\notepad.exe"
+    )
+    launched: list[list[str]] = []
+
+    def fake_popen(argv: list[str], **_kwargs: Any) -> Any:
+        launched.append(argv)
+        return SimpleNamespace(pid=77, poll=lambda: None)
+
+    monkeypatch.setattr(apps_mod.subprocess, "Popen", fake_popen)
+
+    result = _registry().execute("launch_app", {"name": "notepad"})
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["executable"] == r"C:\Windows\System32\notepad.exe"
+    assert launched == [[r"C:\Windows\System32\notepad.exe"]]
+    assert scripts == []
+
+
+def test_launch_app_verifies_new_pid_of_already_running_image(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _seed_cache(monkeypatch, tmp_path, CATALOG)
+    _stub_launch(monkeypatch)
+    _stub_processes_with_pids(
+        monkeypatch,
+        [[(1, "chrome.exe")], [(1, "chrome.exe"), (2, "chrome.exe")]],
+    )
+
+    result = _registry().execute("launch_app", {"name": "Google Chrome", "wait_s": 1})
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["process"] == "chrome.exe"
+    assert result.message == "Launched Google Chrome."
+
+
+def test_launch_app_verifies_window_when_app_was_already_running(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    _seed_cache(monkeypatch, tmp_path, CATALOG)
+    _stub_launch(monkeypatch)
+    _stub_processes_with_pids(monkeypatch, [[(5, "chrome.exe")]])
+    monkeypatch.setattr(
+        apps_mod, "_visible_window_titles", lambda: ["Inbox - Google Chrome"]
+    )
+
+    result = _registry().execute("launch_app", {"name": "Google Chrome", "wait_s": 1})
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["window"] == "Inbox - Google Chrome"
+    assert result.message == "Launched Google Chrome."
 
 
 # ── registration ────────────────────────────────────────────────────────

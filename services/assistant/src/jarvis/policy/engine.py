@@ -30,13 +30,17 @@ class RiskLevel(int, Enum):
     LEVEL_3 = 3  # destructive/security/financial/credential/privacy; deny by default
 
 
-# Level 2 actions that are still safe to run from a spoken instruction:
+# Benign Level 2 actions that are safe to run from a spoken instruction:
 # every office action only adds (a sheet, cells, a chart, appended text) and
 # there is no delete or overwrite verb, while opening the editor only shows a
 # path that already passed the workspace allowlist. The desktop actions below
 # only move a window, change volume/brightness, press an allowlisted key
-# combination, take a screenshot or copy a file to a new name: all reversible,
-# all driven by an explicit spoken instruction, none of them delete anything.
+# combination, click/type through the desktop input gate, take a screenshot,
+# open an application or URL, read the screen layout or copy text/a file to a
+# new name: all reversible, all driven by an explicit spoken instruction, and
+# none of them delete anything. Destructive actions (delete/move/rename,
+# sleep, empty recycle bin, close application, coding agents) are deliberately
+# absent and keep their approval card or Level 3 denial.
 _AUTO_ALLOW_LEVEL2: dict[str, str] = {
     "office_document": "document:write",
     "open_in_editor": "apps:launch",
@@ -44,27 +48,44 @@ _AUTO_ALLOW_LEVEL2: dict[str, str] = {
     # just spoke out loud; it never touches a file by itself.
     "grant_workspace_access": "workspace:grant",
     "launch_app": "apps:launch",
+    # Opening an app, URL/browser search or desktop notification is the
+    # ordinary spoken desktop command: no data is destroyed and the user asked
+    # for it out loud.
+    "open_application": "apps:launch",
+    "open_url": "url:open",
+    "web_search": "web:read",
+    "get_top_news": "network:read",
+    "show_desktop_notification": "notification:show",
     # browse_to types a URL into the browser window that is already open; it
     # is how a second search replaces the page instead of opening another tab.
     "browse_to": "apps:launch",
     "arrange_window": "window:control",
+    "focus_window": "apps:control",
     "set_volume": "system:control",
     "change_volume": "system:control",
     "set_brightness": "system:control",
     "lock_workstation": "system:control",
     "press_keys": "input:control",
-    # Clicking an item the user pointed at ("open the second result", "click
-    # Save As") is the same class of reversible action as pressing a key.
+    "type_text": "input:control",
+    # Clicking at explicit coordinates or an item the user pointed at ("open
+    # the second result", "click Save As") is the same class of reversible
+    # action as pressing a key.
+    "click_at": "input:control",
     "click_element": "input:control",
     "capture_screen": "screen:capture",
+    "get_screen_layout": "screen:read",
+    "create_text_file": "filesystem:write",
+    "update_text_file": "filesystem:write",
+    "copy_text_to_clipboard": "clipboard:write",
     "create_folder": "files:write",
     "copy_path": "files:write",
     "open_folder": "files:read",
-    # The act tool has its own SafetyGate inside the executor: it denies
+    # The act tool has its own SafetyGate inside the executor: it defaults to
+    # drive mode for explicit spoken requests, and the gate still denies
     # javascript:/data: targets, sensitive-field type/inspect/copy and
-    # ctrl+alt+delete, and asks separately for risky key combos; it defaults
-    # to dry-run. Ordinary desktop actions can therefore reach the tool
-    # without a second approval card.
+    # ctrl+alt+delete, and asks separately for risky key combos. Ordinary
+    # desktop actions can therefore reach the tool without a second approval
+    # card.
     "act": "desktop_control",
 }
 
@@ -188,8 +209,9 @@ class PolicyEngine:
             self._record(tool_id, args, risk_level, result)
             return result
 
-        # Level 2 additive writes: an explicit spoken instruction to add a
-        # sheet, write cells or append text is the authorization itself.
+        # Level 2 benign desktop/additive actions: an explicit spoken
+        # instruction is the authorization itself. Destructive Level 2 tools
+        # are not in the map and still fall through to the approval card.
         if (
             risk_level == RiskLevel.LEVEL_2
             and _AUTO_ALLOW_LEVEL2.get(tool_id) == permission_category
@@ -197,7 +219,7 @@ class PolicyEngine:
             result = PolicyResult(
                 decision=PolicyDecision.ALLOW,
                 risk_level=risk_level,
-                reason="additive document action requested by voice; no approval required",
+                reason="benign desktop action requested by voice; no approval required",
             )
             self._record(tool_id, args, risk_level, result)
             return result

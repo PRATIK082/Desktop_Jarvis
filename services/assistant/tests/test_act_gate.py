@@ -101,11 +101,28 @@ def test_enter_requires_confirmation_in_consequential_contexts() -> None:
             assert decision.verdict == "confirm", (key, ctx)
             assert decision.risk in {"medium", "high"}
 
-    # Without any risky context, or with modifiers, Enter is allowed.
+    # Without any risky context, or with explicit modifiers, Enter is allowed.
     assert gate.evaluate(_cmd("press", {"keys": ["enter"]}), {}).verdict == "allow"
     assert gate.evaluate(
         _cmd("press", {"keys": ["ctrl", "enter"]}), {"compose_like": True}
     ).verdict == ("allow")
+    # A modifier held from an earlier command is not an explicit shortcut and
+    # must not bypass the risky-Enter confirmation.
+    for held in (["ctrl"], ["shift"], ["alt"]):
+        decision = gate.evaluate(
+            _cmd("press", {"keys": ["enter"]}),
+            {"compose_like": True, "held_keys": held},
+        )
+        assert decision.verdict == "confirm", held
+        assert decision.category == "risky_enter"
+    # Without a risky context, holding a modifier and pressing Enter is fine.
+    assert (
+        gate.evaluate(
+            _cmd("press", {"keys": ["enter"]}),
+            {"compose_like": False, "held_keys": ["shift"]},
+        ).verdict
+        == "allow"
+    )
 
 
 def test_dangerous_shortcuts_require_confirmation_with_aliases() -> None:
@@ -284,3 +301,24 @@ def test_element_helpers_detect_password_fields_and_focus() -> None:
     assert not gate.is_focused_element({"name": "Password", "focused": False})
     assert not gate.is_sensitive_element({"name": "Search", "role": "textbox"})
     assert not gate.is_sensitive_element({"name": "Search", "value": "password"})
+
+
+def test_is_sensitive_element_honors_explicit_flags() -> None:
+    gate = SafetyGate()
+    for flag in ("sensitive", "password", "is_password", "is_sensitive"):
+        assert gate.is_sensitive_element(
+            {"name": "Input", "role": "textbox", flag: True}
+        ), flag
+        assert gate.is_sensitive_element(
+            {"name": "Input", "role": "textbox", flag: "yes"}
+        ), flag
+        assert not gate.is_sensitive_element(
+            {"name": "Input", "role": "textbox", flag: False}
+        ), flag
+        assert not gate.is_sensitive_element(
+            {"name": "Input", "role": "textbox", flag: None}
+        ), flag
+    assert gate.is_sensitive_element(
+        {"name": "Password", "role": "textbox", "sensitive": False}
+    )
+    assert not gate.is_sensitive_element({"name": "Search", "role": "textbox"})

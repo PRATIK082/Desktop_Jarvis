@@ -128,7 +128,8 @@ export type AssistantEvent =
   | TranscriptEvent
   | StreamChunkEvent
   | ModelStatusEvent
-  | SessionEvent;
+  | SessionEvent
+  | ActStateEvent;
 
 export interface ToolSchema {
   id: string;
@@ -247,6 +248,17 @@ export interface ActState {
   pending: PendingConfirmation | null;
   tasks: ActTask[];
   notes: string[];
+}
+
+export interface ActStateEvent {
+  type: "act_state";
+  mode: ActMode;
+  pending: PendingConfirmation | null;
+  tasks: ActTask[];
+  notes: string[];
+  timestamp: string;
+  request_id: string;
+  conversation_id: string;
 }
 
 /** Extra knobs accepted by POST /v1/act/run. */

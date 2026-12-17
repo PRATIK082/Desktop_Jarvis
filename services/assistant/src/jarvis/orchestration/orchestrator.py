@@ -36,7 +36,9 @@ from typing import Any
 
 from jarvis.config import settings
 from jarvis.conversations import append_turn, get_conversation
+from jarvis.orchestration.control import parse_control_intent
 from jarvis.orchestration.events import (
+    ActStateEvent,
     AssistantErrorEvent,
     AssistantEvent,
     LatencyMetricEvent,
@@ -47,6 +49,7 @@ from jarvis.orchestration.events import (
     ToolResultEvent,
     TranscriptEvent,
 )
+from jarvis.orchestration.proposal_recovery import recover_proposal
 from jarvis.policy.engine import PolicyEngine, RiskLevel
 from jarvis.providers.base import LLMProvider
 from jarvis.providers.safety import LLMProviderError, sanitize_untrusted_output
@@ -99,16 +102,16 @@ CATEGORY_UNSUPPORTED = "unsupported_or_unsafe"
 
 DEFAULT_MAX_TOOL_ITERATIONS = 3
 # Bounds keep a stalled local model from tying up the next voice turn.
-TOOL_PROPOSAL_TIMEOUT_S = 15.0
+TOOL_PROPOSAL_TIMEOUT_S = 8.0
 # Bound the wait for the *first* token separately: the startup warm-up makes a
 # cold 60-120 s load a startup concern, so a live turn that has emitted nothing
-# after 8 s is treated as stalled and cancelled with a spoken notice.
-FIRST_TOKEN_TIMEOUT_S = 8.0
+# after 5 s is treated as stalled and cancelled with a spoken notice.
+FIRST_TOKEN_TIMEOUT_S = 5.0
 # Once tokens are flowing, allow a generous per-token window for slower models.
 TOKEN_TIMEOUT_S = 120.0
 # The scratchpad retry is a last resort, so it gets a short bound: a second
 # stall is worse than an honest apology.
-RETRY_ANSWER_TIMEOUT_S = 8.0
+RETRY_ANSWER_TIMEOUT_S = 5.0
 
 # Model families that cannot hold a plain text conversation. Embeddings are
 # obvious; audio/omni/vision models (lfm3-audio, lfm3-omni, *-vl) answer with
@@ -470,8 +473,34 @@ _TOOL_GROUP_HINTS: dict[str, tuple[str, ...]] = {
         "snap",
         "arrange",
         "screen",
+        "control",
+        "desktop",
+        "pc",
+        "computer",
+        "mouse",
+        "cursor",
+        "guide",
+        "mode",
+        "act",
     ),
-    "input": ("press", "hotkey", "shortcut", "key", "click", "typing"),
+    "input": (
+        "press",
+        "hotkey",
+        "shortcut",
+        "key",
+        "click",
+        "typing",
+        "control",
+        "mouse",
+        "cursor",
+        "drive",
+        "guide",
+        "mode",
+        "pc",
+        "computer",
+        "act",
+        "keyboard",
+    ),
     "files": ("file", "folder", "copy", "move", "rename", "delete", "directory"),
     "documents": ("document", "pdf", "docx", "spreadsheet", "compare", "resume"),
     "vision": ("screenshot", "what do you see", "read the screen", "on my screen"),
@@ -479,8 +508,61 @@ _TOOL_GROUP_HINTS: dict[str, tuple[str, ...]] = {
     "office": ("excel", "word", "sheet", "chart", "powerpoint", "workbook"),
     "web": ("search", "browser", "website", "url", "news", "internet"),
 }
+# Desktop-control requests also advertise the key generic desktop tools even
+# when their group is not named in the sentence; act is always offered.
+_DESKTOP_CONTROL_HINTS: tuple[str, ...] = (
+    "control",
+    "mouse",
+    "cursor",
+    "drive",
+    "guide",
+    "mode",
+    "pc",
+    "computer",
+    "act",
+    "desktop",
+)
+_DESKTOP_CONTROL_HINT_RE = re.compile(
+    r"\b(?:" + "|".join(re.escape(hint) for hint in _DESKTOP_CONTROL_HINTS) + r")\b",
+    re.IGNORECASE,
+)
+_KEY_DESKTOP_TOOL_IDS = frozenset(
+    {
+        "act",
+        "open_application",
+        "launch_app",
+        "open_url",
+        "browse_to",
+        "open_web_browser",
+        "web_search",
+        "focus_window",
+        "find_window",
+        "list_windows",
+        "arrange_window",
+        "windows_agent",
+        "get_cursor_position",
+        "click_at",
+        "press_keys",
+        "type_text",
+        "click_element",
+        "list_elements",
+        "capture_screen",
+        "read_screen_text",
+        "get_screen_layout",
+    }
+)
 # A prompt longer than this stops being a routing aid and starts being noise.
-_MAX_CATALOG_TOOLS = 18
+_MAX_CATALOG_TOOLS = 22
+
+# Short instruction appended for the plain streaming fallback when the
+# structured proposal call is empty or fails. The reply is recovered by
+# `recover_proposal`, so plain JSON or pseudo tool text both work.
+_PROPOSAL_FALLBACK_INSTRUCTION = (
+    "Reply with ONLY a JSON object, no markdown: "
+    '{"tool_calls": [{"tool_id": "<exact tool id>", "arguments": {...}}], "text": ""}. '
+    "Use at most one tool call from the available tools. "
+    'If no tool is needed, reply {"tool_calls": [], "text": "<one short spoken sentence>"}.'
+)
 
 # Prior turns replayed into the model's context so follow-ups keep working.
 _HISTORY_MESSAGES = 8
@@ -1360,15 +1442,65 @@ class TurnRecord:
 
 
 def _relevant_tools(tools: list[ToolDefinition], user_input: str) -> list[ToolDefinition]:
-    """Tools worth advertising for this sentence, core families first."""
+    """Tools worth advertising for this sentence, core families first.
+
+    `act` is always advertised, and desktop-control wording additionally pulls
+    in the key generic desktop tools (apps, windows, input, vision) so a small
+    model has them available even when the sentence only says "take control".
+    """
     text = (user_input or "").lower()
+
+    def _hint_matches(hint: str) -> bool:
+        return re.search(rf"(?<![a-z0-9]){re.escape(hint)}(?![a-z0-9])", text) is not None
+
+    control_request = _DESKTOP_CONTROL_HINT_RE.search(text) is not None
     groups = {"core"}
     for group, hints in _TOOL_GROUP_HINTS.items():
-        if any(hint in text for hint in hints):
+        if any(_hint_matches(hint) for hint in hints):
             groups.add(group)
     chosen = [tool for tool in tools if tool.group in groups]
-    chosen.sort(key=lambda tool: (tool.group != "core", tool.id))
-    return chosen[:_MAX_CATALOG_TOOLS]
+    chosen_ids = {tool.id for tool in chosen}
+    if control_request:
+        for tool in tools:
+            if tool.id in _KEY_DESKTOP_TOOL_IDS and tool.id not in chosen_ids:
+                chosen.append(tool)
+                chosen_ids.add(tool.id)
+    if "act" not in chosen_ids:
+        for tool in tools:
+            if tool.id == "act":
+                chosen.append(tool)
+                chosen_ids.add(tool.id)
+                break
+
+    def _sort_key(tool: ToolDefinition) -> tuple[int, str]:
+        if control_request:
+            # For control requests the concrete desktop tools (and act) come
+            # first so they survive the cap ahead of unrelated core tools.
+            if tool.id == "act":
+                rank = 0
+            elif tool.id in _KEY_DESKTOP_TOOL_IDS:
+                rank = 1
+            elif tool.group == "core":
+                rank = 2
+            else:
+                rank = 3
+        elif tool.group == "core":
+            rank = 0
+        elif tool.id == "act":
+            rank = 1
+        else:
+            rank = 2
+        return (rank, tool.id)
+
+    chosen.sort(key=_sort_key)
+    capped = chosen[:_MAX_CATALOG_TOOLS]
+    if "act" in chosen_ids and not any(tool.id == "act" for tool in capped):
+        act_tool = next(tool for tool in chosen if tool.id == "act")
+        if capped:
+            capped[-1] = act_tool
+        else:
+            capped = [act_tool]
+    return capped
 
 
 class Orchestrator:
@@ -1398,7 +1530,7 @@ class Orchestrator:
         self._approval_decision = ApprovalDecision(request_id=request_id, decision=decision)
         self._approval_event.set()
 
-    async def run_turn(
+    async def run_turn(  # noqa: PLR0912, PLR0915 - explicit turn lifecycle
         self,
         user_input: str,
         conversation_id: str,
@@ -1450,6 +1582,35 @@ class Orchestrator:
                 yield TranscriptEvent(
                     role="assistant",
                     text=turn.final_response,
+                    is_final=True,
+                    turn_id=request_id,
+                )
+                turn.completed_at = datetime.now(UTC).isoformat()
+                self._persist_turn(turn)
+                yield self._turn_latency(turn_started, request_id)
+                async for event in self._emit_idle_transition(request_id, conversation_id):
+                    yield event
+                return
+
+            # ── Step 1c: desktop-control voice/text intents ---------------
+            # Mode switches, pending confirm/cancel replies, and status asks
+            # are deterministic so they work by voice without a model round.
+            try:
+                control = self._handle_control_intent(
+                    user_input, request_id, conversation_id, turn
+                )
+            except Exception as exc:  # noqa: BLE001 - control is never fatal
+                logger.warning("control_intent_failed", extra={"error": str(exc)})
+                control = None
+            if control is not None:
+                control_events, control_response = control
+                turn.category = CATEGORY_CONVERSATION
+                turn.final_response = control_response
+                for control_event in control_events:
+                    yield control_event
+                yield TranscriptEvent(
+                    role="assistant",
+                    text=control_response,
                     is_final=True,
                     turn_id=request_id,
                 )
@@ -1532,6 +1693,340 @@ class Orchestrator:
             yield self._turn_latency(turn_started, request_id)
             async for event in self._emit_idle_transition(request_id, conversation_id):
                 yield event
+
+    # ── desktop-control intents & act state --------------------------------
+
+    def _get_act_service(self) -> Any | None:
+        """Return the act service singleton, or None when unavailable."""
+        try:
+            # Imported lazily so a broken optional service never breaks chat.
+            from jarvis.act.service import get_act_service  # noqa: PLC0415
+
+            return get_act_service()
+        except Exception as exc:  # noqa: BLE001 - degrade gracefully
+            logger.warning("act_service_unavailable", extra={"error": str(exc)})
+            return None
+
+    def _read_act_state(self, service: Any | None = None) -> dict[str, Any]:
+        """Best-effort snapshot of the act service state (never raises)."""
+        resolved = service if service is not None else self._get_act_service()
+        if resolved is None:
+            return {}
+        try:
+            state = resolved.state()
+        except Exception as exc:  # noqa: BLE001 - optional state snapshot
+            logger.warning("act_state_unavailable", extra={"error": str(exc)})
+            return {}
+        return state if isinstance(state, dict) else {}
+
+    def _act_state_event(
+        self,
+        request_id: str,
+        conversation_id: str,
+        state: dict[str, Any] | None = None,
+    ) -> ActStateEvent:
+        """Build an ActStateEvent from the current act service state."""
+        resolved = state if isinstance(state, dict) else self._read_act_state()
+        raw_pending = resolved.get("pending")
+        pending = raw_pending if isinstance(raw_pending, dict) else None
+        raw_tasks = resolved.get("tasks")
+        tasks: list[dict[str, Any]] = (
+            [dict(task) for task in raw_tasks if isinstance(task, dict)]
+            if isinstance(raw_tasks, list)
+            else []
+        )
+        raw_notes = resolved.get("notes")
+        notes: list[str] = (
+            [note for note in raw_notes if isinstance(note, str)]
+            if isinstance(raw_notes, list)
+            else []
+        )
+        mode = str(resolved.get("mode") or "drive")
+        return ActStateEvent(
+            mode=mode,
+            pending=pending,
+            tasks=tasks,
+            notes=notes,
+            request_id=request_id,
+            conversation_id=conversation_id,
+        )
+
+    @staticmethod
+    def _act_result_dict(result: Any) -> dict[str, Any]:
+        """Normalize an ActRunResult (or test double) to a plain dict."""
+        to_dict = getattr(result, "to_dict", None)
+        if callable(to_dict):
+            try:
+                data = to_dict()
+            except Exception:  # noqa: BLE001 - fall through to attribute view
+                data = None
+            if isinstance(data, dict):
+                return data
+        if isinstance(result, dict):
+            return dict(result)
+        data = {}
+        for key in ("ok", "mode", "outcomes", "annotations", "pending", "spoken", "notes", "done"):
+            value = getattr(result, key, None)
+            if key == "outcomes" and isinstance(value, list):
+                data[key] = [
+                    outcome.to_dict() if callable(getattr(outcome, "to_dict", None)) else outcome
+                    for outcome in value
+                ]
+            elif (
+                key == "pending"
+                and value is not None
+                and callable(getattr(value, "to_dict", None))
+            ):
+                data[key] = value.to_dict()
+            elif key == "annotations" and isinstance(value, list):
+                data[key] = [
+                    item.to_dict() if callable(getattr(item, "to_dict", None)) else item
+                    for item in value
+                ]
+            else:
+                data[key] = value
+        return data
+
+    @staticmethod
+    def _act_result_verdict(result_dict: dict[str, Any]) -> str:
+        if isinstance(result_dict.get("pending"), dict):
+            return "ask"
+        return "done" if bool(result_dict.get("ok", True)) else "failed"
+
+    @staticmethod
+    def _act_result_detail(result_dict: dict[str, Any]) -> str:
+        """Best human sentence from an act result: failure first, then success."""
+        outcomes = result_dict.get("outcomes")
+        if isinstance(outcomes, list):
+            for status in ("failed", "blocked"):
+                for outcome in reversed(outcomes):
+                    if not isinstance(outcome, dict) or outcome.get("status") != status:
+                        continue
+                    message = str(outcome.get("message") or "").strip()
+                    if message:
+                        return message
+            for outcome in reversed(outcomes):
+                if not isinstance(outcome, dict) or outcome.get("status") != "done":
+                    continue
+                message = str(outcome.get("message") or "").strip()
+                if message:
+                    return message
+        done_text = result_dict.get("done")
+        if isinstance(done_text, str) and done_text.strip():
+            return done_text.strip()
+        return ""
+
+    @staticmethod
+    def _pending_act_reply(pending: Any) -> str:
+        if not isinstance(pending, dict):
+            return ""
+        command = str(
+            pending.get("command_raw")
+            or pending.get("command")
+            or pending.get("summary")
+            or pending.get("description")
+            or pending.get("action")
+            or ""
+        ).strip()
+        reason = str(pending.get("reason") or "").strip()
+        if command and reason:
+            detail = f"{command} ({reason})"
+        elif command or reason:
+            detail = command or reason
+        else:
+            detail = ""
+        if detail:
+            return f"I need your confirmation before running {detail}. Say confirm or cancel."
+        return "I need your confirmation before continuing. Say confirm or cancel."
+
+    @staticmethod
+    def _control_status_response(state: dict[str, Any], base: str) -> str:
+        mode = str(state.get("mode") or "drive")
+        label = "dry run" if mode == "dry_run" else mode
+        text = (base or "").strip() or f"Current mode: {label}."
+        lowered = text.lower()
+        if mode not in lowered and label not in lowered:
+            text = f"{text} Current mode: {label}."
+        pending = state.get("pending")
+        if isinstance(pending, dict):
+            lowered = text.lower()
+            if "pending" not in lowered and "confirmation" not in lowered:
+                command = str(
+                    pending.get("command_raw")
+                    or pending.get("command")
+                    or pending.get("summary")
+                    or ""
+                ).strip()
+                reason = str(pending.get("reason") or "").strip()
+                detail = command or reason or "an action"
+                extra = f"Pending confirmation: {detail}"
+                if reason and reason not in extra:
+                    extra += f" ({reason})"
+                extra += ". Say yes to approve or no to cancel."
+                text = f"{text} {extra}"
+        elif (
+            "no pending" not in lowered
+            and "no action is pending" not in lowered
+            and "no confirmation" not in lowered
+        ):
+            text = f"{text} No pending confirmation."
+        return text
+
+    def _handle_control_intent(  # noqa: PLR0911, PLR0912, PLR0915 - explicit pipeline
+        self,
+        user_input: str,
+        request_id: str,
+        conversation_id: str,
+        turn: TurnRecord,
+    ) -> tuple[list[AssistantEvent], str] | None:
+        """Handle mode/confirm/cancel/status intents without the model.
+
+        Returns ``(events, spoken_response)`` when the utterance is a control
+        command, or ``None`` when it should follow the normal turn flow.
+        Service import/state/execution errors are caught and answered
+        gracefully so desktop control can never break the conversation.
+        """
+        service: Any | None = None
+        try:
+            # Imported lazily: desktop control is optional and must never
+            # prevent ordinary conversation from working.
+            from jarvis.act.service import get_act_service  # noqa: PLC0415
+        except Exception as exc:  # noqa: BLE001 - optional subsystem
+            logger.warning("act_service_import_failed", extra={"error": str(exc)})
+        else:
+            try:
+                service = get_act_service()
+            except Exception as exc:  # noqa: BLE001 - optional subsystem
+                logger.warning("act_service_unavailable", extra={"error": str(exc)})
+                service = None
+        state = self._read_act_state(service)
+        raw_pending = state.get("pending")
+        pending = raw_pending if isinstance(raw_pending, dict) else None
+        try:
+            intent = parse_control_intent(
+                user_input,
+                pending=pending,
+                current_mode=str(state.get("mode") or "drive"),
+            )
+        except Exception as exc:  # noqa: BLE001 - fall back to normal flow
+            logger.warning("control_intent_parse_failed", extra={"error": str(exc)})
+            return None
+        if intent is None:
+            return None
+
+        events: list[AssistantEvent] = []
+        response = (intent.response or "").strip()
+
+        if intent.kind == "mode":
+            target = (intent.mode or "").strip()
+            if service is None:
+                return events, "Desktop control is unavailable right now."
+            if not target:
+                return events, response or "I could not read the requested control mode."
+            try:
+                service.set_mode(target)
+                fresh = self._read_act_state(service)
+                events.append(self._act_state_event(request_id, conversation_id, fresh))
+                if not response:
+                    response = f"Switched to {target.replace('_', ' ')} mode."
+            except Exception as exc:  # noqa: BLE001 - never break conversation
+                logger.warning(
+                    "control_mode_switch_failed",
+                    extra={"error": str(exc), "mode": target},
+                )
+                fresh = self._read_act_state(service)
+                if fresh:
+                    events.append(self._act_state_event(request_id, conversation_id, fresh))
+                response = f"I could not switch to {target.replace('_', ' ')} mode right now."
+            return events, response
+
+        if intent.kind in ("confirm", "cancel"):
+            approve = intent.kind == "confirm"
+            pending_id = str(pending.get("id") or "") if isinstance(pending, dict) else ""
+            if service is None:
+                return events, "Desktop control is unavailable right now."
+            if not pending_id:
+                fresh = self._read_act_state(service)
+                if fresh:
+                    events.append(self._act_state_event(request_id, conversation_id, fresh))
+                default = (
+                    "There is nothing waiting for confirmation."
+                    if approve
+                    else "There is nothing to cancel."
+                )
+                return events, default
+            started = time.monotonic()
+            try:
+                result = service.confirm(pending_id, approve)
+                result_dict = self._act_result_dict(result)
+            except Exception as exc:  # noqa: BLE001 - never break conversation
+                logger.warning("act_confirm_failed", extra={"error": str(exc)})
+                fresh = self._read_act_state(service)
+                if fresh:
+                    events.append(self._act_state_event(request_id, conversation_id, fresh))
+                return events, (
+                    "I could not complete that confirmation."
+                    if approve
+                    else "I could not cancel that action."
+                )
+            duration_ms = (time.monotonic() - started) * 1000.0
+            verdict = self._act_result_verdict(result_dict)
+            results_ok = bool(result_dict.get("ok", True))
+            detail = self._act_result_detail(result_dict)
+            turn.tool_calls.append(
+                {
+                    "tool_id": "act",
+                    "arguments": {"confirmation_id": pending_id, "approve": approve},
+                    "source": "control_intent",
+                }
+            )
+            turn.tool_results.append(
+                {
+                    "tool_id": "act",
+                    "ok": results_ok,
+                    "verdict": verdict,
+                    "message": detail,
+                    "duration_ms": round(duration_ms, 3),
+                }
+            )
+            events.append(
+                ToolResultEvent(
+                    tool_id="act",
+                    success=results_ok,
+                    result=result_dict,
+                    error=None if results_ok else (detail or "act failed"),
+                    duration_ms=duration_ms,
+                    request_id=request_id,
+                    conversation_id=conversation_id,
+                    verdict=verdict,
+                )
+            )
+            fresh = self._read_act_state(service)
+            events.append(self._act_state_event(request_id, conversation_id, fresh))
+            if verdict == "ask":
+                response = (
+                    self._pending_act_reply(result_dict.get("pending"))
+                    or response
+                    or "I need your confirmation before continuing. Say confirm or cancel."
+                )
+            elif not results_ok:
+                response = f"That did not work: {detail}" if detail else "That did not work."
+            elif not approve:
+                response = response or "Cancelled; nothing was run."
+            else:
+                response = (
+                    spoken_tool_success(detail)
+                    if detail
+                    else (response or "Approved and completed.")
+                )
+            return events, response
+
+        if intent.kind == "status":
+            fresh = self._read_act_state(service) or state
+            events.append(self._act_state_event(request_id, conversation_id, fresh))
+            return events, self._control_status_response(fresh, response)
+
+        return events, response or "Done."
 
     # ── direct intent dispatch ---------------------------------------------
 
@@ -1726,14 +2221,33 @@ class Orchestrator:
                     "content": (
                         "Available tools (use only these exact ids):\n"
                         f"{catalog}\n"
-                        "Prefer the concrete tool that does the job: launch_app to "
-                        "start anything installed, arrange_window to move or snap a "
-                        "window, press_keys or click_at to drive an app, "
-                        "office_document to change an Excel or Word file, "
-                        "read_document/compare_documents for files, capture_screen "
-                        "or read_screen_text to see the screen, and set_volume, "
-                        "set_brightness, lock_workstation or battery_status for the "
-                        "machine. Use windows_agent only when no concrete tool fits. "
+                        "You are an authorized desktop controller: execute desktop "
+                        "actions without asking for blanket permission. Benign "
+                        "desktop tools run directly; some Level 2 tools such as "
+                        "close_application show an approval card and need the user's "
+                        "approval; Level 3 destructive tools (delete_path, move_path, "
+                        "rename_path, sleep_pc, empty_recycle_bin, run_coding_agent) "
+                        "are denied by policy, so never promise or pretend to run "
+                        "them. Risky act commands like pressing Enter or clicking a "
+                        "confirmation use the act confirmation pill: wait for the "
+                        "user and never self-confirm. "
+                        "Prefer the concrete tool that does the job: launch_app or "
+                        "open_application to start anything installed, open_url or "
+                        "browse_to for websites, arrange_window or focus_window to "
+                        "move or snap a window, type_text, press_keys, click_at or "
+                        "click_element to drive an app, office_document to change an "
+                        "Excel or Word file, read_document/compare_documents for "
+                        "files, capture_screen or read_screen_text to see the screen, "
+                        "and set_volume, set_brightness, lock_workstation or "
+                        "battery_status for the machine. "
+                        "Use 'act' for multi-step mouse, keyboard, or app UI work: "
+                        "one command per line, for example open gmail, click #1, "
+                        'type #1 "hello", scroll down, press ctrl+s, wait 1, say done. '
+                        "Act runs in drive mode by default and executes for real; "
+                        "the user can switch modes by voice with take control, drive "
+                        "mode, guide mode, background mode, or dry run, and can "
+                        "confirm or cancel pending actions by voice. "
+                        "Use windows_agent only when no concrete tool fits. "
                         "Propose at most one tool call. If no tool is needed, answer "
                         "the user directly in plain text."
                     ),
@@ -2028,6 +2542,9 @@ class Orchestrator:
                 verdict=result.verdict or ("done" if result.ok else "failed"),
             )
         )
+        if tool_id == "act":
+            # Keep the UI's mode/pending/tasks/notes in sync with the service.
+            events.append(self._act_state_event(request_id, conversation_id))
         events.append(
             StateTransitionEvent(
                 from_state=EXECUTING,
@@ -2058,7 +2575,12 @@ class Orchestrator:
         if verdict in ("unverified", "failed", "ask", "started"):
             # Asking a small model to rephrase a non-success verdict produced
             # the bare word "unverified" as the whole reply. Say it ourselves.
-            final_response = honest_tool_reply(tool_id, verdict, result.message)
+            pending_reply = ""
+            if verdict == "ask" and tool_id == "act" and isinstance(result.result, dict):
+                pending_reply = self._pending_act_reply(result.result.get("pending"))
+            final_response = pending_reply or honest_tool_reply(
+                tool_id, verdict, result.message
+            )
             events.append(
                 TranscriptEvent(
                     role="assistant",
@@ -2176,7 +2698,26 @@ class Orchestrator:
         now = datetime.now().astimezone().isoformat(timespec="seconds")
         user_data = self._user_data_context(context)
         user_data_block = user_data or "User data: none saved."
+        act_state = self._read_act_state()
+        act_mode = str(act_state.get("mode") or "drive")
+        pending = act_state.get("pending")
+        pending_note = ""
+        if isinstance(pending, dict):
+            command = str(pending.get("command_raw") or pending.get("command") or "").strip()
+            if command:
+                pending_note = (
+                    f"A desktop action is waiting for confirmation: {command}. "
+                )
         guidance = (
+            "Desktop control authorization: you are an authorized desktop "
+            "controller for the user's own machine. Desktop actions are "
+            "authorized — execute them for real without asking for blanket "
+            "permission. Benign desktop tools run directly; some Level 2 tools "
+            "such as close_application show an approval card and need user "
+            "approval; Level 3 destructive tools (delete_path, move_path, "
+            "rename_path, sleep_pc, empty_recycle_bin, run_coding_agent) are "
+            "denied by policy, so never promise or pretend to run them. "
+            f"Current act mode: {act_mode}. {pending_note}"
             "Tool guidance: "
             "(a) 'act' runs a desktop command script with one command per line; "
             "commands include move/click/double/drag/scroll/type/press/hold/"
@@ -2185,9 +2726,16 @@ class Orchestrator:
             "and task add/done/activate/list. Use 'click #N' or 'type #N' with "
             "element references when available. Modes: dry_run plans without "
             "executing anything; background blocks pointer movement; guide only "
-            "draws annotations; drive executes for real. Sensitive or destructive "
-            "commands pause for user confirmation — never claim a pending "
-            "command ran. "
+            "draws annotations; drive is the default and executes for real. "
+            "Sensitive commands pause for user confirmation — never claim a "
+            "pending command ran. Risky Enter/click confirmations use the act "
+            "confirmation pill: wait for the user's approval and never "
+            "self-confirm. The user can change mode by voice: 'take control' "
+            "or 'drive mode' switches to drive, 'guide mode' to guide, "
+            "'background mode' to background, and 'dry run' to dry_run. When a "
+            "confirmation is pending the user can say 'confirm', 'approve' or "
+            "'go ahead', or 'cancel' or 'stop' — those voice commands are "
+            "handled automatically. "
             "(b) 'user_data' lets you list, add, update, or remove the user's "
             "bookmarks, shortcuts, apps, app notes, and preferences. When the "
             "user asks you to remember, change, or delete one of these, use "
@@ -2197,12 +2745,14 @@ class Orchestrator:
             "names from the user's request or the saved user data above and use "
             "generic tools (for example launch_app for programs, open_url or "
             "web_search for the web, and press_keys or act for shortcuts). "
-            "Supply a well-known URL from your own knowledge only when the "
-            "request clearly names one; otherwise ask the user instead of "
-            "guessing."
+            "Prefer concrete tools or 'act' over asking: supply a common URL or "
+            "well-known URL from your own knowledge when the request clearly "
+            "names one (for example Gmail is https://mail.google.com); "
+            "otherwise ask the user instead of guessing."
         )
         return (
-            "You are JARVIS, a privacy-first local desktop assistant. "
+            "You are JARVIS, a privacy-first local desktop assistant and "
+            "authorized desktop controller. "
             "You use the configured language-model provider under the user's "
             "local-first privacy policy. "
             f"Current request category: {category}. "
@@ -2211,10 +2761,14 @@ class Orchestrator:
             f"User data context:\n{user_data_block}\n"
             f"{guidance} "
             "Rules: (1) Never pretend you performed an action you did not. "
-            "(2) Read-only tools and reversible desktop actions run without a "
-            "prompt; destructive ones (delete, move, rename, clicking, sleep, "
-            "coding agents) show the user an approval card, so never claim you "
-            "already did one of those. "
+            "(2) Desktop actions are authorized and execute for real without "
+            "asking for blanket permission; benign desktop tools run directly "
+            "without a prompt. Some Level 2 tools (for example "
+            "close_application) show an approval card and need user approval, "
+            "while Level 3 destructive tools (delete_path, move_path, "
+            "rename_path, sleep_pc, empty_recycle_bin, run_coding_agent) are "
+            "denied by policy — do not promise or pretend them. Never claim an "
+            "approval-card action happened before it is approved. "
             "(3) Never execute shell, eval, or arbitrary commands. "
             "(4) Keep responses concise and helpful. "
             "(5) Every tool result carries a verdict you must speak honestly: "
@@ -2237,12 +2791,204 @@ class Orchestrator:
             "When answering conversationally, output plain text only."
         )
 
+    def _proposal_recovery_context(self) -> tuple[set[str], dict[str, list[str]]]:
+        """Registry tool ids and required argument names for proposal recovery."""
+        tool_ids: set[str] = set()
+        required_args: dict[str, list[str]] = {}
+        for definition in self.registry.list_tools():
+            tool_ids.add(definition.id)
+            required = definition.input_schema.get("required", [])
+            if isinstance(required, list):
+                names = [name for name in required if isinstance(name, str)]
+                if names:
+                    required_args[definition.id] = names
+        return tool_ids, required_args
+
+    @staticmethod
+    def _log_proposal_recovered(proposal: dict[str, Any], source: str) -> None:
+        raw_calls = proposal.get("tool_calls")
+        tool_ids: list[str] = (
+            [
+                call["tool_id"]
+                for call in raw_calls
+                if isinstance(call, dict) and isinstance(call.get("tool_id"), str)
+            ]
+            if isinstance(raw_calls, list)
+            else []
+        )
+        log_event(
+            "jarvis.orchestration.orchestrator",
+            "tool_proposal_recovered",
+            details={"source": source, "tool_ids": tool_ids},
+        )
+
+    def _normalize_proposal(
+        self,
+        proposal: Any,
+        tool_ids: set[str],
+        required_args: dict[str, list[str]],
+    ) -> dict[str, Any]:
+        """Normalize a structured proposal, recovering malformed shapes."""
+        if not isinstance(proposal, dict):
+            text = "" if proposal is None else str(proposal)
+            recovered = self._try_recover_proposal(
+                text, tool_ids, required_args, source="structured"
+            )
+            return recovered or {"tool_calls": [], "text": ""}
+
+        raw_text = proposal.get("text", "")
+        text = raw_text if isinstance(raw_text, str) else ""
+        raw_calls = proposal.get("tool_calls")
+        if isinstance(raw_calls, list) and raw_calls:
+            normalized_calls: list[dict[str, Any]] = []
+            malformed = False
+            for raw_call in raw_calls:
+                if not isinstance(raw_call, dict):
+                    malformed = True
+                    break
+                call_tool = raw_call.get("tool_id")
+                call_args = raw_call.get("arguments")
+                if (
+                    not isinstance(call_tool, str)
+                    or not call_tool.strip()
+                    or not isinstance(call_args, dict)
+                ):
+                    malformed = True
+                    break
+                normalized_calls.append(
+                    {"tool_id": call_tool.strip(), "arguments": call_args}
+                )
+            if not malformed:
+                return {"tool_calls": normalized_calls, "text": text}
+
+        # Missing/empty/malformed tool_calls: let the recovery helper salvage
+        # a tool call from a single-call object, pseudo text, or fenced JSON.
+        candidates: list[str] = []
+        wrapper_keys = set(proposal) - {"tool_calls", "text"}
+        if wrapper_keys or "tool_calls" in proposal:
+            try:
+                dumped = json.dumps(proposal)
+            except (TypeError, ValueError):
+                dumped = ""
+            if dumped:
+                candidates.append(dumped)
+        if text.strip():
+            candidates.append(text)
+        for candidate in candidates:
+            recovered = self._try_recover_proposal(
+                candidate, tool_ids, required_args, source="structured"
+            )
+            if recovered is not None and recovered.get("tool_calls"):
+                return recovered
+        return {"tool_calls": [], "text": text}
+
+    def _try_recover_proposal(
+        self,
+        text: str,
+        tool_ids: set[str],
+        required_args: dict[str, list[str]],
+        *,
+        source: str,
+    ) -> dict[str, Any] | None:
+        if not text or not text.strip():
+            return None
+        try:
+            recovered = recover_proposal(
+                text,
+                tool_ids=tool_ids,
+                required_args=required_args,
+            )
+        except Exception:  # noqa: BLE001 - recovery must never break a turn
+            return None
+        if not isinstance(recovered, dict):
+            return None
+        recovered_calls = recovered.get("tool_calls")
+        if not isinstance(recovered_calls, list) or not recovered_calls:
+            return None
+        self._log_proposal_recovered(recovered, source)
+        return recovered
+
+    async def _fallback_plain_proposal(
+        self, messages: list[dict[str, Any]], model: str | None = None
+    ) -> str:
+        """Plain streamed/chat fallback when structured proposals are empty."""
+        fallback_messages = [
+            *messages,
+            {"role": "system", "content": _PROPOSAL_FALLBACK_INSTRUCTION},
+        ]
+        try:
+            stream_fn = getattr(self.llm, "chat_stream", None)
+            if callable(stream_fn):
+                parts: list[str] = []
+
+                async def _collect() -> None:
+                    produced = stream_fn(
+                        messages=fallback_messages,
+                        temperature=0.1,
+                        model=model,
+                    )
+                    if hasattr(produced, "__aiter__"):
+                        stream = produced.__aiter__()
+                        parts.extend(
+                            [
+                                delta
+                                async for delta in stream
+                                if isinstance(delta, str) and delta
+                            ]
+                        )
+                        return
+                    awaited = await produced
+                    if isinstance(awaited, str):
+                        parts.append(awaited)
+                    elif hasattr(awaited, "__aiter__"):
+                        stream = awaited.__aiter__()
+                        parts.extend(
+                            [
+                                delta
+                                async for delta in stream
+                                if isinstance(delta, str) and delta
+                            ]
+                        )
+
+                await asyncio.wait_for(_collect(), timeout=TOOL_PROPOSAL_TIMEOUT_S)
+                return "".join(parts)
+            chat_fn = getattr(self.llm, "chat", None)
+            if callable(chat_fn):
+                reply = await asyncio.wait_for(
+                    chat_fn(
+                        messages=fallback_messages,
+                        temperature=0.1,
+                        model=model,
+                    ),
+                    timeout=TOOL_PROPOSAL_TIMEOUT_S,
+                )
+                return reply if isinstance(reply, str) else ""
+        except TimeoutError:
+            logger.warning(
+                "tool_proposal_fallback_timeout",
+                extra={"timeout_s": TOOL_PROPOSAL_TIMEOUT_S},
+            )
+            await self._cancel_generation()
+            return ""
+        except Exception:  # noqa: BLE001 - fallback is best effort
+            return ""
+        return ""
+
     async def _request_tool_proposal(
         self, messages: list[dict[str, Any]], request_id: str, model: str | None = None
     ) -> dict[str, Any]:
-        """Step 4: request a structured tool proposal from the model."""
+        """Step 4: request a structured tool proposal from the model.
+
+        A small local model sometimes fails the structured call or returns
+        malformed tool calls. The plain streaming fallback with a short JSON
+        instruction plus `recover_proposal` keeps tool use working instead of
+        silently dropping to conversation.
+        """
+        del request_id  # retained in the signature for callers/log compatibility
+        tool_ids, required_args = self._proposal_recovery_context()
+        proposal: dict[str, Any] = {"tool_calls": [], "text": ""}
         try:
-            proposal = await asyncio.wait_for(
+            raw = await asyncio.wait_for(
                 self.llm.chat_structured(
                     messages=messages,
                     schema=TOOL_PLAN_SCHEMA,
@@ -2251,7 +2997,7 @@ class Orchestrator:
                 ),
                 timeout=TOOL_PROPOSAL_TIMEOUT_S,
             )
-            return proposal if isinstance(proposal, dict) else {"tool_calls": [], "text": ""}
+            proposal = self._normalize_proposal(raw, tool_ids, required_args)
         except TimeoutError:
             logger.warning(
                 "tool_proposal_timeout", extra={"timeout_s": TOOL_PROPOSAL_TIMEOUT_S}
@@ -2259,10 +3005,24 @@ class Orchestrator:
             # A client-side cancel leaves Ollama generating in the background;
             # tell it to stop so later turns are not queued behind a ghost.
             await self._cancel_generation()
-            # Fall through to a streamed conversational answer.
-            return {"tool_calls": [], "text": ""}
-        except Exception:  # noqa: BLE001 — degrade to conversation
-            return {"tool_calls": [], "text": ""}
+        except Exception:  # noqa: BLE001 — degrade to plain fallback
+            proposal = {"tool_calls": [], "text": ""}
+        if proposal.get("tool_calls"):
+            return proposal
+
+        fallback_text = await self._fallback_plain_proposal(messages, model=model)
+        recovered = self._try_recover_proposal(
+            fallback_text,
+            tool_ids,
+            required_args,
+            source="fallback",
+        )
+        if recovered is not None:
+            return recovered
+        cleaned_text = clean_spoken_text(fallback_text) or clean_spoken_text(
+            str(proposal.get("text", ""))
+        )
+        return {"tool_calls": [], "text": cleaned_text}
 
     async def _model_is_loaded(self, model: str | None) -> bool | None:
         """Return whether the model is already resident, or None if unknown.

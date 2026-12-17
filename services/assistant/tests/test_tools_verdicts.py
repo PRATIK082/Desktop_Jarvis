@@ -5,8 +5,8 @@ WITHOUT the verdict field (silently discarding tool-set verdicts); stubs
 reported ok=True with did-nothing payloads; ListRunningApplications was an
 empty stub; the orchestrator prompt had no verdict-speaking rules.
 
-Hermetic: no live Ollama, no UI, no real side effects (open_application is
-only tested against the allowlist gate + delegation verdict, never launched).
+Hermetic: no live Ollama, no UI, no real side effects (open_application launch
+paths are exercised with stubbed shell/browser seams, never launched for real).
 """
 
 from __future__ import annotations
@@ -149,6 +149,33 @@ def test_open_application_does_not_report_unverified_for_a_shell_uri(
     assert result.ok is True
     assert result.verdict == "done"
     assert launched == ["ms-settings:"]
+
+
+def test_open_application_opens_drive_with_done_verdict(monkeypatch: Any) -> None:
+    registry = build_default_registry()
+    monkeypatch.setattr(registry_module, "_IS_WINDOWS", True)
+    monkeypatch.setattr(registry_module, "_resolve_user_app", lambda name: None)
+    launched: list[str] = []
+    monkeypatch.setattr(registry_module, "_launch_with_shell", launched.append)
+    result = registry.execute("open_application", {"name": "C drive"})
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["target"] == "C:\\"
+    assert launched == ["C:\\"]
+
+
+def test_open_application_opens_url_with_done_verdict(monkeypatch: Any) -> None:
+    registry = build_default_registry()
+    monkeypatch.setattr(registry_module, "_IS_WINDOWS", True)
+    monkeypatch.setattr(registry_module, "_resolve_user_app", lambda name: None)
+    monkeypatch.setattr(registry_module.webbrowser, "open", lambda *a, **k: True)
+    result = registry.execute(
+        "open_application", {"name": "https://example.com"}
+    )
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["url"] == "https://example.com"
+    assert result.result["opened"] is True
 
 
 def test_notification_stub_verdict_started() -> None:

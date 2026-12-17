@@ -95,8 +95,8 @@ def _mode(service: ActService) -> str:
 def test_mode_defaults_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("JARVIS_ACT_MODE", raising=False)
     service = ActService(backend=FakeBackend(), recorder=FakeRecorder())
-    assert _mode(service) == "dry_run"
-    assert service.state()["mode"] == "dry_run"
+    assert _mode(service) == "drive"
+    assert service.state()["mode"] == "drive"
 
     service.set_mode("guide")
     assert _mode(service) == "guide"
@@ -109,18 +109,40 @@ def test_mode_defaults_and_validation(monkeypatch: pytest.MonkeyPatch) -> None:
     with pytest.raises(ValueError):
         ActService(backend=FakeBackend(), recorder=FakeRecorder(), mode="invalid")
 
-    monkeypatch.setenv("JARVIS_ACT_MODE", "drive")
+    monkeypatch.setenv("JARVIS_ACT_MODE", "guide")
     env_service = ActService(backend=FakeBackend(), recorder=FakeRecorder())
-    assert _mode(env_service) == "drive"
+    assert _mode(env_service) == "guide"
+    assert env_service.state()["mode"] == "guide"
 
     monkeypatch.setenv("JARVIS_ACT_MODE", "not-a-mode")
     fallback = ActService(backend=FakeBackend(), recorder=FakeRecorder())
-    assert _mode(fallback) == "dry_run"
+    assert _mode(fallback) == "drive"
+    assert fallback.state()["mode"] == "drive"
 
     override = ActService(
         backend=FakeBackend(), recorder=FakeRecorder(), mode="background"
     )
     assert _mode(override) == "background"
+
+
+@pytest.mark.parametrize("mode", ["drive", "background", "guide", "dry_run"])
+def test_explicit_constructor_mode_wins(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVIS_ACT_MODE", "guide")
+    service = ActService(backend=FakeBackend(), recorder=FakeRecorder(), mode=mode)
+    assert _mode(service) == mode
+    assert service.state()["mode"] == mode
+
+
+@pytest.mark.parametrize("mode", ["drive", "background", "guide", "dry_run"])
+def test_valid_env_mode_overrides_default(
+    mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("JARVIS_ACT_MODE", f" {mode.upper()} ")
+    service = ActService(backend=FakeBackend(), recorder=FakeRecorder())
+    assert _mode(service) == mode
+    assert service.state()["mode"] == mode
 
 
 def test_state_tasks_and_notes() -> None:
@@ -338,6 +360,35 @@ def test_confirm_without_pending_fails() -> None:
     assert result.outcomes[0].verb == "confirm"
     assert result.outcomes[0].status == "failed"
     assert result.outcomes[0].message == "There is no pending confirmation with that id."
+
+
+def test_pending_confirmation_does_not_mask_earlier_parse_failure() -> None:
+    recorder = FakeRecorder()
+    service = ActService(FakeBackend(), recorder=recorder, mode="drive")
+    result = service.run_script("bogus command\npress enter", compose_like=True)
+    assert result.pending is not None
+    assert result.ok is False
+    assert [o.status for o in result.outcomes] == ["failed", "awaiting_confirmation"]
+    assert recorder.entries[0]["detail"]["ok"] is False
+
+
+def test_resumed_pending_keeps_earlier_failure_in_ok() -> None:
+    backend = FakeBackend()
+    service = _service("drive", backend)
+    script = "bogus command\npress enter\npress alt+f4"
+    first = service.run_script(script, compose_like=True)
+    pending = first.pending
+    assert pending is not None
+    assert pending.command_line == 2  # noqa: PLR2004 - second script line
+    second = service.confirm(pending.id, True)
+    assert second.pending is not None
+    assert second.pending.command_line == 3  # noqa: PLR2004 - third script line
+    assert second.ok is False
+    assert [o.status for o in second.outcomes] == [
+        "failed",
+        "done",
+        "awaiting_confirmation",
+    ]
 
 
 def test_confirm_only_approves_the_pending_line_and_asks_again() -> None:

@@ -7,12 +7,17 @@ and network calls via a fake ``urlopen``.
 
 from __future__ import annotations
 
+import importlib
+import importlib.util
 import json
+import platform
+import shutil
 import sys
+import urllib.request
 from datetime import datetime
 from pathlib import Path
 from types import ModuleType
-from typing import Any
+from typing import Any, Literal, cast
 
 import pytest
 
@@ -65,7 +70,7 @@ class _FakeResponse:
     def __enter__(self) -> _FakeResponse:
         return self
 
-    def __exit__(self, *_args: object) -> bool:
+    def __exit__(self, *_args: object) -> Literal[False]:
         return False
 
 
@@ -103,8 +108,8 @@ def stable_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("USERPROFILE", str(tmp_path))
     monkeypatch.setattr(diagnostics, "_data_dir", lambda: tmp_path / ".jarvis")
-    monkeypatch.setattr(diagnostics.shutil, "which", _fake_which)
-    monkeypatch.setattr(diagnostics.importlib.util, "find_spec", lambda _name: object())
+    monkeypatch.setattr(shutil, "which", _fake_which)
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
     _install_store(
         monkeypatch,
         snapshot={
@@ -124,7 +129,7 @@ def stable_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
 def _by_id(report: dict[str, Any], check_id: str) -> dict[str, Any]:
     matches = [check for check in report["checks"] if check["id"] == check_id]
     assert len(matches) == 1, f"expected one check {check_id!r}, got {matches}"
-    return matches[0]
+    return cast("dict[str, Any]", matches[0])
 
 
 def test_run_doctor_shape_and_default_checks(
@@ -134,13 +139,13 @@ def test_run_doctor_shape_and_default_checks(
         msg = "Ollama must not be probed by default"
         raise AssertionError(msg)
 
-    monkeypatch.setattr(diagnostics.urllib.request, "urlopen", _forbidden_urlopen)
+    monkeypatch.setattr(urllib.request, "urlopen", _forbidden_urlopen)
 
     report = diagnostics.run_doctor()
 
     assert set(report) == {"healthy", "checks", "generated_at", "platform"}
     assert isinstance(report["healthy"], bool)
-    assert report["platform"] == f"{sys.platform}/{diagnostics.platform.system()}"
+    assert report["platform"] == f"{sys.platform}/{platform.system()}"
     generated = datetime.fromisoformat(report["generated_at"])
     assert generated.tzinfo is not None
 
@@ -152,6 +157,7 @@ def test_run_doctor_shape_and_default_checks(
         "python",
         "powershell",
         "optional_dependencies",
+        "windows_optional_dependencies",
         "data_dir",
         "userdata",
         "act_service",
@@ -178,7 +184,7 @@ def test_ollama_check_only_when_requested(
         calls.append((url, timeout))
         return _FakeResponse({"models": [{"name": "qwen2.5:3b"}, {"name": "bge-m3"}]})
 
-    monkeypatch.setattr(diagnostics.urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(urllib.request, "urlopen", _fake_urlopen)
 
     report = diagnostics.run_doctor(include_ollama=True)
     check = _by_id(report, "ollama")
@@ -200,7 +206,7 @@ def test_ollama_unreachable_and_empty_models_warn_without_raising(
         msg = "timed out"
         raise TimeoutError(msg)
 
-    monkeypatch.setattr(diagnostics.urllib.request, "urlopen", _timeout)
+    monkeypatch.setattr(urllib.request, "urlopen", _timeout)
     report = diagnostics.run_doctor(include_ollama=True)
     check = _by_id(report, "ollama")
     assert check["status"] == "warn"
@@ -209,7 +215,7 @@ def test_ollama_unreachable_and_empty_models_warn_without_raising(
     assert report["healthy"] is True
 
     monkeypatch.setattr(
-        diagnostics.urllib.request,
+        urllib.request,
         "urlopen",
         lambda *_args, **_kwargs: _FakeResponse({"models": []}),
     )
@@ -227,7 +233,7 @@ def test_ollama_invalid_scheme_warns_without_network(
         msg = "invalid URL must not be fetched"
         raise AssertionError(msg)
 
-    monkeypatch.setattr(diagnostics.urllib.request, "urlopen", _forbidden_urlopen)
+    monkeypatch.setattr(urllib.request, "urlopen", _forbidden_urlopen)
     monkeypatch.setenv("JARVIS_OLLAMA_URL", "file:///etc/passwd")
 
     report = diagnostics.run_doctor(include_ollama=True)
@@ -238,13 +244,13 @@ def test_ollama_invalid_scheme_warns_without_network(
 
 
 def test_platform_check_windows_vs_other(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(diagnostics.sys, "platform", "win32")
+    monkeypatch.setattr(sys, "platform", "win32")
     status, detail, fix = diagnostics._check_platform()
     assert status == "ok"
     assert fix == ""
     assert detail
 
-    monkeypatch.setattr(diagnostics.sys, "platform", "linux")
+    monkeypatch.setattr(sys, "platform", "linux")
     status, detail, fix = diagnostics._check_platform()
     assert status == "warn"
     assert "Windows" in fix
@@ -252,13 +258,13 @@ def test_platform_check_windows_vs_other(monkeypatch: pytest.MonkeyPatch) -> Non
 
 
 def test_python_check_ok_and_unsupported(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(diagnostics.sys, "version_info", (3, 11, 4))
+    monkeypatch.setattr(sys, "version_info", (3, 11, 4))
     status, detail, fix = diagnostics._check_python()
     assert status == "ok"
     assert "3.11.4" in detail
     assert fix == ""
 
-    monkeypatch.setattr(diagnostics.sys, "version_info", (3, 10, 9))
+    monkeypatch.setattr(sys, "version_info", (3, 10, 9))
     status, detail, fix = diagnostics._check_python()
     assert status == "fail"
     assert "3.10.9" in detail
@@ -267,7 +273,7 @@ def test_python_check_ok_and_unsupported(monkeypatch: pytest.MonkeyPatch) -> Non
 
 def test_powershell_check_variants(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        diagnostics.shutil,
+        shutil,
         "which",
         lambda name: r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
         if name == "powershell"
@@ -278,7 +284,7 @@ def test_powershell_check_variants(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "powershell=" in detail
     assert fix == ""
 
-    monkeypatch.setattr(diagnostics.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(shutil, "which", lambda _name: None)
     status, detail, fix = diagnostics._check_powershell()
     assert status == "warn"
     assert "Neither powershell nor pwsh" in detail
@@ -289,14 +295,14 @@ def test_optional_dependencies_warn_never_fail(monkeypatch: pytest.MonkeyPatch) 
     def _partial(name: str) -> object | None:
         return None if name == "faster_whisper" else object()
 
-    monkeypatch.setattr(diagnostics.importlib.util, "find_spec", _partial)
+    monkeypatch.setattr(importlib.util, "find_spec", _partial)
     status, detail, fix = diagnostics._check_optional_dependencies()
     assert status == "warn"
     assert "missing: faster_whisper" in detail
     assert "pypdf" in detail
     assert "pip install" in fix
 
-    monkeypatch.setattr(diagnostics.importlib.util, "find_spec", lambda _name: object())
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
     status, detail, fix = diagnostics._check_optional_dependencies()
     assert status == "ok"
     assert "pypdf" in detail
@@ -310,11 +316,97 @@ def test_optional_dependencies_warn_never_fail(monkeypatch: pytest.MonkeyPatch) 
             raise ValueError(msg)
         return object()
 
-    monkeypatch.setattr(diagnostics.importlib.util, "find_spec", _raises)
+    monkeypatch.setattr(importlib.util, "find_spec", _raises)
     status, detail, fix = diagnostics._check_optional_dependencies()
     assert status == "warn"
     assert "missing: numpy" in detail
     assert fix
+
+
+def test_windows_optional_dependencies_warn_with_pip_install_fix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    packages = {package for package, _module, _purpose in diagnostics.WINDOWS_OPTIONAL_MODULES}
+    assert packages == {
+        "pywin32",
+        "uiautomation",
+        "pyautogui",
+        "pyperclip",
+        "Pillow",
+        "pygetwindow",
+        "comtypes",
+    }
+
+    missing_modules = {"uiautomation", "PIL"}
+    monkeypatch.setattr(
+        importlib.util,
+        "find_spec",
+        lambda name: None if name in missing_modules else object(),
+    )
+    status, detail, fix = diagnostics._check_windows_optional_dependencies()
+    assert status == "warn"
+    assert "Installed: pywin32" in detail
+    assert "missing: uiautomation, Pillow" in detail
+    assert "pip install uiautomation Pillow" in fix
+
+    monkeypatch.setattr(importlib.util, "find_spec", lambda _name: object())
+    status, detail, fix = diagnostics._check_windows_optional_dependencies()
+    assert status == "ok"
+    assert fix == ""
+    for package in packages:
+        assert package in detail
+
+    def _raises(name: str) -> object | None:
+        if name == "win32api":
+            msg = "broken metadata"
+            raise ValueError(msg)
+        return object()
+
+    monkeypatch.setattr(importlib.util, "find_spec", _raises)
+    status, detail, fix = diagnostics._check_windows_optional_dependencies()
+    assert status == "warn"
+    assert "missing: pywin32" in detail
+    assert "pip install pywin32" in fix
+
+
+def test_windows_optional_dependencies_check_in_report(
+    stable_env: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    missing_modules = {
+        module_name for _package, module_name, _purpose in diagnostics.WINDOWS_OPTIONAL_MODULES
+    }
+
+    def _find_spec(name: str) -> object | None:
+        return None if name in missing_modules else object()
+
+    def _forbidden_urlopen(*_args: object, **_kwargs: object) -> Any:
+        msg = "doctor must not use the network for module checks"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(importlib.util, "find_spec", _find_spec)
+    monkeypatch.setattr(urllib.request, "urlopen", _forbidden_urlopen)
+
+    report = diagnostics.run_doctor()
+    check = _by_id(report, "windows_optional_dependencies")
+    assert set(check) == CHECK_KEYS
+    assert check["status"] == "warn"
+    assert "missing: pywin32" in check["detail"]
+    assert "Pillow" in check["detail"]
+    assert "pip install pywin32" in check["fix"]
+    assert report["healthy"] is True
+
+    def _boom() -> diagnostics.CheckResult:
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(diagnostics, "_check_windows_optional_dependencies", _boom)
+    report = diagnostics.run_doctor()
+    check = _by_id(report, "windows_optional_dependencies")
+    assert set(check) == CHECK_KEYS
+    assert check["status"] == "warn"
+    assert "RuntimeError" in check["detail"]
+    assert check["fix"]
+    assert report["healthy"] is True
 
 
 def test_data_dir_writable_and_failure(
@@ -392,7 +484,7 @@ def test_userdata_missing_module_fails_gracefully(
         msg = f"No module named {name!r}"
         raise ModuleNotFoundError(msg)
 
-    monkeypatch.setattr(diagnostics.importlib, "import_module", _missing_module)
+    monkeypatch.setattr(importlib, "import_module", _missing_module)
     status, detail, fix = diagnostics._check_userdata()
     assert status == "fail"
     assert "ModuleNotFoundError" in detail

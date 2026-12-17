@@ -536,6 +536,82 @@ describe("useActStore", () => {
     expect(useActStore.getState().notes).toEqual(["saved note"]);
   });
 
+  it("applyActState updates mode, pending, tasks and notes without network or loading side effects", () => {
+    const fetchMock = vi.fn();
+    vi.stubGlobal("fetch", fetchMock);
+    const tasks = [
+      { title: "Write report", status: "open", active: true },
+      { title: "Send email", status: "done" },
+    ];
+
+    useActStore.getState().applyActState({
+      mode: "drive",
+      pending,
+      tasks,
+      notes: ["remember this"],
+    });
+
+    const state = useActStore.getState();
+    expect(state.mode).toBe("drive");
+    expect(state.pending).toEqual(pending);
+    expect(state.tasks).toEqual(tasks);
+    expect(state.notes).toEqual(["remember this"]);
+    expect(state.loading).toBe(false);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("applyActState clears pending when pending is null", () => {
+    useActStore.setState({ pending });
+
+    useActStore.getState().applyActState({
+      mode: "guide",
+      pending: null,
+      tasks: [],
+      notes: [],
+    });
+
+    const state = useActStore.getState();
+    expect(state.mode).toBe("guide");
+    expect(state.pending).toBeNull();
+    expect(state.tasks).toEqual([]);
+    expect(state.notes).toEqual([]);
+  });
+
+  it("applyActState normalizes malformed fields and preserves prior values", () => {
+    useActStore.setState({
+      mode: "guide",
+      pending,
+      tasks: [{ title: "Keep", status: "open" }],
+      notes: ["keep note"],
+      loading: false,
+      error: null,
+    });
+
+    useActStore.getState().applyActState({
+      mode: "bogus" as ActMode,
+      pending: { id: "", command_line: 1 } as PendingConfirmation,
+      tasks: "nope" as unknown as ActState["tasks"],
+      notes: 42 as unknown as string[],
+    });
+
+    const state = useActStore.getState();
+    expect(state.mode).toBe("guide");
+    expect(state.pending).toBeNull();
+    expect(state.tasks).toEqual([{ title: "Keep", status: "open" }]);
+    expect(state.notes).toEqual(["keep note"]);
+    expect(state.loading).toBe(false);
+    expect(state.error).toBeNull();
+  });
+
+  it("applyActState ignores non-object payloads", () => {
+    const before = useActStore.getState();
+    (useActStore.getState().applyActState as (value: unknown) => void)(null);
+    expect(useActStore.getState().mode).toBe(before.mode);
+    expect(useActStore.getState().pending).toBe(before.pending);
+    expect(useActStore.getState().tasks).toEqual(before.tasks);
+    expect(useActStore.getState().notes).toEqual(before.notes);
+  });
+
   it("panel refreshes do not toggle the action loading flag", async () => {
     configure();
     let resolveFetch: (value: unknown) => void = () => undefined;

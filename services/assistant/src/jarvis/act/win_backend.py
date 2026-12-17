@@ -15,7 +15,7 @@ import os
 import re
 import subprocess
 import tempfile
-import webbrowser
+import time
 from typing import TYPE_CHECKING, Any, NoReturn, cast
 from urllib.parse import urlsplit
 
@@ -34,12 +34,24 @@ _CURSOR_TOLERANCE_PX = 2
 _MAX_INSPECT_CHARS = 8000
 _SCRIPT_TIMEOUT_S = 15.0
 _CLIPBOARD_TIMEOUT_S = 10.0
+_CLIPBOARD_RESTORE_DELAY_S = 0.15
 _CAPTURE_TIMEOUT_S = 25.0
 _UIA_CLICK_TIMEOUT_S = 25.0
 _UIA_LIST_TIMEOUT_S = 25.0
 _LIST_LIMIT = 50
+_PAIR_LEN = 2
+_RECT_LEN = 4
 _BRIDGE_ERRORS = (PowerShellError, subprocess.SubprocessError, OSError, ValueError)
 _DRIVE_PATH_RE = re.compile(r"^[a-zA-Z]:[\\/]")
+_DRIVE_ROOT_RE = re.compile(r"^([a-zA-Z]):[\\/]*$")
+_DRIVE_PHRASE_RE = re.compile(
+    r"^(?:(?:the|my|a)\s+)?(?:"
+    r"([a-zA-Z])\s*:?\s+drive"
+    r"|drive\s+([a-zA-Z])"
+    r"|local\s+disk\s*\(?\s*([a-zA-Z])\s*:?\s*\)?"
+    r")$",
+    re.IGNORECASE,
+)
 _SCHEME_RE = re.compile(r"^([a-zA-Z][a-zA-Z0-9+.-]*):")
 _URI_SCHEMES = frozenset({"http", "https", "mailto"})
 
@@ -133,6 +145,15 @@ $src = @(
   '    private static extern bool SetCursorPos(int x, int y);',
   '    [DllImport("user32.dll")]',
   '    private static extern bool GetCursorPos(out Point point);',
+  '    [DllImport("user32.dll")]',
+  '    private static extern bool SetProcessDpiAwarenessContext(IntPtr value);',
+  '    [DllImport("user32.dll")]',
+  '    private static extern bool SetProcessDPIAware();',
+  '    public static void EnableDpiAwareness()',
+  '    {',
+  '        try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }',
+  '        try { SetProcessDPIAware(); } catch { }',
+  '    }',
   '    public static bool Move(int x, int y) { return SetCursorPos(x, y); }',
   '    public static int[] Cursor()',
   '    {',
@@ -143,6 +164,7 @@ $src = @(
   '}'
 ) -join [Environment]::NewLine
 Add-Type -TypeDefinition $src
+[JarvisMove]::EnableDpiAwareness()
 $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $x = [int]$payload.x
 $y = [int]$payload.y
@@ -171,6 +193,15 @@ $src = @(
   '        uint flags, uint dx, uint dy, uint data, UIntPtr extra);',
   '    [DllImport("user32.dll")]',
   '    private static extern bool GetCursorPos(out Point point);',
+  '    [DllImport("user32.dll")]',
+  '    private static extern bool SetProcessDpiAwarenessContext(IntPtr value);',
+  '    [DllImport("user32.dll")]',
+  '    private static extern bool SetProcessDPIAware();',
+  '    public static void EnableDpiAwareness()',
+  '    {',
+  '        try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }',
+  '        try { SetProcessDPIAware(); } catch { }',
+  '    }',
   '    public static bool Move(int x, int y) { return SetCursorPos(x, y); }',
   '    public static void Send(uint flags)',
   '    {',
@@ -185,20 +216,32 @@ $src = @(
   '}'
 ) -join [Environment]::NewLine
 Add-Type -TypeDefinition $src
+[JarvisDrag]::EnableDpiAwareness()
 $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $x1 = [int]$payload.x1
 $y1 = [int]$payload.y1
 $x2 = [int]$payload.x2
 $y2 = [int]$payload.y2
-[void][JarvisDrag]::Move($x1, $y1)
+$started = [JarvisDrag]::Move($x1, $y1)
+if (-not $started) {
+  [pscustomobject]@{
+    ok = $false;
+    error = 'move_failed';
+    moved = $false;
+    cursor_x = $null;
+    cursor_y = $null
+  } | ConvertTo-Json -Compress
+  return
+}
 Start-Sleep -Milliseconds 40
 [JarvisDrag]::Send(0x0002)
+$movedAll = $true
 try {
   $steps = 12
   for ($i = 1; $i -le $steps; $i++) {
     $nx = [int]($x1 + ($x2 - $x1) * $i / $steps)
     $ny = [int]($y1 + ($y2 - $y1) * $i / $steps)
-    [void][JarvisDrag]::Move($nx, $ny)
+    if (-not [JarvisDrag]::Move($nx, $ny)) { $movedAll = $false }
     Start-Sleep -Milliseconds 15
   }
 } finally {
@@ -206,7 +249,9 @@ try {
 }
 $pos = [JarvisDrag]::Cursor()
 [pscustomobject]@{
-  ok = $true;
+  ok = [bool]$movedAll;
+  error = if ($movedAll) { '' } else { 'move_failed' };
+  moved = [bool]$movedAll;
   cursor_x = if ($pos.Length -eq 2) { $pos[0] } else { $null };
   cursor_y = if ($pos.Length -eq 2) { $pos[1] } else { $null }
 } | ConvertTo-Json -Compress
@@ -218,19 +263,39 @@ $src = @(
   'using System.Runtime.InteropServices;',
   'public static class JarvisScroll',
   '{',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct Point { public int X; public int Y; }',
   '    [DllImport("user32.dll")]',
   '    private static extern bool SetCursorPos(int x, int y);',
   '    [DllImport("user32.dll")]',
   '    private static extern void mouse_event(',
   '        uint flags, uint dx, uint dy, uint data, UIntPtr extra);',
-  '    public static void Move(int x, int y) { SetCursorPos(x, y); }',
+  '    [DllImport("user32.dll")]',
+  '    private static extern bool GetCursorPos(out Point point);',
+  '    [DllImport("user32.dll")]',
+  '    private static extern bool SetProcessDpiAwarenessContext(IntPtr value);',
+  '    [DllImport("user32.dll")]',
+  '    private static extern bool SetProcessDPIAware();',
+  '    public static void EnableDpiAwareness()',
+  '    {',
+  '        try { SetProcessDpiAwarenessContext(new IntPtr(-4)); } catch { }',
+  '        try { SetProcessDPIAware(); } catch { }',
+  '    }',
+  '    public static bool Move(int x, int y) { return SetCursorPos(x, y); }',
   '    public static void Wheel(uint flags, uint data)',
   '    {',
   '        mouse_event(flags, 0u, 0u, data, UIntPtr.Zero);',
   '    }',
+  '    public static int[] Cursor()',
+  '    {',
+  '        Point point;',
+  '        if (!GetCursorPos(out point)) { return new int[0]; }',
+  '        return new int[] { point.X, point.Y };',
+  '    }',
   '}'
 ) -join [Environment]::NewLine
 Add-Type -TypeDefinition $src
+[JarvisScroll]::EnableDpiAwareness()
 $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $x = [int]$payload.x
 $y = [int]$payload.y
@@ -238,7 +303,21 @@ $dx = [int]$payload.dx
 $dy = [int]$payload.dy
 if ($dx -gt 20) { $dx = 20 } elseif ($dx -lt -20) { $dx = -20 }
 if ($dy -gt 20) { $dy = 20 } elseif ($dy -lt -20) { $dy = -20 }
-[JarvisScroll]::Move($x, $y)
+$moved = [JarvisScroll]::Move($x, $y)
+if (-not $moved) {
+  [pscustomobject]@{
+    ok = $false;
+    error = 'move_failed';
+    moved = $false;
+    cursor_x = $null;
+    cursor_y = $null;
+    x = $x;
+    y = $y;
+    dx = $dx;
+    dy = $dy
+  } | ConvertTo-Json -Compress
+  return
+}
 if ($dy -ne 0) {
   $delta = [BitConverter]::ToUInt32(
     [BitConverter]::GetBytes([int32](-120 * $dy)), 0)
@@ -249,8 +328,17 @@ if ($dx -ne 0) {
     [BitConverter]::GetBytes([int32](120 * $dx)), 0)
   [JarvisScroll]::Wheel(0x01000, $delta)
 }
-[pscustomobject]@{ ok = $true; x = $x; y = $y; dx = $dx; dy = $dy } |
-  ConvertTo-Json -Compress
+$pos = [JarvisScroll]::Cursor()
+[pscustomobject]@{
+  ok = $true;
+  moved = $true;
+  cursor_x = if ($pos.Length -eq 2) { $pos[0] } else { $null };
+  cursor_y = if ($pos.Length -eq 2) { $pos[1] } else { $null };
+  x = $x;
+  y = $y;
+  dx = $dx;
+  dy = $dy
+} | ConvertTo-Json -Compress
 """
 
 _HOLD_SCRIPT = """
@@ -279,8 +367,8 @@ $src = @(
   '        {',
   '            case 0x21: case 0x22: case 0x23: case 0x24:',
   '            case 0x25: case 0x26: case 0x27: case 0x28:',
-  '            case 0x2C: case 0x2D: case 0x2E: case 0x5B: case 0x5C:',
-  '            case 0x90: case 0xA3: case 0xA5:',
+  '            case 0x2C: case 0x2D: case 0x2E: case 0x5B: case 0x5C: case 0x5D:',
+  '            case 0x90: case 0x91: case 0xA3: case 0xA5:',
   '                return true;',
   '            default:',
   '                return false;',
@@ -297,7 +385,8 @@ $named = @{
   'Backspace' = 0x08; 'Delete' = 0x2E; 'Insert' = 0x2D; 'Home' = 0x24;
   'End' = 0x23; 'PageUp' = 0x21; 'PageDown' = 0x22; 'Up' = 0x26;
   'Down' = 0x28; 'Left' = 0x25; 'Right' = 0x27; 'PrintScreen' = 0x2C;
-  'CapsLock' = 0x14; 'NumLock' = 0x90
+  'CapsLock' = 0x14; 'NumLock' = 0x90; 'ScrollLock' = 0x91;
+  'Pause' = 0x13; 'Menu' = 0x5D
 }
 if ($mods.ContainsKey($keyName)) { $vk = [int]$mods[$keyName] }
 elseif ($named.ContainsKey($keyName)) { $vk = [int]$named[$keyName] }
@@ -314,6 +403,116 @@ $down = [bool]$payload.down
 if ($down) { [JarvisHold]::Down($vk) } else { [JarvisHold]::Up($vk) }
 [pscustomobject]@{ ok = $true; key = $keyName; down = $down } |
   ConvertTo-Json -Compress
+"""
+
+_SET_CLIPBOARD_SCRIPT = """
+$ErrorActionPreference = 'Stop'
+$text = [Console]::In.ReadToEnd()
+Set-Clipboard -Value $text
+"""
+
+_GET_CLIPBOARD_SCRIPT = """
+$ErrorActionPreference = 'Stop'
+try {
+  $text = Get-Clipboard -Raw -ErrorAction Stop
+  if ($null -eq $text) { $text = '' }
+  [pscustomobject]@{ ok = $true; text = [string]$text } |
+    ConvertTo-Json -Compress
+} catch {
+  [pscustomobject]@{ ok = $false; text = '' } | ConvertTo-Json -Compress
+}
+"""
+
+_TYPE_TEXT_SCRIPT = """
+$src = @(
+  'using System;',
+  'using System.Runtime.InteropServices;',
+  'public static class JarvisType',
+  '{',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct MOUSEINPUT',
+  '    {',
+  '        public int dx; public int dy; public uint mouseData;',
+  '        public uint dwFlags; public uint time; public IntPtr dwExtraInfo;',
+  '    }',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct KEYBDINPUT',
+  '    {',
+  '        public ushort wVk; public ushort wScan; public uint dwFlags;',
+  '        public uint time; public IntPtr dwExtraInfo;',
+  '    }',
+  '    [StructLayout(LayoutKind.Explicit)]',
+  '    private struct INPUTUNION',
+  '    {',
+  '        [FieldOffset(0)] public MOUSEINPUT mi;',
+  '        [FieldOffset(0)] public KEYBDINPUT ki;',
+  '    }',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct INPUT',
+  '    {',
+  '        public uint type; public INPUTUNION u;',
+  '    }',
+  '    [DllImport("user32.dll", SetLastError = true)]',
+  '    private static extern uint SendInput(uint count, INPUT[] inputs, int size);',
+  '    [DllImport("user32.dll")]',
+  '    private static extern uint MapVirtualKey(uint code, uint mapType);',
+  '    private static INPUT Key(ushort vk, ushort scan, uint flags)',
+  '    {',
+  '        INPUT item = new INPUT();',
+  '        item.type = 1u;',
+  '        item.u.ki.wVk = vk;',
+  '        item.u.ki.wScan = scan;',
+  '        item.u.ki.dwFlags = flags;',
+  '        return item;',
+  '    }',
+  '    private static bool Tap(ushort vk)',
+  '    {',
+  '        ushort scan = (ushort)MapVirtualKey((uint)vk, 0u);',
+  '        INPUT[] pair = new INPUT[2];',
+  '        pair[0] = Key(vk, scan, 0u);',
+  '        pair[1] = Key(vk, scan, 0x0002u);',
+  '        return SendInput(2u, pair, Marshal.SizeOf(typeof(INPUT))) == 2u;',
+  '    }',
+  '    private static bool Char(char ch)',
+  '    {',
+  '        INPUT[] pair = new INPUT[2];',
+  '        pair[0] = Key((ushort)0, (ushort)ch, 0x0004u);',
+  '        pair[1] = Key((ushort)0, (ushort)ch, 0x0004u | 0x0002u);',
+  '        return SendInput(2u, pair, Marshal.SizeOf(typeof(INPUT))) == 2u;',
+  '    }',
+  '    public static int TypeAll(string text, ref bool ok)',
+  '    {',
+  '        ok = true;',
+  '        int count = 0;',
+  '        for (int i = 0; i < text.Length; i++)',
+  '        {',
+  '            char ch = text[i];',
+  '            if (ch == (char)13)',
+  '            {',
+  '                if (i + 1 < text.Length && text[i + 1] == (char)10) { continue; }',
+  '                ch = (char)10;',
+  '            }',
+  '            bool sent;',
+  '            if (ch == (char)10) { sent = Tap(0x0Du); }',
+  '            else if (ch == (char)9) { sent = Tap(0x09u); }',
+  '            else { sent = Char(ch); }',
+  '            if (!sent) { ok = false; return count; }',
+  '            count++;',
+  '        }',
+  '        return count;',
+  '    }',
+  '}'
+) -join [Environment]::NewLine
+Add-Type -TypeDefinition $src
+$payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$text = [string]$payload.text
+$ok = $false
+$typed = [JarvisType]::TypeAll($text, [ref]$ok)
+[pscustomobject]@{
+  ok = [bool]$ok;
+  typed = [int]$typed;
+  chars = [int]$text.Length
+} | ConvertTo-Json -Compress
 """
 
 _FOCUS_BODY = r"""
@@ -388,11 +587,32 @@ def _set_clipboard(text: str) -> bool:
 
     try:
         completed = run_powershell(
-            "$input | Set-Clipboard", timeout=_CLIPBOARD_TIMEOUT_S, stdin_text=text
+            _SET_CLIPBOARD_SCRIPT, timeout=_CLIPBOARD_TIMEOUT_S, stdin_text=text
         )
-    except (OSError, subprocess.SubprocessError):
+    except (PowerShellError, OSError, subprocess.SubprocessError, ValueError):
         return False
     return completed.returncode == 0
+
+
+def _get_clipboard_text() -> str | None:
+    """Return the clipboard's text, or None when it holds something else."""
+    from jarvis.tools.win.common import run_powershell_json  # noqa: PLC0415
+
+    try:
+        data = run_powershell_json(_GET_CLIPBOARD_SCRIPT, timeout=_CLIPBOARD_TIMEOUT_S)
+    except (PowerShellError, OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if data.get("ok") is not True:
+        return None
+    value = data.get("text")
+    return value if isinstance(value, str) else None
+
+
+def _restore_clipboard_after_paste(text: str) -> bool:
+    """Give the foreground app a moment to read the clipboard, then restore it."""
+    if _CLIPBOARD_RESTORE_DELAY_S > 0:
+        time.sleep(_CLIPBOARD_RESTORE_DELAY_S)
+    return _set_clipboard(text)
 
 
 def _send_shortcut(combo: str) -> dict[str, Any]:
@@ -413,6 +633,8 @@ def _canonical_key(raw: str) -> str:
     key_text = raw.strip().lower()
     if not key_text:
         _fail("A key name is required.")
+    if key_text in {"meta", "cmd"}:
+        key_text = "win"
     if key_text in input_mod._MODIFIERS:
         return str(input_mod._MODIFIERS[key_text])
     resolved = input_mod._resolve_key(key_text)
@@ -434,10 +656,18 @@ def _rewrite_special_keys(keys: list[str]) -> list[str]:
 
 
 def _open_in_browser(target: str) -> bool:
+    import webbrowser  # noqa: PLC0415 - imported lazily to avoid import-time OS probes
+
     try:
-        return bool(webbrowser.open(target, new=2))
+        if bool(webbrowser.open(target, new=2)):
+            return True
     except (OSError, webbrowser.Error):
+        pass
+    try:
+        _startfile(target)
+    except (OSError, BackendError):
         return False
+    return True
 
 
 def _startfile(path: str) -> None:
@@ -476,8 +706,11 @@ def _launch_app_by_name(query: str) -> str:
             _fail(f"Could not find an app called {query}. Closest matches: {candidates}.")
         _fail(f"Could not find an app called {query}.")
     display = str(match.app.get("name") or query)
+    target = str(match.app.get("target") or "")
+    if not target.strip():
+        _fail(f"The app entry for {display} has no launch target.")
     script = apps_mod._launch_script(
-        target=str(match.app.get("target") or ""),
+        target=target,
         source=str(match.app.get("source") or ""),
     )
     try:
@@ -555,6 +788,8 @@ def _uia_focus(element: dict[str, Any]) -> dict[str, Any]:
             _fail(f"Could not find an element called {name!r} to focus.")
         if detail == "window_not_found":
             _fail("Could not find a window to focus controls in.")
+        if detail == "no_uia":
+            _fail("This program does not expose its controls to Windows automation.")
         _fail(f"Windows could not focus that control: {detail or 'unknown error'}")
     return data
 
@@ -578,7 +813,14 @@ def _list_uia_elements() -> list[dict[str, Any]]:
     return normalize_elements(rows)
 
 
-def _inspect_region(x: int, y: int, w: int, h: int) -> dict[str, Any]:
+def _inspect_region(
+    x: int,
+    y: int,
+    w: int,
+    h: int,
+    *,
+    limit: int | None = _MAX_INSPECT_CHARS,
+) -> dict[str, Any]:
     region = {"x": x, "y": y, "width": w, "height": h}
     if w <= 0 or h <= 0:
         return {
@@ -591,23 +833,47 @@ def _inspect_region(x: int, y: int, w: int, h: int) -> dict[str, Any]:
         }
     from jarvis.tools.win import vision as vision_mod  # noqa: PLC0415
 
-    handle, path = tempfile.mkstemp(prefix="jarvis-act-inspect-", suffix=".png")
+    try:
+        handle, path = tempfile.mkstemp(prefix="jarvis-act-inspect-", suffix=".png")
+    except OSError as exc:
+        return {
+            "ok": False,
+            "error": f"Could not prepare the screen capture file: {exc}",
+            "text": "",
+            "engine": "",
+            "chars": 0,
+            "region": region,
+        }
     os.close(handle)
     try:
-        image, error = vision_mod._capture_verified(-1, (x, y, w, h), path, _CAPTURE_TIMEOUT_S)
-        if image is None:
+        try:
+            image, error = vision_mod._capture_verified(
+                -1, (x, y, w, h), path, _CAPTURE_TIMEOUT_S
+            )
+            if image is None:
+                return {
+                    "ok": False,
+                    "error": error or "The screen capture failed.",
+                    "text": "",
+                    "engine": "",
+                    "chars": 0,
+                    "region": region,
+                }
+            text, engine = vision_mod._read_text(path)
+        except _BRIDGE_ERRORS as exc:
             return {
                 "ok": False,
-                "error": error or "The screen capture failed.",
+                "error": f"The screen capture or text reader failed: {exc}",
                 "text": "",
                 "engine": "",
                 "chars": 0,
                 "region": region,
             }
-        text, engine = vision_mod._read_text(path)
     finally:
         with contextlib.suppress(OSError):
             os.unlink(path)
+    width = _as_int(image.get("width"), 0)
+    height = _as_int(image.get("height"), 0)
     if not engine:
         return {
             "ok": False,
@@ -615,52 +881,114 @@ def _inspect_region(x: int, y: int, w: int, h: int) -> dict[str, Any]:
             "text": "",
             "engine": "",
             "chars": 0,
-            "width": image["width"],
-            "height": image["height"],
+            "width": width,
+            "height": height,
             "region": region,
         }
-    truncated = text[:_MAX_INSPECT_CHARS]
+    shown = text[:limit] if limit is not None else text
     return {
         "ok": True,
-        "text": truncated,
+        "text": shown,
         "engine": engine,
-        "chars": len(truncated),
-        "truncated": len(text) > _MAX_INSPECT_CHARS,
-        "width": image["width"],
-        "height": image["height"],
+        "chars": len(shown),
+        "truncated": limit is not None and len(text) > limit,
+        "width": width,
+        "height": height,
         "region": region,
     }
 
 
-def _element_bounds(element: dict[str, Any]) -> tuple[int, int, int, int] | None:
-    candidates: list[dict[str, Any]] = []
-    for key in ("bounds", "rect"):
-        raw = element.get(key)
-        if isinstance(raw, dict):
-            candidates.append(raw)
-    candidates.append(element)
-    for mapping in candidates:
-        left = _first_int(mapping, ("x", "left"))
-        top = _first_int(mapping, ("y", "top"))
-        width = _first_int(mapping, ("width", "w"))
-        height = _first_int(mapping, ("height", "h"))
-        if left is None or top is None or width is None or height is None:
-            continue
-        if width <= 0 or height <= 0:
-            continue
-        return left, top, width, height
+def _coerce_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return None
+
+
+def _coerce_bounds(raw: Any) -> tuple[int, int, int, int] | None:  # noqa: PLR0911
+    if isinstance(raw, dict):
+        left = _first_int(raw, ("x", "left"))
+        top = _first_int(raw, ("y", "top"))
+        width = _first_int(raw, ("width", "w"))
+        height = _first_int(raw, ("height", "h"))
+        if left is not None and top is not None and width is not None and height is not None:
+            return (left, top, width, height) if width > 0 and height > 0 else None
+        right = _first_int(raw, ("right",))
+        bottom = _first_int(raw, ("bottom",))
+        if (
+            left is not None
+            and top is not None
+            and right is not None
+            and bottom is not None
+            and right > left
+            and bottom > top
+        ):
+            return left, top, right - left, bottom - top
+        return None
+    if isinstance(raw, (list, tuple)):
+        if len(raw) < _RECT_LEN:
+            return None
+        values = [_coerce_int(item) for item in raw[:_RECT_LEN]]
+        if any(value is None for value in values):
+            return None
+        left_v, top_v, width_v, height_v = (int(value) for value in values if value is not None)
+        return (left_v, top_v, width_v, height_v) if width_v > 0 and height_v > 0 else None
+    if isinstance(raw, str):
+        parts = [part.strip() for part in raw.split(",")]
+        if len(parts) < _RECT_LEN:
+            return None
+        try:
+            left_v, top_v, width_v, height_v = (int(part, 10) for part in parts[:_RECT_LEN])
+        except ValueError:
+            return None
+        return (left_v, top_v, width_v, height_v) if width_v > 0 and height_v > 0 else None
     return None
+
+
+def _element_bounds(element: dict[str, Any]) -> tuple[int, int, int, int] | None:
+    for key in ("bounds", "rect", "bbox"):
+        bounds = _coerce_bounds(element.get(key))
+        if bounds is not None:
+            return bounds
+    return _coerce_bounds(element)
 
 
 def _first_int(mapping: dict[str, Any], keys: tuple[str, ...]) -> int | None:
     for key in keys:
-        value = mapping.get(key)
-        if value is None or isinstance(value, bool):
+        value = _coerce_int(mapping.get(key))
+        if value is not None:
+            return value
+    return None
+
+
+def _element_point(element: dict[str, Any]) -> tuple[int, int] | None:
+    bounds = _element_bounds(element)
+    if bounds is not None:
+        return _center_of(bounds)
+    for key in ("center", "midpoint"):
+        raw = element.get(key)
+        if isinstance(raw, dict):
+            x = _first_int(raw, ("x", "cx"))
+            y = _first_int(raw, ("y", "cy"))
+        elif isinstance(raw, (list, tuple)) and len(raw) >= _PAIR_LEN:
+            x = _coerce_int(raw[0])
+            y = _coerce_int(raw[1])
+        elif isinstance(raw, str):
+            parts = [part.strip() for part in raw.split(",")]
+            if len(parts) < _PAIR_LEN:
+                continue
+            x = _coerce_int(parts[0])
+            y = _coerce_int(parts[1])
+        else:
             continue
-        try:
-            return int(value)
-        except (TypeError, ValueError):
-            continue
+        if x is not None and y is not None:
+            return x, y
+    x = _first_int(element, ("x", "left"))
+    y = _first_int(element, ("y", "top"))
+    if x is not None and y is not None:
+        return x, y
     return None
 
 
@@ -713,7 +1041,10 @@ class WindowsBackend:
         chosen = str(button or "left").strip().lower()
         if chosen not in _BUTTONS:
             _fail(f"{chosen!r} is not one of left, right, middle.")
-        clicks = max(1, min(_MAX_CLICKS, _int_arg(count, "count")))
+        raw_count = _int_arg(count, "count")
+        if raw_count < 1:
+            _fail("Click count must be at least 1.")
+        clicks = min(_MAX_CLICKS, raw_count)
         from jarvis.tools.win import input as input_mod  # noqa: PLC0415
 
         try:
@@ -723,6 +1054,19 @@ class WindowsBackend:
         if data.get("ok") is not True:
             reason = str(data.get("token") or data.get("error") or "unknown error")
             _fail(f"Windows refused the click: {reason}")
+        if data.get("moved") is not True:
+            _fail(f"Windows could not move the pointer to {px},{py} for the click.")
+        cursor = _as_point(data.get("cursor_x"), data.get("cursor_y"))
+        if (
+            cursor is None
+            or abs(cursor[0] - px) > _CURSOR_TOLERANCE_PX
+            or abs(cursor[1] - py) > _CURSOR_TOLERANCE_PX
+        ):
+            observed = f"{cursor[0]},{cursor[1]}" if cursor is not None else "unreadable"
+            _fail(
+                f"Could not confirm the pointer at {px},{py} for the click; "
+                f"it read back as {observed}."
+            )
         actual = max(1, min(_MAX_CLICKS, _as_int(data.get("clicks"), clicks)))
         if actual > 1:
             return f"Clicked {chosen} at {px},{py} ({actual} clicks)."
@@ -747,7 +1091,22 @@ class WindowsBackend:
         except _BRIDGE_ERRORS as exc:
             _fail(f"Windows could not drag the pointer: {exc}")
         if data.get("ok") is not True:
+            if str(data.get("error") or "") == "move_failed":
+                _fail(
+                    f"Windows could not move the pointer to {start_x},{start_y} to start the drag."
+                )
             _fail("Windows did not complete the drag.")
+        cursor = _as_point(data.get("cursor_x"), data.get("cursor_y"))
+        if (
+            cursor is None
+            or abs(cursor[0] - end_x) > _CURSOR_TOLERANCE_PX
+            or abs(cursor[1] - end_y) > _CURSOR_TOLERANCE_PX
+        ):
+            observed = f"{cursor[0]},{cursor[1]}" if cursor is not None else "unreadable"
+            _fail(
+                f"Windows did not confirm the drag ended at {end_x},{end_y}; "
+                f"the pointer read back as {observed}."
+            )
         return f"Dragged from {start_x},{start_y} to {end_x},{end_y}."
 
     def scroll(self, x: int, y: int, dx: int, dy: int) -> str:
@@ -764,7 +1123,20 @@ class WindowsBackend:
         except _BRIDGE_ERRORS as exc:
             _fail(f"Windows could not scroll: {exc}")
         if data.get("ok") is not True:
+            if str(data.get("error") or "") == "move_failed":
+                _fail(f"Windows could not move the pointer to {px},{py} before scrolling.")
             _fail("Windows did not accept the scroll request.")
+        cursor = _as_point(data.get("cursor_x"), data.get("cursor_y"))
+        if (
+            cursor is None
+            or abs(cursor[0] - px) > _CURSOR_TOLERANCE_PX
+            or abs(cursor[1] - py) > _CURSOR_TOLERANCE_PX
+        ):
+            observed = f"{cursor[0]},{cursor[1]}" if cursor is not None else "unreadable"
+            _fail(
+                f"Could not confirm the pointer at {px},{py} for the scroll; "
+                f"it read back as {observed}."
+            )
         return f"Scrolled by {h_delta},{v_delta} at {px},{py}."
 
     def type_text(self, text: str) -> str:
@@ -772,15 +1144,37 @@ class WindowsBackend:
         value = str(text)
         if not value:
             return "No text to type."
-        if not _set_clipboard(value):
-            _fail("Could not place the text on the clipboard.")
+        previous = _get_clipboard_text()
+        paste_error = ""
+        if previous is not None and _set_clipboard(value):
+            data: dict[str, Any] = {}
+            try:
+                data = _send_shortcut("ctrl+v")
+            except _BRIDGE_ERRORS as exc:
+                paste_error = str(exc)
+            finally:
+                restored = _restore_clipboard_after_paste(previous)
+            if not paste_error and data.get("ok") is True:
+                suffix = "" if restored else " The previous clipboard could not be restored."
+                return f"Typed {len(value)} characters into the focused window.{suffix}"
+            if not paste_error:
+                paste_error = str(
+                    data.get("token") or data.get("error") or "the paste shortcut was refused"
+                )
+        elif previous is not None:
+            paste_error = "the text could not be placed on the clipboard"
+        # Clipboard unavailable (or holding non-text data): type directly instead,
+        # leaving the user's clipboard untouched.
         try:
-            data = _send_shortcut("ctrl+v")
+            typed_data = _run_ps_json(_TYPE_TEXT_SCRIPT, {"text": value}, _SCRIPT_TIMEOUT_S)
         except _BRIDGE_ERRORS as exc:
-            _fail(f"Windows could not paste the text: {exc}")
-        if data.get("ok") is not True:
-            _fail("Windows refused the paste shortcut.")
-        return f"Typed {len(value)} characters into the focused window."
+            detail = paste_error or str(exc)
+            _fail(f"Windows could not type the text: {detail}")
+        if typed_data.get("ok") is not True:
+            detail = paste_error or str(typed_data.get("error") or "direct typing failed")
+            _fail(f"Windows could not type the text: {detail}")
+        typed_count = _as_int(typed_data.get("typed"), len(value))
+        return f"Typed {typed_count} characters into the focused window."
 
     def press_keys(self, keys: list[str]) -> str:
         self._ensure_windows()
@@ -838,7 +1232,7 @@ class WindowsBackend:
         py = _int_arg(y, "y")
         width = _int_arg(w, "w")
         height = _int_arg(h, "h")
-        info = _inspect_region(px, py, width, height)
+        info = _inspect_region(px, py, width, height, limit=None)
         if info.get("ok") is not True:
             return {**info, "ok": False, "copied": False}
         text = str(info.get("text") or "")
@@ -866,6 +1260,15 @@ class WindowsBackend:
             _fail("Which target should be opened?")
         if any(char in text for char in ("\x00", "\r", "\n")):
             _fail("The target contains control characters.")
+        drive_match = _DRIVE_ROOT_RE.match(text)
+        if drive_match is not None:
+            text = f"{drive_match.group(1).upper()}:\\"
+        else:
+            phrase_match = _DRIVE_PHRASE_RE.match(text)
+            if phrase_match is not None:
+                letter = next((group for group in phrase_match.groups() if group), "")
+                if letter:
+                    text = f"{letter.upper()}:\\"
         scheme = _unsupported_scheme(text)
         if scheme is not None:
             _fail(f"Opening {scheme}: targets is not allowed.")
@@ -884,8 +1287,13 @@ class WindowsBackend:
             parsed = urlsplit(target)
         except ValueError:
             _fail("That link is not a valid address.")
-        if parsed.scheme.lower() not in _URI_SCHEMES:
+        scheme = parsed.scheme.lower()
+        if scheme not in _URI_SCHEMES:
             _fail("Only http, https and mailto links can be opened.")
+        if scheme in {"http", "https"} and not parsed.netloc:
+            _fail("That link needs a web address, for example https://example.com.")
+        if scheme == "mailto" and not parsed.path.strip():
+            _fail("That mailto link has no recipient.")
         if not _open_in_browser(target):
             _fail("The system did not accept that link.")
         return f"Opened {target}."
@@ -903,20 +1311,28 @@ class WindowsBackend:
             _fail("No element was provided to focus.")
         label = _element_label(element)
         if _clean_text(element.get("name")):
-            data = _uia_focus(element)
+            try:
+                data = _uia_focus(element)
+            except BackendError:
+                point = _element_point(element)
+                if point is None:
+                    raise
+                cx, cy = point
+                self.click(cx, cy, "left", 1)
+                return f"Focused {label} at {cx},{cy}."
             if data.get("focused") is True:
                 focused_label = str(data.get("element") or label)
                 return f"Focused {focused_label}."
-            bounds = _element_bounds(element)
-            if bounds is not None:
-                cx, cy = _center_of(bounds)
+            point = _element_point(element)
+            if point is not None:
+                cx, cy = point
                 self.click(cx, cy, "left", 1)
                 return f"Focused {label} at {cx},{cy}."
             _fail(f"Windows found {label} but refused to focus it.")
-        bounds = _element_bounds(element)
-        if bounds is None:
+        point = _element_point(element)
+        if point is None:
             _fail("That element has no name or bounds to focus.")
-        cx, cy = _center_of(bounds)
+        cx, cy = point
         self.click(cx, cy, "left", 1)
         return f"Focused {label} at {cx},{cy}."
 
@@ -927,22 +1343,33 @@ class WindowsBackend:
         chosen = str(button or "left").strip().lower()
         if chosen not in _BUTTONS:
             _fail(f"{chosen!r} is not one of left, right, middle.")
-        clicks = max(1, min(_MAX_CLICKS, _int_arg(count, "count")))
+        raw_count = _int_arg(count, "count")
+        if raw_count < 1:
+            _fail("Click count must be at least 1.")
+        clicks = min(_MAX_CLICKS, raw_count)
         label = _element_label(element)
         has_selector = bool(_clean_text(element.get("name"))) or element.get("index") is not None
         if chosen == "left" and has_selector:
             data: dict[str, Any] = {}
-            for _ in range(clicks):
-                data = _uia_click(element)
+            try:
+                for _ in range(clicks):
+                    data = _uia_click(element)
+            except BackendError:
+                point = _element_point(element)
+                if point is None:
+                    raise
+                cx, cy = point
+                self.click(cx, cy, chosen, clicks)
+                return f"Clicked {label} at {cx},{cy}."
             clicked = str(data.get("clicked") or label)
             how = str(data.get("how") or "click")
             if clicks > 1:
                 return f"Clicked {clicked} {clicks} times ({how})."
             return f"Clicked {clicked} ({how})."
-        bounds = _element_bounds(element)
-        if bounds is None:
+        point = _element_point(element)
+        if point is None:
             _fail(f"{label} has no bounds, so a {chosen} click cannot be sent.")
-        cx, cy = _center_of(bounds)
+        cx, cy = point
         self.click(cx, cy, chosen, clicks)
         return f"Clicked {label} at {cx},{cy}."
 

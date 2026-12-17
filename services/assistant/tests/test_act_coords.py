@@ -73,3 +73,31 @@ def test_invalid_or_missing_scaling_falls_back_to_identity(
     mapper = CoordinateMapper(capture_width, capture_height, bounds)
     assert mapper.map_point(25, 75) == (25, 75)
     assert mapper.map_rect(1, 2, 10, 20) == (1, 2, 10, 20)
+
+
+def test_map_rect_clamps_negative_extents_to_zero() -> None:
+    mapper = CoordinateMapper(
+        capture_width=100,
+        capture_height=100,
+        screen_bounds={"left": 10, "top": 20, "width": 100, "height": 100},
+    )
+    assert mapper.map_rect(50, 50, -10, -20) == (60, 70, 0, 0)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [float("nan"), float("inf"), float("-inf")],
+)
+def test_non_finite_values_fall_back_to_identity(bad: float) -> None:
+    capture_x = CoordinateMapper(
+        bad, 100, {"left": 0, "top": 0, "width": 100, "height": 100}
+    )
+    assert capture_x.map_point(25, 75) == (25, 75)
+    bad_left = CoordinateMapper(
+        100, 100, {"left": bad, "top": 0, "width": 100, "height": 100}
+    )
+    assert bad_left.map_point(25, 75) == (25, 75)
+    bad_width = CoordinateMapper(
+        100, 100, {"left": 0, "top": 0, "width": bad, "height": 100}
+    )
+    assert bad_width.map_point(25, 75) == (25, 75)

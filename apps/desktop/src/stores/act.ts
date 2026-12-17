@@ -346,6 +346,7 @@ export interface ActStore {
 
   configure: (config: { baseUrl: string; token?: string | null }) => void;
   refreshState: () => Promise<void>;
+  applyActState: (state: Partial<ActState>) => void;
   setMode: (mode: ActMode) => Promise<void>;
   runScript: (script: string, extra?: ActRunExtra) => Promise<void>;
   confirm: (approve: boolean) => Promise<void>;
@@ -451,6 +452,23 @@ export const useActStore = create<ActStore>((set, get) => {
       } catch (err) {
         set({ loading: false, error: errorMessage(err) });
       }
+    },
+
+    applyActState: (state) => {
+      if (!state || typeof state !== "object" || Array.isArray(state)) return;
+      const row = state as Record<string, unknown>;
+      set((prev) => {
+        const tasks = normalizeTasks(row.tasks);
+        const notes = stringArray(row.notes);
+        return {
+          mode: isActMode(row.mode) ? row.mode : prev.mode,
+          // A null/absent pending means the sidecar has nothing awaiting
+          // confirmation, so stale confirmations are cleared.
+          pending: normalizePending(row.pending),
+          tasks: tasks ?? prev.tasks,
+          notes: notes ?? prev.notes,
+        };
+      });
     },
 
     setMode: async (mode) => {

@@ -8,7 +8,7 @@ from typing import Any, cast
 
 import pytest
 
-from jarvis.orchestration.orchestrator import Orchestrator
+from jarvis.orchestration.orchestrator import Orchestrator, TurnRecord
 from jarvis.policy.engine import PolicyEngine
 from jarvis.tools.registry import ToolRegistry
 
@@ -96,3 +96,139 @@ def test_prompt_survives_missing_or_broken_user_data(monkeypatch: pytest.MonkeyP
     monkeypatch.setitem(sys.modules, "jarvis.userdata.store", broken)
     prompt = _orchestrator()._system_prompt("conversation", {})
     assert "User data context:" in prompt
+
+
+def test_prompt_authorizes_desktop_control_and_documents_voice_commands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_store(monkeypatch, _FakeStore())
+
+    prompt = _orchestrator()._system_prompt("conversation", {})
+
+    for phrase in (
+        "authorized desktop controller",
+        "Desktop actions are authorized",
+        "without asking for blanket permission",
+        "Benign desktop tools run directly",
+        "some Level 2 tools such as close_application show an approval card",
+        "Level 3 destructive tools (delete_path, move_path, rename_path, sleep_pc, "
+        "empty_recycle_bin, run_coding_agent) are denied by policy",
+        "never promise or pretend to run them",
+        "approval card",
+        "act confirmation pill",
+        "never self-confirm",
+        "Current act mode: drive.",
+        "take control",
+        "drive mode",
+        "guide mode",
+        "background mode",
+        "dry run",
+        "confirm",
+        "cancel",
+        "https://mail.google.com",
+        "Prefer concrete tools or 'act' over asking",
+    ):
+        assert phrase in prompt, phrase
+    assert "only destructive tools need an approval card" not in prompt
+    assert "destructive ones (delete, move, rename, clicking, sleep, coding agents)" not in prompt
+
+
+def test_prompt_includes_current_act_mode(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_store(monkeypatch, _FakeStore())
+    fake_service = types.SimpleNamespace(
+        state=lambda: {"mode": "guide", "pending": None, "tasks": [], "notes": []}
+    )
+    monkeypatch.setattr(
+        "jarvis.act.service.get_act_service", lambda: fake_service, raising=False
+    )
+
+    prompt = _orchestrator()._system_prompt("conversation", {})
+
+    assert "Current act mode: guide." in prompt
+
+
+def test_prompt_mentions_pending_action_for_voice_confirm(monkeypatch: pytest.MonkeyPatch) -> None:
+    _install_store(monkeypatch, _FakeStore())
+    fake_service = types.SimpleNamespace(
+        state=lambda: {
+            "mode": "drive",
+            "pending": {
+                "id": "p1",
+                "command_raw": 'delete "notes.txt"',
+                "reason": "destructive action",
+            },
+            "tasks": [],
+            "notes": [],
+        }
+    )
+    monkeypatch.setattr(
+        "jarvis.act.service.get_act_service", lambda: fake_service, raising=False
+    )
+
+    prompt = _orchestrator()._system_prompt("local_action", {})
+
+    assert "waiting for confirmation" in prompt
+    assert 'delete "notes.txt"' in prompt
+
+
+class _CatalogProbeLLM:
+    def __init__(self) -> None:
+        self.messages: list[dict[str, object]] = []
+
+    async def chat_structured(self, **kwargs: Any) -> dict[str, Any]:
+        self.messages = list(kwargs["messages"])
+        return {"tool_calls": [], "text": "Hello there."}
+
+
+@pytest.mark.asyncio
+async def test_tool_catalog_prompt_guides_desktop_control_and_act(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_store(monkeypatch, _FakeStore())
+    llm = _CatalogProbeLLM()
+    registry = ToolRegistry()
+    orch = Orchestrator(
+        ollama=cast(Any, llm), registry=registry, policy=PolicyEngine()
+    )
+    turn = TurnRecord(
+        request_id="r1",
+        conversation_id="c1",
+        user_input="take control of my pc",
+        category="local_action",
+    )
+    events = [
+        event
+        async for event in orch._run_loop(
+            user_input="take control of my pc",
+            category="local_action",
+            context={},
+            request_id="r1",
+            conversation_id="c1",
+            turn=turn,
+            model="m",
+        )
+    ]
+    assert events
+    catalog_message = "\n".join(
+        str(message.get("content", ""))
+        for message in llm.messages
+        if message.get("role") == "system"
+    )
+    for phrase in (
+        "authorized desktop controller",
+        "without asking for blanket permission",
+        "Benign desktop tools run directly",
+        "some Level 2 tools such as close_application show an approval card",
+        "Level 3 destructive tools",
+        "are denied by policy",
+        "never promise or pretend to run",
+        "act confirmation pill",
+        "never self-confirm",
+        "approval card",
+        "Use 'act' for multi-step mouse, keyboard, or app UI work",
+        "one command per line",
+        "drive mode by default",
+        "take control",
+        "confirm or cancel",
+    ):
+        assert phrase in catalog_message, phrase

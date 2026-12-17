@@ -122,7 +122,7 @@ class ActService:
             if env_mode in ACT_MODES:
                 self._mode = env_mode
             else:
-                self._mode = "dry_run"
+                self._mode = "drive"
         self.tasks: list[dict[str, Any]] = []
         self.notes: list[str] = []
         self._pending: PendingConfirmation | None = None
@@ -290,9 +290,8 @@ class ActService:
             outcome.data["status"] = str(task["status"])
 
     def _compute_ok(self, result: ActRunResult) -> None:
-        if result.pending is not None:
-            result.ok = True
-            return
+        # A pending step is not a failure, but it must not mask an earlier
+        # failed or blocked outcome in the same script.
         result.ok = not any(
             outcome.status in {"failed", "blocked"} for outcome in result.outcomes
         )
@@ -540,6 +539,7 @@ class ActService:
                     done=done_text,
                     telemetry=merged_telemetry,
                 )
+                self._compute_ok(result)
                 self._finish_telemetry(
                     result,
                     mode=resumed.mode,

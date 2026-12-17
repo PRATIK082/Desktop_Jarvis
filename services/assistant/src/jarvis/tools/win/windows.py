@@ -163,6 +163,9 @@ public class JarvisWindowApi
     [DllImport("user32.dll")]
     public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
 
+    [DllImport("user32.dll")]
+    public static extern bool SetProcessDPIAware();
+
     public static string TitleOf(IntPtr hWnd)
     {
         StringBuilder buffer = new StringBuilder(1024);
@@ -213,6 +216,9 @@ public class JarvisWindowApi
 }
 "@
 }
+# One DPI scale for the screen bounds, window rectangles and SetWindowPos calls:
+# without it, moving across monitors with different scaling lands off-target.
+try { [void][JarvisWindowApi]::SetProcessDPIAware() } catch { }
 """
 
 _PS_HELPERS = r"""
@@ -388,8 +394,14 @@ if ($action -eq 'maximize') {
     $expected = $before
     $applied = $true
 } else {
-    # A maximised window ignores SetWindowPos until it is restored first.
-    [void][JarvisWindowApi]::ShowWindow($handle, 9)
+    # A maximised or minimised window ignores SetWindowPos until it is restored
+    # first, and its stale rectangle is not a usable size for the new position.
+    if ([JarvisWindowApi]::IsZoomed($handle) -or [JarvisWindowApi]::IsIconic($handle)) {
+        [void][JarvisWindowApi]::ShowWindow($handle, 9)
+        Start-Sleep -Milliseconds 120
+        $before = Get-JarvisRect $handle
+        $work = Get-JarvisWorkArea $handle
+    }
     $halfWidth = [int][Math]::Floor($work.width / 2)
     $halfHeight = [int][Math]::Floor($work.height / 2)
     switch ($action) {
@@ -440,25 +452,33 @@ if ($action -eq 'maximize') {
             # without knowing its number, so pick the next one after the
             # monitor the window currently sits on.
             if ($monitorIndex -eq -2) {
-                $current = [System.Windows.Forms.Screen]::FromHandle($handle)
-                $currentIndex = 0
-                for ($i = 0; $i -lt $screens.Count; $i++) {
-                    if ($screens[$i].DeviceName -eq $current.DeviceName) {
-                        $currentIndex = $i
-                        break
+                if ($screens.Count -lt 2) {
+                    $monitorIndex = -1
+                    $error = 'no_other_monitor'
+                } else {
+                    $current = [System.Windows.Forms.Screen]::FromHandle($handle)
+                    $currentIndex = 0
+                    for ($i = 0; $i -lt $screens.Count; $i++) {
+                        if ($screens[$i].DeviceName -eq $current.DeviceName) {
+                            $currentIndex = $i
+                            break
+                        }
                     }
+                    $monitorIndex = ($currentIndex + 1) % $screens.Count
                 }
-                $monitorIndex = ($currentIndex + 1) % $screens.Count
             }
-            if ($monitorIndex -lt 0 -or $monitorIndex -ge $screens.Count) {
+            if ($error -eq '' -and ($monitorIndex -lt 0 -or $monitorIndex -ge $screens.Count)) {
                 $error = 'monitor_out_of_range'
-            } else {
+            }
+            if ($error -eq '') {
                 $area = $screens[$monitorIndex].WorkingArea
+                # Keep the whole window on the target screen: a window that was
+                # large on a bigger monitor would otherwise hang off the edge.
                 $expected = [ordered]@{
                     x = $area.X
                     y = $area.Y
-                    width = $before.width
-                    height = $before.height
+                    width = [int][Math]::Min([int]$before.width, [int]$area.Width)
+                    height = [int][Math]::Min([int]$before.height, [int]$area.Height)
                 }
             }
         }
@@ -515,13 +535,17 @@ foreach ($handle in [JarvisWindowApi]::VisibleWindows()) {
     } catch {
         $processName = ''
     }
-    $screen = [System.Windows.Forms.Screen]::FromHandle($handle)
     $monitorIndex = -1
-    for ($i = 0; $i -lt $screens.Count; $i++) {
-        if ($screens[$i].DeviceName -eq $screen.DeviceName) {
-            $monitorIndex = $i
-            break
+    try {
+        $screen = [System.Windows.Forms.Screen]::FromHandle($handle)
+        for ($i = 0; $i -lt $screens.Count; $i++) {
+            if ($screens[$i].DeviceName -eq $screen.DeviceName) {
+                $monitorIndex = $i
+                break
+            }
         }
+    } catch {
+        $monitorIndex = -1
     }
     $rect = Get-JarvisRect $handle
     $windows += [ordered]@{
@@ -651,6 +675,9 @@ def _verified_from_state(action: str, data: dict[str, Any], matched: bool) -> bo
         return bool(data.get("maximized"))
     if action == "minimize":
         return bool(data.get("minimized"))
+    # Restore needs both state flags present: a truncated reply must not pass.
+    if "minimized" not in data or "maximized" not in data:
+        return False
     return not bool(data.get("minimized")) and not bool(data.get("maximized"))
 
 
@@ -803,8 +830,10 @@ class ArrangeWindow(Tool):
         before = _read_rect(data.get("before"))
         expected = _read_rect(data.get("expected"))
         after = _read_rect(data.get("after"))
-        matched = _rects_match(expected, after)
-        result = {
+        matched = _rects_match(expected, after) if action in _POSITION_ACTIONS else False
+        error_code = str(data.get("error") or "").strip()
+        resolved_monitor = _as_int(data.get("monitor"), monitor)
+        result: dict[str, Any] = {
             "title": label,
             "window_title": str(data.get("title") or label),
             "action": action,
@@ -813,18 +842,42 @@ class ArrangeWindow(Tool):
             "expected": expected,
             "after": after,
             "matched": matched,
+            "applied": bool(data.get("applied")),
+            "error": error_code,
         }
+        if action == "monitor":
+            result["resolved_monitor"] = resolved_monitor
         if process:
             result["process"] = process
         if monitor_from is not None:
             result["monitor_from"] = monitor_from
 
-        if data.get("error") == "monitor_out_of_range":
+        if error_code == "monitor_out_of_range":
+            monitor_count = _as_int(data.get("monitor_count"), 0)
+            detail = f" (this PC has {monitor_count})" if monitor_count > 0 else ""
             return ToolResult(
                 tool_id=self.definition.id,
                 ok=False,
                 error_code="monitor_not_found",
-                message=f"There is no monitor {monitor}.",
+                message=f"There is no monitor {monitor}{detail}.",
+                result=result,
+                verdict="failed",
+            )
+        if error_code == "no_other_monitor":
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="monitor_not_found",
+                message="There is only one monitor, so there is no other screen to move it to.",
+                result=result,
+                verdict="failed",
+            )
+        if error_code:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="window_action_failed",
+                message=f"Windows could not {action} that window ({error_code}).",
                 result=result,
                 verdict="failed",
             )

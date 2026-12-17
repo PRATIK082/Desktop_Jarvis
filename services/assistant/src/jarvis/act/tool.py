@@ -17,7 +17,8 @@ _DESCRIPTION = (
     "step, label, clear), and task add/done/activate/list. Use #N to refer to an element "
     "from the current accessibility list, and quote text arguments. In dry-run nothing "
     "executes; in background pointer movement is blocked; guide draws annotations only; "
-    "drive executes for real."
+    "drive executes for real. Drive is the default mode; risky commands pause for user "
+    "confirmation."
 )
 
 _SCRIPT_DESCRIPTION = (
@@ -25,6 +26,9 @@ _SCRIPT_DESCRIPTION = (
     "and lines starting with # are ignored. Quote text arguments with double quotes."
 )
 _ELEMENT_HINT = re.compile(r"#\d+|^\s*find\b", re.IGNORECASE | re.MULTILINE)
+_SENSITIVE_VERB_HINT = re.compile(
+    r"^\s*(?:type|inspect|copy)\b", re.IGNORECASE | re.MULTILINE
+)
 
 
 def _summary_message(result: ActRunResult) -> tuple[ToolVerdict, str, bool]:  # noqa: PLR0912
@@ -131,9 +135,10 @@ class ActTool(Tool):
         # bypass the SafetyGate.
         try:
             service = act_service.get_act_service()
-            elements = (
-                service.elements_snapshot() if _ELEMENT_HINT.search(script) else None
+            needs_elements = bool(
+                _ELEMENT_HINT.search(script) or _SENSITIVE_VERB_HINT.search(script)
             )
+            elements = service.elements_snapshot() if needs_elements else None
             result = service.run_script(script, elements=elements)
         except Exception as exc:  # noqa: BLE001 - convert unexpected failures to a result
             return ToolResult(

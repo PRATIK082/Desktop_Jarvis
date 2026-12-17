@@ -807,8 +807,26 @@ _APP_POLL_S = 0.25
 _CLOSE_VERIFY_WAIT_S = 2.0
 _APP_NAME_UNSAFE = re.compile(r"[\x00-\x1f\x7f&|<>^%`;\"'$(){}\[\]\\/]")
 _APP_TARGET_UNSAFE = re.compile(r"[\x00-\x1f\x7f&|<>^%`;\"$\r\n]")
-_SHELL_URI = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):(?![\\/])")
+# A URI scheme needs at least two characters: a single letter before a colon
+# is a Windows drive (C:\, C:, C:/), never a scheme.
+_SHELL_URI = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]+):(?![\\/])")
+_URI_SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]+):(.*)$", re.DOTALL)
 _URI_SCHEME_CHECK = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):(?://|(?![\\/]))")
+_WINDOWS_DRIVE_ROOT = re.compile(r"^([A-Za-z]):[\\/]*$")
+_WINDOWS_DRIVE_PATH = re.compile(r"^([A-Za-z]):[\\/](.*)$", re.DOTALL)
+_UNC_PATH = re.compile(r"^\\\\[^\\/]+[\\/][^\\/]+")
+_RELATIVE_PATH = re.compile(r"^(?:\.{1,2}[\\/]|~[\\/])")
+_DRIVE_PHRASE = re.compile(
+    r"^(?:(?:the|my|a)\s+)?(?:"
+    r"([A-Za-z])\s*:?\s+drive"
+    r"|drive\s+([A-Za-z])"
+    r"|local\s+disk\s*\(?\s*([A-Za-z])\s*:?\s*\)?"
+    r")$",
+    re.IGNORECASE,
+)
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_URL_UNSAFE = re.compile(r"[\x00-\x1f\x7f\s<>\"`]")
+_URI_UNSAFE = re.compile(r"[\x00-\x1f\x7f\s<>\"`]")
 _UNSAFE_APP_URI_SCHEMES = frozenset(
     {"javascript", "data", "vbscript", "jscript", "file", "shell", "ms-msdt"}
 )
@@ -873,6 +891,150 @@ def _clean_app_target(raw: str) -> str:
     return target
 
 
+@dataclass(frozen=True)
+class _LaunchTarget:
+    """A validated classification of what an open/launch request points at."""
+
+    kind: Literal["url", "path", "uri", "app"]
+    value: str
+
+
+def _normalize_drive_target(raw: str) -> str | None:
+    """Turn 'C drive', 'drive C', 'C:', 'C:/', 'C:\\' into 'C:\\'."""
+    text = raw.strip()
+    phrase = _DRIVE_PHRASE.match(text)
+    if phrase is not None:
+        letter = next((group for group in phrase.groups() if group), "")
+        if letter:
+            return letter.upper() + ":\\"
+    root = _WINDOWS_DRIVE_ROOT.match(text)
+    if root is not None:
+        return root.group(1).upper() + ":\\"
+    return None
+
+
+def _normalize_launch_path(raw: str) -> str:
+    """Normalize Windows separators and expand a leading tilde for paths."""
+    text = raw.strip()
+    drive_path = _WINDOWS_DRIVE_PATH.match(text)
+    if drive_path is not None:
+        letter = drive_path.group(1).upper()
+        tail = drive_path.group(2).replace("/", "\\")
+        return f"{letter}:\\{tail}"
+    if text.startswith("~"):
+        return os.path.expanduser(text)
+    return text
+
+
+def _clean_launch_path(raw: str) -> str:
+    """Validate a file/folder/drive path; it is passed as one argv value."""
+    path = raw.strip()
+    if not path:
+        message = "a path is required"
+        raise ValueError(message)
+    if len(path) > _APP_TARGET_MAX:
+        message = f"path must be at most {_APP_TARGET_MAX} characters"
+        raise ValueError(message)
+    if _APP_TARGET_UNSAFE.search(path):
+        message = "path contains unsupported characters"
+        raise ValueError(message)
+    return path
+
+
+def _clean_launch_url(raw: str) -> str:
+    """Validate an http(s) URL for the default browser."""
+    url = raw.strip()
+    if not url:
+        message = "a web address is required"
+        raise ValueError(message)
+    if len(url) > _APP_TARGET_MAX:
+        message = f"web address must be at most {_APP_TARGET_MAX} characters"
+        raise ValueError(message)
+    if _URL_UNSAFE.search(url):
+        message = "web address contains unsupported characters"
+        raise ValueError(message)
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
+        message = "a full web address starting with http:// or https:// is required"
+        raise ValueError(message)
+    return url
+
+
+def _clean_launch_uri(raw: str) -> str:
+    """Validate a Windows shell/registered URI such as ms-settings:."""
+    uri = raw.strip()
+    if not uri:
+        message = "a link is required"
+        raise ValueError(message)
+    if len(uri) > _APP_TARGET_MAX:
+        message = f"link must be at most {_APP_TARGET_MAX} characters"
+        raise ValueError(message)
+    if _URI_UNSAFE.search(uri):
+        message = "link contains unsupported characters"
+        raise ValueError(message)
+    match = _URI_SCHEME_CHECK.match(uri) or _URI_SCHEME.match(uri)
+    if match is not None and match.group(1).lower() in _UNSAFE_APP_URI_SCHEMES:
+        scheme = match.group(1)
+        message = f"application target scheme {scheme!r} is not allowed"
+        raise ValueError(message)
+    return uri
+
+
+def _classify_launch_target(raw: str) -> _LaunchTarget:
+    """Classify a spoken/typed target before any launch attempt.
+
+    The classification itself is pure and deterministic; target-specific
+    safety rules are applied by :func:`_validate_launch_target` so callers can
+    return the right error code (invalid arguments vs refused target).
+    """
+    text = raw.strip()
+    if not text:
+        message = "an application name is required"
+        raise ValueError(message)
+    if len(text) > _APP_TARGET_MAX:
+        message = f"target must be at most {_APP_TARGET_MAX} characters"
+        raise ValueError(message)
+    if _CONTROL_CHARS.search(text):
+        message = "target contains unsupported control characters"
+        raise ValueError(message)
+    drive_target = _normalize_drive_target(text)
+    if drive_target is not None:
+        return _LaunchTarget("path", drive_target)
+    scheme = _URI_SCHEME.match(text)
+    if scheme is not None:
+        name = scheme.group(1).lower()
+        if name in {"http", "https"}:
+            return _LaunchTarget("url", text)
+        return _LaunchTarget("uri", text)
+    if (
+        _WINDOWS_DRIVE_PATH.match(text)
+        or _UNC_PATH.match(text)
+        or text.startswith("/")
+        or _RELATIVE_PATH.match(text)
+    ):
+        return _LaunchTarget("path", _normalize_launch_path(text))
+    return _LaunchTarget("app", text)
+
+
+def _validate_launch_target(target: _LaunchTarget) -> str:
+    """Apply target-kind safety rules and return the launch-ready value."""
+    if target.kind == "url":
+        return _clean_launch_url(target.value)
+    if target.kind == "path":
+        return _clean_launch_path(target.value)
+    if target.kind == "uri":
+        return _clean_launch_uri(target.value)
+    return _clean_app_name(target.value)
+
+
+def _launch_url_hostname(url: str) -> str:
+    """Lower-case host of a URL, or '' when it cannot be parsed."""
+    try:
+        return (urllib.parse.urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
 def _get_user_data_store() -> Any | None:
     """Return the shared user-data store, or None when unavailable."""
     try:
@@ -908,7 +1070,12 @@ def _resolve_user_app(name: str) -> dict[str, str] | None:
 
 
 def _match_installed_app(name: str) -> dict[str, Any] | None:
-    """Resolve a name against the live installed-app catalog (Windows only)."""
+    """Resolve a name against the live installed-app catalog (Windows only).
+
+    A failed catalog scan is reported as ``scan_failed`` instead of being
+    disguised as "not found": the caller still tries PATH first, then gives the
+    user an honest reason rather than claiming the app is not installed.
+    """
     if not _IS_WINDOWS:
         return None
     try:
@@ -916,8 +1083,8 @@ def _match_installed_app(name: str) -> dict[str, Any] | None:
 
         catalog, _cached = win_apps._load_catalog()  # noqa: SLF001
         match = win_apps._resolve_app(name, catalog)  # noqa: SLF001
-    except Exception:  # noqa: BLE001 - catalog scan is best-effort
-        return None
+    except Exception as exc:  # noqa: BLE001 - catalog scan is best-effort
+        return {"status": "scan_failed", "detail": str(exc), "candidates": []}
     if match.app is not None:
         app = match.app
         return {
@@ -971,6 +1138,29 @@ def _resolve_executable(name: str) -> str | None:
         return found
     if _IS_WINDOWS and "." not in os.path.basename(name):
         return shutil.which(name + ".exe")
+    return None
+
+
+def _executable_command(executable: str) -> list[str]:
+    """Build a safe argv list for a resolved executable.
+
+    ``.cmd``/``.bat`` shims need the fixed command host; every other program
+    is started directly as a single-element argv, never through a shell.
+    """
+    if executable.lower().endswith((".cmd", ".bat")):
+        return [_COMSPEC, "/c", executable]
+    return [executable]
+
+
+def _powershell_failure_detail(completed: subprocess.CompletedProcess[str]) -> str | None:
+    """Return failure detail for a PowerShell launch, or None on success."""
+    stderr = (completed.stderr or "").strip()
+    stdout = (completed.stdout or "").strip()
+    if completed.returncode != 0:
+        detail = stderr or stdout or "no detail"
+        return detail[:300]
+    if stderr:
+        return stderr[:300]
     return None
 
 
@@ -1126,10 +1316,12 @@ def _pid_running(pid: int) -> bool:
 class OpenApplication(Tool):
     """Level 1: launch a resolved application, executable or shell target."""
 
-    def execute(self, args: dict[str, Any]) -> ToolResult:  # noqa: PLR0911 - explicit branches
+    def execute(  # noqa: PLR0911, PLR0912 - explicit branches
+        self, args: dict[str, Any]
+    ) -> ToolResult:
         raw = str(args.get("name", ""))
         try:
-            name = _clean_app_name(raw)
+            classified = _classify_launch_target(raw)
         except ValueError as exc:
             return ToolResult(
                 tool_id=self.definition.id,
@@ -1138,6 +1330,23 @@ class OpenApplication(Tool):
                 message=str(exc),
                 verdict="failed",
             )
+        entry = _resolve_user_app(raw.strip()) if classified.kind == "app" else None
+        if entry is None:
+            try:
+                validated = _validate_launch_target(classified)
+            except ValueError as exc:
+                error_code = "invalid_arguments" if classified.kind == "app" else "invalid_target"
+                return ToolResult(
+                    tool_id=self.definition.id,
+                    ok=False,
+                    error_code=error_code,
+                    message=str(exc),
+                    verdict="failed",
+                )
+        else:
+            # A saved alias may contain punctuation an app name cannot; the
+            # alias itself is authoritative and its target is validated below.
+            validated = raw.strip()
         if not _IS_WINDOWS:
             return ToolResult(
                 tool_id=self.definition.id,
@@ -1146,17 +1355,27 @@ class OpenApplication(Tool):
                 message="application launch is currently Windows-only",
                 verdict="failed",
             )
+        name = validated if classified.kind == "app" else raw.strip()
+        if entry is None and classified.kind != "app":
+            entry = _resolve_user_app(raw.strip())
         # 1. User-data alias or explicit target saved by the user.
-        entry = _resolve_user_app(name)
         if entry is not None:
             try:
                 target = _clean_app_target(entry["target"])
             except ValueError as exc:
                 return self._fail("invalid_target", str(exc), {"name": entry["name"]})
             return self._launch_user_target(name, entry["name"], target)
-        # 2. Installed-app catalog (Start Menu shortcuts + Store apps).
+        # 2. Direct targets: web URLs, folder/file/drive paths and shell URIs.
+        if classified.kind == "url":
+            return self._launch_direct_url(name, validated)
+        if classified.kind in {"path", "uri"}:
+            return self._launch_direct_shell(
+                name, validated, validated, kind=classified.kind
+            )
+        # 3. Installed-app catalog (Start Menu shortcuts + Store apps).
         catalog_match = _match_installed_app(name)
         candidates: list[str] = []
+        catalog_error = ""
         if catalog_match is not None:
             status = catalog_match.get("status")
             if status == "found":
@@ -1179,10 +1398,23 @@ class OpenApplication(Tool):
                     ),
                     verdict="ask",
                 )
-        # 3. Executable on PATH (fixed argv, never a shell).
+            if status == "scan_failed":
+                catalog_error = str(
+                    catalog_match.get("detail") or catalog_match.get("message") or ""
+                )
+        # 4. Executable on PATH (fixed argv, never a shell).
         executable = _resolve_executable(name)
         if executable is not None:
             return self._launch_executable(name, name, executable)
+        if catalog_error:
+            return self._fail(
+                "app_scan_failed",
+                (
+                    f"I could not read the installed-app list to find {name}: {catalog_error}. "
+                    "You can also give me the full path to the app."
+                ),
+                {"query": name, "candidates": candidates},
+            )
         message = f"application not found: {name}"
         if candidates:
             message = (
@@ -1213,6 +1445,84 @@ class OpenApplication(Tool):
             verdict="failed",
         )
 
+    def _launch_direct_url(self, query: str, url: str) -> ToolResult:
+        """Open an http(s) URL in the user's default browser."""
+        opened = False
+        detail = ""
+        try:
+            opened = bool(webbrowser.open(url, new=2))
+        except (OSError, webbrowser.Error) as exc:
+            detail = str(exc)
+        if not opened:
+            # Second chance through the Windows shell: webbrowser can report
+            # False when it cannot pick a registered browser itself.
+            try:
+                _launch_with_shell(url)
+                opened = True
+            except OSError as exc:
+                detail = str(exc)
+        if not opened:
+            reason = f": {detail}" if detail else ""
+            return self._fail(
+                "open_failed",
+                f"The default browser did not accept {url}{reason}.",
+                {"query": query, "url": url, "opened": False},
+            )
+        hostname = _launch_url_hostname(url)
+        display = hostname.removeprefix("www.") or url
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={
+                "name": url,
+                "query": query,
+                "url": url,
+                "hostname": hostname,
+                "opened": True,
+                "launched": True,
+            },
+            message=f"Opened {display} in the default browser.",
+            verdict="done",
+        )
+
+    def _launch_direct_shell(
+        self, query: str, label: str, target: str, *, kind: str
+    ) -> ToolResult:
+        """Open a folder/file/drive path or registered shell URI via the shell."""
+        try:
+            _launch_with_shell(target)
+        except OSError as exc:
+            missing = isinstance(exc, FileNotFoundError) or getattr(exc, "winerror", None) in {
+                2,
+                3,
+            }
+            if missing:
+                return self._fail(
+                    "path_not_found",
+                    f"I could not find {label}.",
+                    {"name": label, "query": query, "target": target, "launched": False},
+                )
+            return self._fail(
+                "launch_failed",
+                f"Windows could not open {label}: {exc}",
+                {"name": label, "query": query, "target": target, "launched": False},
+            )
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={
+                "name": label,
+                "query": query,
+                "target": target,
+                "kind": kind,
+                "launched": True,
+                "accepted": True,
+                "verified": False,
+            },
+            message=f"Opened {label}.",
+            verdict="done",
+        )
+
     def _launch_catalog_app(
         self, *, query: str, label: str, target: str, source: str
     ) -> ToolResult:
@@ -1239,11 +1549,11 @@ class OpenApplication(Tool):
             "source": source,
             "launched": True,
         }
-        if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout).strip()[:300]
+        failure = _powershell_failure_detail(completed)
+        if failure is not None:
             return self._fail(
                 "launch_failed",
-                f"Windows refused to start {label}: {detail or 'no detail'}",
+                f"Windows refused to start {label}: {failure}",
                 {**base, "launched": False},
             )
         process = (
@@ -1252,6 +1562,15 @@ class OpenApplication(Tool):
             else None
         )
         if process is None:
+            window = self._verified_window(win_apps, before, label, target)
+            if window is not None:
+                return ToolResult(
+                    tool_id=self.definition.id,
+                    ok=True,
+                    result={**base, "window": window, "verified": True},
+                    message=f"{label} launched and verified open",
+                    verdict="done",
+                )
             return ToolResult(
                 tool_id=self.definition.id,
                 ok=True,
@@ -1267,12 +1586,27 @@ class OpenApplication(Tool):
             verdict="done",
         )
 
+    @staticmethod
+    def _verified_window(win_apps: Any, before: Any, label: str, target: str) -> str | None:
+        """Window-title fallback, only when real PIDs were observed (hermetic)."""
+        pids = getattr(before, "pids", None)
+        if not isinstance(pids, dict) or not pids:
+            return None
+        finder = getattr(win_apps, "_find_app_window", None)
+        if not callable(finder):
+            return None
+        try:
+            found = finder(label, target)
+        except Exception:  # noqa: BLE001 - window probing is best-effort
+            return None
+        return str(found) if found else None
+
     def _launch_executable(
         self, query: str, label: str, executable: str, *, target: str | None = None
     ) -> ToolResult:
         try:
             proc = subprocess.Popen(  # noqa: S603 - resolved executable, fixed argv
-                [executable],
+                _executable_command(executable),
                 creationflags=_NO_WINDOW,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
@@ -1314,9 +1648,17 @@ class OpenApplication(Tool):
     def _launch_user_target(  # noqa: PLR0911 - explicit target kinds
         self, query: str, label: str, target: str
     ) -> ToolResult:
+        scheme_match = _URI_SCHEME.match(target)
+        if scheme_match is not None and scheme_match.group(1).lower() in {"http", "https"}:
+            return self._launch_direct_url(query, target)
         if _SHELL_URI.match(target):
             return self._launch_shell_target(query, label, target, accept_only=True)
+        drive_target = _normalize_drive_target(target)
+        if drive_target is not None:
+            return self._launch_direct_shell(query, label, drive_target, kind="path")
         if os.path.exists(target):
+            if os.path.isdir(target):
+                return self._launch_direct_shell(query, label, target, kind="path")
             return self._launch_shell_target(query, label, target, accept_only=False)
         executable = _resolve_executable(target)
         if executable is not None:
@@ -1344,11 +1686,11 @@ class OpenApplication(Tool):
             "target": target,
             "launched": True,
         }
-        if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout).strip()[:300]
+        failure = _powershell_failure_detail(completed)
+        if failure is not None:
             return self._fail(
                 "launch_failed",
-                f"Windows refused to start {label}: {detail or 'no detail'}",
+                f"Windows refused to start {label}: {failure}",
                 {**base, "launched": False},
             )
         process = _await_new_process(before, _APP_WAIT_S)
@@ -2890,9 +3232,10 @@ def build_default_registry() -> ToolRegistry:  # noqa: PLR0915 - explicit regist
         OpenApplication,
         id="open_application",
         description=(
-            "Open an application, executable or shell target by name. Resolves "
-            "aliases from the user's saved apps, then installed apps on this PC, "
-            "then executables on PATH; shell metacharacters are rejected."
+            "Open an application, executable, folder/drive path ('C:\\', 'C:/', 'C:', "
+            "'C drive'), shell URI ('ms-settings:'), or http(s) URL. Resolves aliases "
+            "from the user's saved apps, then installed apps on this PC (Start Menu and "
+            "Store), then executables on PATH; shell metacharacters are rejected."
         ),
         input_schema={
             "type": "object",
@@ -2901,8 +3244,8 @@ def build_default_registry() -> ToolRegistry:  # noqa: PLR0915 - explicit regist
                     "type": "string",
                     "maxLength": _APP_NAME_MAX,
                     "description": (
-                        "Application name or alias as the user said it, or a saved "
-                        "user-data app entry name"
+                        "Application name or alias, folder/drive path, shell URI or "
+                        "web URL as the user said it"
                     ),
                 }
             },

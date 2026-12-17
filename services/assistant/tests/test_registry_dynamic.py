@@ -120,6 +120,40 @@ def test_open_application_accepts_user_data_shell_uri(monkeypatch: pytest.Monkey
     assert result.result["verified"] is False
 
 
+def test_open_application_alias_with_punctuation_name_still_resolves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reg, "_IS_WINDOWS", True)
+    monkeypatch.setattr(
+        reg,
+        "_resolve_user_app",
+        lambda name: {
+            "name": "My Editor (Work)",
+            "target": "editor.exe",
+            "source": "user_data",
+        }
+        if name == "My Editor (Work)"
+        else None,
+    )
+    monkeypatch.setattr(reg, "_resolve_executable", lambda target: r"C:\Apps\editor.exe")
+    launched: list[list[str]] = []
+
+    def fake_popen(argv: list[str], **_kwargs: Any) -> Any:
+        launched.append(argv)
+        return SimpleNamespace(pid=55, poll=lambda: None)
+
+    monkeypatch.setattr(reg.subprocess, "Popen", fake_popen)
+
+    result = build_default_registry().execute(
+        "open_application", {"name": "My Editor (Work)"}
+    )
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["name"] == "My Editor (Work)"
+    assert launched == [[r"C:\Apps\editor.exe"]]
+
+
 def test_open_application_uses_installed_catalog_and_verifies(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -304,6 +338,197 @@ def test_open_application_user_target_without_new_process_is_unverified(
     assert result.ok is True
     assert result.verdict == "unverified"
     assert result.result["launched"] is True
+
+
+# ── OpenApplication: direct drives, paths, URLs, URIs, PATH fallback ────
+
+
+@pytest.mark.parametrize(
+    ("spoken", "expected"),
+    [
+        ("C:\\", "C:\\"),
+        ("C:/", "C:\\"),
+        ("C:", "C:\\"),
+        ("C drive", "C:\\"),
+        ("c drive", "C:\\"),
+        ("drive C", "C:\\"),
+        ("the C drive", "C:\\"),
+        (r"C:\Users\Me", r"C:\Users\Me"),
+        ("C:/Users/Me", r"C:\Users\Me"),
+    ],
+)
+def test_open_application_opens_drive_and_folder_paths(
+    monkeypatch: pytest.MonkeyPatch, spoken: str, expected: str
+) -> None:
+    monkeypatch.setattr(reg, "_IS_WINDOWS", True)
+    monkeypatch.setattr(reg, "_resolve_user_app", lambda name: None)
+    launched: list[str] = []
+    monkeypatch.setattr(reg, "_launch_with_shell", launched.append)
+
+    result = build_default_registry().execute("open_application", {"name": spoken})
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["target"] == expected
+    assert result.result["launched"] is True
+    assert result.result["verified"] is False
+    assert result.message == f"Opened {expected}."
+    assert launched == [expected]
+
+
+def test_open_application_opens_url_in_default_browser(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reg, "_IS_WINDOWS", True)
+    monkeypatch.setattr(reg, "_resolve_user_app", lambda name: None)
+    opened: list[tuple[str, int]] = []
+
+    def fake_open(url: str, new: int = 0) -> bool:
+        opened.append((url, new))
+        return True
+
+    monkeypatch.setattr(reg.webbrowser, "open", fake_open)
+    url = "https://example.com/search?q=jarvis&lang=en"
+
+    result = build_default_registry().execute("open_application", {"name": url})
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["url"] == url
+    assert result.result["hostname"] == "example.com"
+    assert result.result["opened"] is True
+    assert result.message == "Opened example.com in the default browser."
+    assert opened == [(url, 2)]
+
+
+def test_open_application_url_falls_back_to_shell_when_browser_returns_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reg, "_IS_WINDOWS", True)
+    monkeypatch.setattr(reg, "_resolve_user_app", lambda name: None)
+    monkeypatch.setattr(reg.webbrowser, "open", lambda *a, **k: False)
+    launched: list[str] = []
+    monkeypatch.setattr(reg, "_launch_with_shell", launched.append)
+
+    result = build_default_registry().execute(
+        "open_application", {"name": "https://example.com"}
+    )
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert launched == ["https://example.com"]
+
+
+def test_open_application_opens_direct_shell_uri(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reg, "_IS_WINDOWS", True)
+    monkeypatch.setattr(reg, "_resolve_user_app", lambda name: None)
+    launched: list[str] = []
+    monkeypatch.setattr(reg, "_launch_with_shell", launched.append)
+
+    result = build_default_registry().execute(
+        "open_application", {"name": "ms-settings:"}
+    )
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["target"] == "ms-settings:"
+    assert result.result["kind"] == "uri"
+    assert result.message == "Opened ms-settings:."
+    assert launched == ["ms-settings:"]
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["javascript:alert(1)", "file:///C:/Windows/System32/cmd.exe", "shell:startup"],
+)
+def test_open_application_rejects_dangerous_direct_schemes(
+    monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    monkeypatch.setattr(reg, "_IS_WINDOWS", True)
+    monkeypatch.setattr(reg, "_resolve_user_app", lambda name: None)
+    launched: list[Any] = []
+    monkeypatch.setattr(reg, "_launch_with_shell", launched.append)
+
+    result = build_default_registry().execute("open_application", {"name": target})
+
+    assert result.ok is False
+    assert result.error_code == "invalid_target"
+    assert result.verdict == "failed"
+    assert launched == []
+
+
+def test_open_application_missing_path_fails_friendly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reg, "_IS_WINDOWS", True)
+    monkeypatch.setattr(reg, "_resolve_user_app", lambda name: None)
+
+    def missing(path: str) -> None:
+        raise FileNotFoundError(path)
+
+    monkeypatch.setattr(reg, "_launch_with_shell", missing)
+
+    result = build_default_registry().execute(
+        "open_application", {"name": r"C:\DoesNotExist"}
+    )
+
+    assert result.ok is False
+    assert result.error_code == "path_not_found"
+    assert result.verdict == "failed"
+    assert "could not find" in (result.message or "").lower()
+
+
+def test_open_application_falls_back_to_path_executable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reg, "_IS_WINDOWS", True)
+    monkeypatch.setattr(reg, "_resolve_user_app", lambda name: None)
+    monkeypatch.setattr(
+        reg,
+        "_match_installed_app",
+        lambda name: {"status": "not_found", "candidates": []},
+    )
+    monkeypatch.setattr(
+        reg, "_resolve_executable", lambda name: r"C:\Tools\mytool.exe"
+    )
+    launched: list[list[str]] = []
+    expected_pid = 99
+
+    def fake_popen(argv: list[str], **_kwargs: Any) -> Any:
+        launched.append(argv)
+        return SimpleNamespace(pid=expected_pid, poll=lambda: None)
+
+    monkeypatch.setattr(reg.subprocess, "Popen", fake_popen)
+
+    result = build_default_registry().execute("open_application", {"name": "mytool"})
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["executable"] == r"C:\Tools\mytool.exe"
+    assert result.result["pid"] == expected_pid
+    assert launched == [[r"C:\Tools\mytool.exe"]]
+
+
+def test_open_application_catalog_scan_error_is_friendly_and_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(reg, "_IS_WINDOWS", True)
+    monkeypatch.setattr(reg, "_resolve_user_app", lambda name: None)
+    monkeypatch.setattr(
+        reg,
+        "_match_installed_app",
+        lambda name: {"status": "scan_failed", "detail": "PowerShell missing"},
+    )
+    monkeypatch.setattr(reg, "_resolve_executable", lambda name: None)
+
+    result = build_default_registry().execute("open_application", {"name": "Figma"})
+
+    assert result.ok is False
+    assert result.error_code == "app_scan_failed"
+    assert result.verdict == "failed"
+    assert "PowerShell missing" in (result.message or "")
 
 
 # ── CloseApplication: dynamic matching & safety guard ────────────────────

@@ -171,6 +171,20 @@ class SessionEvent:
     conversation_id: str | None = None
 
 
+@dataclass
+class ActStateEvent:
+    """Snapshot of the desktop-control (act) service state for the UI."""
+
+    type: Literal["act_state"] = "act_state"
+    mode: str = "drive"
+    pending: dict[str, Any] | None = None
+    tasks: list[dict[str, Any]] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    timestamp: str = field(default_factory=_now)
+    request_id: str = ""
+    conversation_id: str = ""
+
+
 # Union type for type checking.
 AssistantEvent = (
     StateTransitionEvent
@@ -184,6 +198,7 @@ AssistantEvent = (
     | StreamChunkEvent
     | ModelStatusEvent
     | SessionEvent
+    | ActStateEvent
 )
 
 

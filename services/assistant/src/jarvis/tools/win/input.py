@@ -48,15 +48,20 @@ _BUTTONS = frozenset({"left", "right", "middle"})
 # Rejection codes shared by the Python gate and the script's own gate.
 _CODE_UNSUPPORTED_KEY = "unsupported_key"
 _CODE_INVALID_COMBINATION = "invalid_combination"
+_CODE_CONFIRMATION_REQUIRED = "confirmation_required"
 
 # Modifier aliases a person actually says out loud.
 _MODIFIERS: dict[str, str] = {
     "ctrl": "Ctrl",
     "control": "Ctrl",
+    "ctl": "Ctrl",
     "alt": "Alt",
+    "option": "Alt",
     "shift": "Shift",
     "win": "Win",
     "windows": "Win",
+    "meta": "Win",
+    "cmd": "Win",
 }
 
 # Named keys. This is the whole allowlist: anything absent is refused.
@@ -71,20 +76,40 @@ _NAMED_KEYS: dict[str, str] = {
     "delete": "Delete",
     "del": "Delete",
     "insert": "Insert",
+    "ins": "Insert",
     "home": "Home",
     "end": "End",
     "pageup": "PageUp",
     "page up": "PageUp",
+    "page_up": "PageUp",
     "pagedown": "PageDown",
     "page down": "PageDown",
+    "page_down": "PageDown",
     "up": "Up",
+    "arrowup": "Up",
     "down": "Down",
+    "arrowdown": "Down",
     "left": "Left",
+    "arrowleft": "Left",
     "right": "Right",
+    "arrowright": "Right",
     "printscreen": "PrintScreen",
+    "print_screen": "PrintScreen",
     "capslock": "CapsLock",
+    "caps_lock": "CapsLock",
     "numlock": "NumLock",
+    "num_lock": "NumLock",
+    "scrolllock": "ScrollLock",
+    "scroll_lock": "ScrollLock",
+    "pause": "Pause",
+    "menu": "Menu",
+    "apps": "Menu",
 }
+
+# Extra limits for the pointer/keyboard helper bridges.
+_MAX_SCROLL_NOTCHES = 20
+_MAX_DRAG_STEPS = 40
+_MAX_TYPE_CHARS = 4000
 
 # Single letters and digits are keys too; not a lookup table, a range check.
 _SINGLE_LETTER = re.compile(r"[a-z]")
@@ -96,39 +121,107 @@ _FUNCTION_KEY = re.compile(r"f([1-9]|1[0-9]|2[0-4])")
 
 
 # The virtual desktop, so a click can be checked against real screen bounds.
+# GetSystemMetrics with the virtual-screen indices avoids loading WinForms (and
+# keeps this script usable in PowerShell editions that do not ship it).
 _SCREEN_SCRIPT = """
-Add-Type -AssemblyName System.Windows.Forms
-$vs = [System.Windows.Forms.SystemInformation]::VirtualScreen
+$src = @(
+  'using System;',
+  'using System.Runtime.InteropServices;',
+  'public static class JarvisScreen',
+  '{',
+  '    [DllImport("user32.dll")]',
+  '    private static extern int GetSystemMetrics(int index);',
+  '    public static int[] Bounds()',
+  '    {',
+  '        int left = GetSystemMetrics(76);',
+  '        int top = GetSystemMetrics(77);',
+  '        int width = GetSystemMetrics(78);',
+  '        int height = GetSystemMetrics(79);',
+  '        return new int[] { left, top, width, height };',
+  '    }',
+  '}'
+) -join [Environment]::NewLine
+Add-Type -TypeDefinition $src
+
+$b = [JarvisScreen]::Bounds()
+if ($b[2] -le 0 -or $b[3] -le 0) {
+  [pscustomobject]@{
+    left = 0; top = 0; width = 0; height = 0; right = -1; bottom = -1
+  } | ConvertTo-Json -Compress
+  exit 0
+}
 [pscustomobject]@{
-  left = $vs.Left;
-  top = $vs.Top;
-  width = $vs.Width;
-  height = $vs.Height;
-  right = $vs.Left + $vs.Width - 1;
-  bottom = $vs.Top + $vs.Height - 1
+  left = $b[0];
+  top = $b[1];
+  width = $b[2];
+  height = $b[3];
+  right = $b[0] + $b[2] - 1;
+  bottom = $b[1] + $b[3] - 1
 } | ConvertTo-Json -Compress
 """
 
-# keybd_event + MapVirtualKey. SendKeys is deliberately not used: it cannot
+# SendInput + MapVirtualKey. SendKeys is deliberately not used: it cannot
 # express Win-key combinations reliably and it treats {} + ^ % as control
 # characters, so a model-supplied "shortcut" would become script syntax.
+# SendInput is also checked: a blocked injection (for example an elevated
+# window has focus) returns 0, and that is reported honestly instead of
+# pretending the shortcut was sent.
 _KEYS_SCRIPT = """
 $src = @(
   'using System;',
   'using System.Runtime.InteropServices;',
   'public static class JarvisKeys',
   '{',
-  '    [DllImport("user32.dll")]',
-  '    private static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct MOUSEINPUT',
+  '    {',
+  '        public int dx;',
+  '        public int dy;',
+  '        public uint mouseData;',
+  '        public uint dwFlags;',
+  '        public uint time;',
+  '        public IntPtr dwExtraInfo;',
+  '    }',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct KEYBDINPUT',
+  '    {',
+  '        public ushort wVk;',
+  '        public ushort wScan;',
+  '        public uint dwFlags;',
+  '        public uint time;',
+  '        public IntPtr dwExtraInfo;',
+  '    }',
+  '    [StructLayout(LayoutKind.Explicit)]',
+  '    private struct INPUTUNION',
+  '    {',
+  '        [FieldOffset(0)] public MOUSEINPUT mi;',
+  '        [FieldOffset(0)] public KEYBDINPUT ki;',
+  '    }',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct INPUT',
+  '    {',
+  '        public uint type;',
+  '        public INPUTUNION u;',
+  '    }',
+  '    [DllImport("user32.dll", SetLastError = true)]',
+  '    private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);',
   '    [DllImport("user32.dll")]',
   '    private static extern uint MapVirtualKey(uint code, uint mapType);',
-  '    public static void Down(int vk) { Send(vk, false); }',
-  '    public static void Up(int vk) { Send(vk, true); }',
-  '    private static void Send(int vk, bool up)',
+  '    public static bool Down(int vk) { return Send(vk, false); }',
+  '    public static bool Up(int vk) { return Send(vk, true); }',
+  '    private static bool Send(int vk, bool up)',
   '    {',
+  '        INPUT input = new INPUT();',
+  '        input.type = 1u;',
+  '        input.u.ki.wVk = (ushort)vk;',
+  '        input.u.ki.wScan = (ushort)MapVirtualKey((uint)vk, 0u);',
   '        uint flags = IsExtended(vk) ? 0x0001u : 0u;',
   '        if (up) { flags |= 0x0002u; }',
-  '        keybd_event((byte)vk, (byte)MapVirtualKey((uint)vk, 0u), flags, UIntPtr.Zero);',
+  '        input.u.ki.dwFlags = flags;',
+  '        input.u.ki.time = 0u;',
+  '        input.u.ki.dwExtraInfo = IntPtr.Zero;',
+  '        INPUT[] inputs = new INPUT[] { input };',
+  '        return SendInput(1u, inputs, Marshal.SizeOf(typeof(INPUT))) == 1u;',
   '    }',
   '    private static bool IsExtended(int vk)',
   '    {',
@@ -136,8 +229,8 @@ $src = @(
   '        {',
   '            case 0x21: case 0x22: case 0x23: case 0x24:',
   '            case 0x25: case 0x26: case 0x27: case 0x28:',
-  '            case 0x2C: case 0x2D: case 0x2E: case 0x5B: case 0x5C:',
-  '            case 0x90: case 0xA3: case 0xA5:',
+  '            case 0x2C: case 0x2D: case 0x2E: case 0x5B: case 0x5C: case 0x5D:',
+  '            case 0x90: case 0x91: case 0xA3: case 0xA5:',
   '                return true;',
   '            default:',
   '                return false;',
@@ -157,10 +250,14 @@ if ($repeat -gt 20) { $repeat = 20 }
 $modifiers = @{
   'ctrl' = @{ name = 'Ctrl'; vk = 0x11 }
   'control' = @{ name = 'Ctrl'; vk = 0x11 }
+  'ctl' = @{ name = 'Ctrl'; vk = 0x11 }
   'alt' = @{ name = 'Alt'; vk = 0x12 }
+  'option' = @{ name = 'Alt'; vk = 0x12 }
   'shift' = @{ name = 'Shift'; vk = 0x10 }
   'win' = @{ name = 'Win'; vk = 0x5B }
   'windows' = @{ name = 'Win'; vk = 0x5B }
+  'meta' = @{ name = 'Win'; vk = 0x5B }
+  'cmd' = @{ name = 'Win'; vk = 0x5B }
 }
 
 $named = @{
@@ -174,19 +271,34 @@ $named = @{
   'delete' = @{ name = 'Delete'; vk = 0x2E }
   'del' = @{ name = 'Delete'; vk = 0x2E }
   'insert' = @{ name = 'Insert'; vk = 0x2D }
+  'ins' = @{ name = 'Insert'; vk = 0x2D }
   'home' = @{ name = 'Home'; vk = 0x24 }
   'end' = @{ name = 'End'; vk = 0x23 }
   'pageup' = @{ name = 'PageUp'; vk = 0x21 }
   'page up' = @{ name = 'PageUp'; vk = 0x21 }
+  'page_up' = @{ name = 'PageUp'; vk = 0x21 }
   'pagedown' = @{ name = 'PageDown'; vk = 0x22 }
   'page down' = @{ name = 'PageDown'; vk = 0x22 }
+  'page_down' = @{ name = 'PageDown'; vk = 0x22 }
   'up' = @{ name = 'Up'; vk = 0x26 }
+  'arrowup' = @{ name = 'Up'; vk = 0x26 }
   'down' = @{ name = 'Down'; vk = 0x28 }
+  'arrowdown' = @{ name = 'Down'; vk = 0x28 }
   'left' = @{ name = 'Left'; vk = 0x25 }
+  'arrowleft' = @{ name = 'Left'; vk = 0x25 }
   'right' = @{ name = 'Right'; vk = 0x27 }
+  'arrowright' = @{ name = 'Right'; vk = 0x27 }
   'printscreen' = @{ name = 'PrintScreen'; vk = 0x2C }
+  'print_screen' = @{ name = 'PrintScreen'; vk = 0x2C }
   'capslock' = @{ name = 'CapsLock'; vk = 0x14 }
+  'caps_lock' = @{ name = 'CapsLock'; vk = 0x14 }
   'numlock' = @{ name = 'NumLock'; vk = 0x90 }
+  'num_lock' = @{ name = 'NumLock'; vk = 0x90 }
+  'scrolllock' = @{ name = 'ScrollLock'; vk = 0x91 }
+  'scroll_lock' = @{ name = 'ScrollLock'; vk = 0x91 }
+  'pause' = @{ name = 'Pause'; vk = 0x13 }
+  'menu' = @{ name = 'Menu'; vk = 0x5D }
+  'apps' = @{ name = 'Menu'; vk = 0x5D }
 }
 
 function Fail([string]$code, [string]$offending) {
@@ -238,27 +350,67 @@ if ($null -eq $keyInfo) { Fail 'invalid_combination' $combo }
 $sentNames = @($modNames) + @([string]$keyInfo.name)
 $keyVk = [int]$keyInfo.vk
 
-foreach ($vk in $modVks) { [JarvisKeys]::Down($vk) }
-try {
+$pressedMods = New-Object System.Collections.Generic.List[int]
+$blocked = $false
+$blockedToken = ''
+$completed = 0
+$keyIsDown = $false
+
+for ($mi = 0; $mi -lt $modVks.Count; $mi++) {
+  if ([JarvisKeys]::Down([int]$modVks[$mi])) {
+    $pressedMods.Add([int]$modVks[$mi])
+  } else {
+    $blocked = $true
+    $blockedToken = [string]$modNames[$mi]
+    break
+  }
+}
+if (-not $blocked) {
   for ($i = 0; $i -lt $repeat; $i++) {
-    [JarvisKeys]::Down($keyVk)
-    [JarvisKeys]::Up($keyVk)
+    if (-not ([JarvisKeys]::Down($keyVk))) {
+      $blocked = $true
+      $blockedToken = [string]$keyInfo.name
+      break
+    }
+    $keyIsDown = $true
+    if (-not ([JarvisKeys]::Up($keyVk))) {
+      $blocked = $true
+      $blockedToken = [string]$keyInfo.name
+      break
+    }
+    $keyIsDown = $false
+    $completed += 1
     if ($i -lt ($repeat - 1)) { Start-Sleep -Milliseconds 40 }
   }
 }
-finally {
-  for ($i = $modVks.Count - 1; $i -ge 0; $i--) { [JarvisKeys]::Up($modVks[$i]) }
+if ($keyIsDown) { [void][JarvisKeys]::Up($keyVk) }
+for ($i = $pressedMods.Count - 1; $i -ge 0; $i--) {
+  [void][JarvisKeys]::Up([int]$pressedMods[$i])
+}
+
+if ($blocked) {
+  [pscustomobject]@{
+    ok = $false;
+    error = 'input_blocked';
+    token = $blockedToken;
+    count = $completed;
+    repeat = $repeat
+  } | ConvertTo-Json -Compress
+  exit 0
 }
 
 [pscustomobject]@{
   ok = $true;
   sent = $sentNames;
   repeat = $repeat;
-  count = $repeat
+  count = $completed
 } | ConvertTo-Json -Compress
 """
 
-# SetCursorPos + mouse_event, then GetCursorPos so the caller can check it.
+# SetCursorPos + SendInput mouse flags, then GetCursorPos so the caller can
+# check where the pointer really ended up. SendInput reports whether Windows
+# actually injected the events; a blocked click is an honest failure, not a
+# silent no-op that still claims success.
 _CLICK_SCRIPT = """
 $src = @(
   'using System;',
@@ -267,18 +419,52 @@ $src = @(
   '{',
   '    [StructLayout(LayoutKind.Sequential)]',
   '    private struct Point { public int X; public int Y; }',
-  '    [DllImport("user32.dll")]',
-  '    private static extern bool SetCursorPos(int x, int y);',
-  '    [DllImport("user32.dll")]',
-  '    private static extern void mouse_event(',
-  '        uint flags, uint dx, uint dy, uint data, UIntPtr extra);',
-  '    [DllImport("user32.dll")]',
-  '    private static extern bool GetCursorPos(out Point point);',
-  '    public static bool Move(int x, int y) { return SetCursorPos(x, y); }',
-  '    public static void Click(uint down, uint up)',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct MOUSEINPUT',
   '    {',
-  '        mouse_event(down, 0u, 0u, 0u, UIntPtr.Zero);',
-  '        mouse_event(up, 0u, 0u, 0u, UIntPtr.Zero);',
+  '        public int dx;',
+  '        public int dy;',
+  '        public uint mouseData;',
+  '        public uint dwFlags;',
+  '        public uint time;',
+  '        public IntPtr dwExtraInfo;',
+  '    }',
+  '    [StructLayout(LayoutKind.Explicit)]',
+  '    private struct INPUTUNION',
+  '    {',
+  '        [FieldOffset(0)] public MOUSEINPUT mi;',
+  '    }',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct INPUT',
+  '    {',
+  '        public uint type;',
+  '        public INPUTUNION u;',
+  '    }',
+  '    [DllImport("user32.dll", SetLastError = true)]',
+  '    private static extern bool SetCursorPos(int x, int y);',
+  '    [DllImport("user32.dll", SetLastError = true)]',
+  '    private static extern bool GetCursorPos(out Point point);',
+  '    [DllImport("user32.dll", SetLastError = true)]',
+  '    private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);',
+  '    public static bool Move(int x, int y) { return SetCursorPos(x, y); }',
+  '    private static bool Send(uint flags)',
+  '    {',
+  '        INPUT input = new INPUT();',
+  '        input.type = 0u;',
+  '        input.u.mi.dx = 0;',
+  '        input.u.mi.dy = 0;',
+  '        input.u.mi.mouseData = 0u;',
+  '        input.u.mi.dwFlags = flags;',
+  '        input.u.mi.time = 0u;',
+  '        input.u.mi.dwExtraInfo = IntPtr.Zero;',
+  '        INPUT[] inputs = new INPUT[] { input };',
+  '        return SendInput(1u, inputs, Marshal.SizeOf(typeof(INPUT))) == 1u;',
+  '    }',
+  '    public static bool Click(uint down, uint up)',
+  '    {',
+  '        bool pressed = Send(down);',
+  '        bool released = Send(up);',
+  '        return pressed && released;',
   '    }',
   '    public static int[] Cursor()',
   '    {',
@@ -313,15 +499,48 @@ if (-not $buttons.ContainsKey($button)) {
 
 $pair = $buttons[$button]
 $moved = [JarvisClick]::Move($x, $y)
+if (-not $moved) {
+  $pos = [JarvisClick]::Cursor()
+  [pscustomobject]@{
+    ok = $false;
+    error = 'move_failed';
+    token = "$x,$y";
+    moved = $false;
+    cursor_x = if ($pos.Length -eq 2) { $pos[0] } else { $null };
+    cursor_y = if ($pos.Length -eq 2) { $pos[1] } else { $null }
+  } | ConvertTo-Json -Compress
+  exit 0
+}
+
+Start-Sleep -Milliseconds 20
+$sent = 0
+$delivered = $true
 for ($i = 0; $i -lt $clicks; $i++) {
-  [JarvisClick]::Click([uint32]$pair.down, [uint32]$pair.up)
+  if (-not ([JarvisClick]::Click([uint32]$pair.down, [uint32]$pair.up))) {
+    $delivered = $false
+    break
+  }
+  $sent += 1
   if ($i -lt ($clicks - 1)) { Start-Sleep -Milliseconds 60 }
 }
 
 $pos = [JarvisClick]::Cursor()
+if (-not $delivered) {
+  [pscustomobject]@{
+    ok = $false;
+    error = 'input_blocked';
+    token = $button;
+    moved = $true;
+    clicks = $sent;
+    cursor_x = if ($pos.Length -eq 2) { $pos[0] } else { $null };
+    cursor_y = if ($pos.Length -eq 2) { $pos[1] } else { $null }
+  } | ConvertTo-Json -Compress
+  exit 0
+}
+
 [pscustomobject]@{
   ok = $true;
-  moved = [bool]$moved;
+  moved = $true;
   button = $button;
   clicks = $clicks;
   cursor_x = if ($pos.Length -eq 2) { $pos[0] } else { $null };
@@ -356,6 +575,584 @@ $pos = [JarvisCursor]::Read()
   x = if ($pos.Length -eq 2) { $pos[0] } else { $null };
   y = if ($pos.Length -eq 2) { $pos[1] } else { $null }
 } | ConvertTo-Json -Compress
+"""
+
+
+# ── extra pointer / keyboard helper scripts (fixed, stdin JSON) ───────
+
+
+_MOVE_SCRIPT = """
+$src = @(
+  'using System;',
+  'using System.Runtime.InteropServices;',
+  'public static class JarvisMove',
+  '{',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct Point { public int X; public int Y; }',
+  '    [DllImport("user32.dll", SetLastError = true)]',
+  '    private static extern bool SetCursorPos(int x, int y);',
+  '    [DllImport("user32.dll", SetLastError = true)]',
+  '    private static extern bool GetCursorPos(out Point point);',
+  '    public static bool Move(int x, int y) { return SetCursorPos(x, y); }',
+  '    public static int[] Cursor()',
+  '    {',
+  '        Point point;',
+  '        if (!GetCursorPos(out point)) { return new int[0]; }',
+  '        return new int[] { point.X, point.Y };',
+  '    }',
+  '}'
+) -join [Environment]::NewLine
+Add-Type -TypeDefinition $src
+$payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$x = [int]$payload.x
+$y = [int]$payload.y
+$moved = [JarvisMove]::Move($x, $y)
+$pos = [JarvisMove]::Cursor()
+[pscustomobject]@{
+  ok = [bool]$moved;
+  moved = [bool]$moved;
+  error = if ($moved) { $null } else { 'move_failed' };
+  x = $x;
+  y = $y;
+  cursor_x = if ($pos.Length -eq 2) { $pos[0] } else { $null };
+  cursor_y = if ($pos.Length -eq 2) { $pos[1] } else { $null }
+} | ConvertTo-Json -Compress
+"""
+
+
+_DRAG_SCRIPT = """
+$src = @(
+  'using System;',
+  'using System.Runtime.InteropServices;',
+  'public static class JarvisDrag',
+  '{',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct Point { public int X; public int Y; }',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct MOUSEINPUT',
+  '    {',
+  '        public int dx;',
+  '        public int dy;',
+  '        public uint mouseData;',
+  '        public uint dwFlags;',
+  '        public uint time;',
+  '        public IntPtr dwExtraInfo;',
+  '    }',
+  '    [StructLayout(LayoutKind.Explicit)]',
+  '    private struct INPUTUNION',
+  '    {',
+  '        [FieldOffset(0)] public MOUSEINPUT mi;',
+  '    }',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct INPUT',
+  '    {',
+  '        public uint type;',
+  '        public INPUTUNION u;',
+  '    }',
+  '    [DllImport("user32.dll", SetLastError = true)]',
+  '    private static extern bool SetCursorPos(int x, int y);',
+  '    [DllImport("user32.dll", SetLastError = true)]',
+  '    private static extern bool GetCursorPos(out Point point);',
+  '    [DllImport("user32.dll", SetLastError = true)]',
+  '    private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);',
+  '    public static bool Move(int x, int y) { return SetCursorPos(x, y); }',
+  '    public static bool Send(uint flags)',
+  '    {',
+  '        INPUT input = new INPUT();',
+  '        input.type = 0u;',
+  '        input.u.mi.dx = 0;',
+  '        input.u.mi.dy = 0;',
+  '        input.u.mi.mouseData = 0u;',
+  '        input.u.mi.dwFlags = flags;',
+  '        input.u.mi.time = 0u;',
+  '        input.u.mi.dwExtraInfo = IntPtr.Zero;',
+  '        INPUT[] inputs = new INPUT[] { input };',
+  '        return SendInput(1u, inputs, Marshal.SizeOf(typeof(INPUT))) == 1u;',
+  '    }',
+  '    public static int[] Cursor()',
+  '    {',
+  '        Point point;',
+  '        if (!GetCursorPos(out point)) { return new int[0]; }',
+  '        return new int[] { point.X, point.Y };',
+  '    }',
+  '}'
+) -join [Environment]::NewLine
+Add-Type -TypeDefinition $src
+$payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$x1 = [int]$payload.x1
+$y1 = [int]$payload.y1
+$x2 = [int]$payload.x2
+$y2 = [int]$payload.y2
+$button = ([string]$payload.button).ToLowerInvariant()
+$steps = 12
+if ($null -ne $payload.steps) { $steps = [int]$payload.steps }
+if ($steps -lt 1) { $steps = 1 }
+if ($steps -gt 40) { $steps = 40 }
+
+$buttons = @{
+  'left' = @{ down = 0x0002; up = 0x0004 }
+  'right' = @{ down = 0x0008; up = 0x0010 }
+  'middle' = @{ down = 0x0020; up = 0x0040 }
+}
+if (-not $buttons.ContainsKey($button)) {
+  [pscustomobject]@{ ok = $false; error = 'invalid_button'; token = $button } |
+    ConvertTo-Json -Compress
+  exit 0
+}
+$pair = $buttons[$button]
+
+if (-not ([JarvisDrag]::Move($x1, $y1))) {
+  [pscustomobject]@{
+    ok = $false; error = 'move_failed'; token = "$x1,$y1"; button = $button
+  } | ConvertTo-Json -Compress
+  exit 0
+}
+Start-Sleep -Milliseconds 40
+if (-not ([JarvisDrag]::Send([uint32]$pair.down))) {
+  $pos = [JarvisDrag]::Cursor()
+  [pscustomobject]@{
+    ok = $false;
+    error = 'input_blocked';
+    token = $button;
+    cursor_x = if ($pos.Length -eq 2) { $pos[0] } else { $null };
+    cursor_y = if ($pos.Length -eq 2) { $pos[1] } else { $null }
+  } | ConvertTo-Json -Compress
+  exit 0
+}
+
+$moveFailed = $false
+$released = $true
+try {
+  for ($step = 1; $step -le $steps; $step++) {
+    $nx = [int]($x1 + ($x2 - $x1) * $step / $steps)
+    $ny = [int]($y1 + ($y2 - $y1) * $step / $steps)
+    if (-not ([JarvisDrag]::Move($nx, $ny))) {
+      $moveFailed = $true
+      break
+    }
+    Start-Sleep -Milliseconds 15
+  }
+}
+finally {
+  $released = [JarvisDrag]::Send([uint32]$pair.up)
+}
+
+$pos = [JarvisDrag]::Cursor()
+if (-not $released) {
+  [pscustomobject]@{
+    ok = $false;
+    error = 'input_blocked';
+    token = $button;
+    cursor_x = if ($pos.Length -eq 2) { $pos[0] } else { $null };
+    cursor_y = if ($pos.Length -eq 2) { $pos[1] } else { $null }
+  } | ConvertTo-Json -Compress
+  exit 0
+}
+if ($moveFailed) {
+  [pscustomobject]@{
+    ok = $false;
+    error = 'move_failed';
+    token = "$x1,$y1->$x2,$y2";
+    cursor_x = if ($pos.Length -eq 2) { $pos[0] } else { $null };
+    cursor_y = if ($pos.Length -eq 2) { $pos[1] } else { $null }
+  } | ConvertTo-Json -Compress
+  exit 0
+}
+[pscustomobject]@{
+  ok = $true;
+  button = $button;
+  steps = $steps;
+  x1 = $x1;
+  y1 = $y1;
+  x2 = $x2;
+  y2 = $y2;
+  cursor_x = if ($pos.Length -eq 2) { $pos[0] } else { $null };
+  cursor_y = if ($pos.Length -eq 2) { $pos[1] } else { $null }
+} | ConvertTo-Json -Compress
+"""
+
+
+_SCROLL_SCRIPT = """
+$src = @(
+  'using System;',
+  'using System.Runtime.InteropServices;',
+  'public static class JarvisScroll',
+  '{',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct Point { public int X; public int Y; }',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct MOUSEINPUT',
+  '    {',
+  '        public int dx;',
+  '        public int dy;',
+  '        public uint mouseData;',
+  '        public uint dwFlags;',
+  '        public uint time;',
+  '        public IntPtr dwExtraInfo;',
+  '    }',
+  '    [StructLayout(LayoutKind.Explicit)]',
+  '    private struct INPUTUNION',
+  '    {',
+  '        [FieldOffset(0)] public MOUSEINPUT mi;',
+  '    }',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct INPUT',
+  '    {',
+  '        public uint type;',
+  '        public INPUTUNION u;',
+  '    }',
+  '    [DllImport("user32.dll", SetLastError = true)]',
+  '    private static extern bool SetCursorPos(int x, int y);',
+  '    [DllImport("user32.dll", SetLastError = true)]',
+  '    private static extern bool GetCursorPos(out Point point);',
+  '    [DllImport("user32.dll", SetLastError = true)]',
+  '    private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);',
+  '    public static bool Move(int x, int y) { return SetCursorPos(x, y); }',
+  '    private static bool Wheel(uint flags, int delta)',
+  '    {',
+  '        INPUT input = new INPUT();',
+  '        input.type = 0u;',
+  '        input.u.mi.dx = 0;',
+  '        input.u.mi.dy = 0;',
+  '        input.u.mi.mouseData = unchecked((uint)delta);',
+  '        input.u.mi.dwFlags = flags;',
+  '        input.u.mi.time = 0u;',
+  '        input.u.mi.dwExtraInfo = IntPtr.Zero;',
+  '        INPUT[] inputs = new INPUT[] { input };',
+  '        return SendInput(1u, inputs, Marshal.SizeOf(typeof(INPUT))) == 1u;',
+  '    }',
+  '    public static bool VScroll(int delta) { return Wheel(0x0800u, delta); }',
+  '    public static bool HScroll(int delta) { return Wheel(0x1000u, delta); }',
+  '    public static int[] Cursor()',
+  '    {',
+  '        Point point;',
+  '        if (!GetCursorPos(out point)) { return new int[0]; }',
+  '        return new int[] { point.X, point.Y };',
+  '    }',
+  '}'
+) -join [Environment]::NewLine
+Add-Type -TypeDefinition $src
+$payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$x = [int]$payload.x
+$y = [int]$payload.y
+$dx = [int]$payload.dx
+$dy = [int]$payload.dy
+if ($dx -gt 20) { $dx = 20 } elseif ($dx -lt -20) { $dx = -20 }
+if ($dy -gt 20) { $dy = 20 } elseif ($dy -lt -20) { $dy = -20 }
+if (-not ([JarvisScroll]::Move($x, $y))) {
+  [pscustomobject]@{ ok = $false; error = 'move_failed'; token = "$x,$y" } |
+    ConvertTo-Json -Compress
+  exit 0
+}
+$delivered = $true
+if ($dy -ne 0) {
+  if (-not ([JarvisScroll]::VScroll(-120 * $dy))) { $delivered = $false }
+}
+if ($delivered -and ($dx -ne 0)) {
+  if (-not ([JarvisScroll]::HScroll(120 * $dx))) { $delivered = $false }
+}
+$pos = [JarvisScroll]::Cursor()
+if (-not $delivered) {
+  [pscustomobject]@{
+    ok = $false;
+    error = 'input_blocked';
+    token = "$dx,$dy";
+    x = $x;
+    y = $y;
+    dx = $dx;
+    dy = $dy;
+    cursor_x = if ($pos.Length -eq 2) { $pos[0] } else { $null };
+    cursor_y = if ($pos.Length -eq 2) { $pos[1] } else { $null }
+  } | ConvertTo-Json -Compress
+  exit 0
+}
+[pscustomobject]@{
+  ok = $true;
+  x = $x;
+  y = $y;
+  dx = $dx;
+  dy = $dy;
+  cursor_x = if ($pos.Length -eq 2) { $pos[0] } else { $null };
+  cursor_y = if ($pos.Length -eq 2) { $pos[1] } else { $null }
+} | ConvertTo-Json -Compress
+"""
+
+
+_KEY_EVENT_SCRIPT = """
+$src = @(
+  'using System;',
+  'using System.Runtime.InteropServices;',
+  'public static class JarvisKeyEvent',
+  '{',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct MOUSEINPUT',
+  '    {',
+  '        public int dx;',
+  '        public int dy;',
+  '        public uint mouseData;',
+  '        public uint dwFlags;',
+  '        public uint time;',
+  '        public IntPtr dwExtraInfo;',
+  '    }',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct KEYBDINPUT',
+  '    {',
+  '        public ushort wVk;',
+  '        public ushort wScan;',
+  '        public uint dwFlags;',
+  '        public uint time;',
+  '        public IntPtr dwExtraInfo;',
+  '    }',
+  '    [StructLayout(LayoutKind.Explicit)]',
+  '    private struct INPUTUNION',
+  '    {',
+  '        [FieldOffset(0)] public MOUSEINPUT mi;',
+  '        [FieldOffset(0)] public KEYBDINPUT ki;',
+  '    }',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct INPUT',
+  '    {',
+  '        public uint type;',
+  '        public INPUTUNION u;',
+  '    }',
+  '    [DllImport("user32.dll", SetLastError = true)]',
+  '    private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);',
+  '    [DllImport("user32.dll")]',
+  '    private static extern uint MapVirtualKey(uint code, uint mapType);',
+  '    public static bool Down(int vk) { return Send(vk, false); }',
+  '    public static bool Up(int vk) { return Send(vk, true); }',
+  '    private static bool Send(int vk, bool up)',
+  '    {',
+  '        INPUT input = new INPUT();',
+  '        input.type = 1u;',
+  '        input.u.ki.wVk = (ushort)vk;',
+  '        input.u.ki.wScan = (ushort)MapVirtualKey((uint)vk, 0u);',
+  '        uint flags = IsExtended(vk) ? 0x0001u : 0u;',
+  '        if (up) { flags |= 0x0002u; }',
+  '        input.u.ki.dwFlags = flags;',
+  '        input.u.ki.time = 0u;',
+  '        input.u.ki.dwExtraInfo = IntPtr.Zero;',
+  '        INPUT[] inputs = new INPUT[] { input };',
+  '        return SendInput(1u, inputs, Marshal.SizeOf(typeof(INPUT))) == 1u;',
+  '    }',
+  '    private static bool IsExtended(int vk)',
+  '    {',
+  '        switch (vk)',
+  '        {',
+  '            case 0x21: case 0x22: case 0x23: case 0x24:',
+  '            case 0x25: case 0x26: case 0x27: case 0x28:',
+  '            case 0x2C: case 0x2D: case 0x2E: case 0x5B: case 0x5C: case 0x5D:',
+  '            case 0x90: case 0x91: case 0xA3: case 0xA5:',
+  '                return true;',
+  '            default:',
+  '                return false;',
+  '        }',
+  '    }',
+  '}'
+) -join [Environment]::NewLine
+Add-Type -TypeDefinition $src
+
+$payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$keyName = [string]$payload.key
+$down = [bool]$payload.down
+$token = $keyName.Trim().ToLowerInvariant()
+
+$modifiers = @{
+  'ctrl' = 0x11
+  'control' = 0x11
+  'ctl' = 0x11
+  'alt' = 0x12
+  'option' = 0x12
+  'shift' = 0x10
+  'win' = 0x5B
+  'windows' = 0x5B
+  'meta' = 0x5B
+  'cmd' = 0x5B
+}
+$named = @{
+  'enter' = 0x0D
+  'return' = 0x0D
+  'escape' = 0x1B
+  'esc' = 0x1B
+  'tab' = 0x09
+  'space' = 0x20
+  'backspace' = 0x08
+  'delete' = 0x2E
+  'del' = 0x2E
+  'insert' = 0x2D
+  'ins' = 0x2D
+  'home' = 0x24
+  'end' = 0x23
+  'pageup' = 0x21
+  'page up' = 0x21
+  'page_up' = 0x21
+  'pagedown' = 0x22
+  'page down' = 0x22
+  'page_down' = 0x22
+  'up' = 0x26
+  'arrowup' = 0x26
+  'down' = 0x28
+  'arrowdown' = 0x28
+  'left' = 0x25
+  'arrowleft' = 0x25
+  'right' = 0x27
+  'arrowright' = 0x27
+  'printscreen' = 0x2C
+  'print_screen' = 0x2C
+  'capslock' = 0x14
+  'caps_lock' = 0x14
+  'numlock' = 0x90
+  'num_lock' = 0x90
+  'scrolllock' = 0x91
+  'scroll_lock' = 0x91
+  'pause' = 0x13
+  'menu' = 0x5D
+  'apps' = 0x5D
+}
+
+$vk = -1
+if ($modifiers.ContainsKey($token)) {
+  $vk = [int]$modifiers[$token]
+} elseif ($named.ContainsKey($token)) {
+  $vk = [int]$named[$token]
+} elseif ($token -match '^[a-z]$') {
+  $vk = [int][char]$token.ToUpperInvariant()
+} elseif ($token -match '^[0-9]$') {
+  $vk = [int][char]$token
+} elseif ($token -match '^f([1-9]|1[0-9]|2[0-4])$') {
+  $vk = 0x70 + [int]$Matches[1] - 1
+}
+if ($vk -lt 0) {
+  [pscustomobject]@{ ok = $false; error = 'unsupported_key'; token = $keyName } |
+    ConvertTo-Json -Compress
+  exit 0
+}
+
+$sent = $false
+if ($down) {
+  $sent = [JarvisKeyEvent]::Down($vk)
+} else {
+  $sent = [JarvisKeyEvent]::Up($vk)
+}
+if (-not $sent) {
+  [pscustomobject]@{ ok = $false; error = 'input_blocked'; token = $keyName } |
+    ConvertTo-Json -Compress
+  exit 0
+}
+[pscustomobject]@{ ok = $true; key = $keyName; down = $down } |
+  ConvertTo-Json -Compress
+"""
+
+
+_TYPE_SCRIPT = r"""
+$src = @(
+  'using System;',
+  'using System.Runtime.InteropServices;',
+  'public static class JarvisType',
+  '{',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct MOUSEINPUT',
+  '    {',
+  '        public int dx;',
+  '        public int dy;',
+  '        public uint mouseData;',
+  '        public uint dwFlags;',
+  '        public uint time;',
+  '        public IntPtr dwExtraInfo;',
+  '    }',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct KEYBDINPUT',
+  '    {',
+  '        public ushort wVk;',
+  '        public ushort wScan;',
+  '        public uint dwFlags;',
+  '        public uint time;',
+  '        public IntPtr dwExtraInfo;',
+  '    }',
+  '    [StructLayout(LayoutKind.Explicit)]',
+  '    private struct INPUTUNION',
+  '    {',
+  '        [FieldOffset(0)] public MOUSEINPUT mi;',
+  '        [FieldOffset(0)] public KEYBDINPUT ki;',
+  '    }',
+  '    [StructLayout(LayoutKind.Sequential)]',
+  '    private struct INPUT',
+  '    {',
+  '        public uint type;',
+  '        public INPUTUNION u;',
+  '    }',
+  '    [DllImport("user32.dll", SetLastError = true)]',
+  '    private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);',
+  '    [DllImport("user32.dll")]',
+  '    private static extern uint MapVirtualKey(uint code, uint mapType);',
+  '    private static bool Send(ushort vk, ushort scan, uint flags)',
+  '    {',
+  '        INPUT input = new INPUT();',
+  '        input.type = 1u;',
+  '        input.u.ki.wVk = vk;',
+  '        input.u.ki.wScan = scan;',
+  '        input.u.ki.dwFlags = flags;',
+  '        input.u.ki.time = 0u;',
+  '        input.u.ki.dwExtraInfo = IntPtr.Zero;',
+  '        INPUT[] inputs = new INPUT[] { input };',
+  '        return SendInput(1u, inputs, Marshal.SizeOf(typeof(INPUT))) == 1u;',
+  '    }',
+  '    private static bool PressKey(int vk)',
+  '    {',
+  '        ushort scan = (ushort)MapVirtualKey((uint)vk, 0u);',
+  '        return Send((ushort)vk, scan, 0u) && Send((ushort)vk, scan, 0x0002u);',
+  '    }',
+  '    private static bool SendUnicode(char ch)',
+  '    {',
+  '        return Send(0, (ushort)ch, 0x0004u) &&',
+  '            Send(0, (ushort)ch, 0x0006u);',
+  '    }',
+  '    public static int Type(string text)',
+  '    {',
+  '        int count = 0;',
+  '        for (int i = 0; i < text.Length; i++)',
+  '        {',
+  '            char ch = text[i];',
+  '            if (ch == ''\r'')',
+  '            {',
+  '                if (i + 1 < text.Length && text[i + 1] == ''\n'') { continue; }',
+  '                if (!PressKey(0x0D)) { return -1; }',
+  '            }',
+  '            else if (ch == ''\n'')',
+  '            {',
+  '                if (!PressKey(0x0D)) { return -1; }',
+  '            }',
+  '            else if (ch == ''\t'')',
+  '            {',
+  '                if (!PressKey(0x09)) { return -1; }',
+  '            }',
+  '            else',
+  '            {',
+  '                if (!SendUnicode(ch)) { return -1; }',
+  '            }',
+  '            count++;',
+  '        }',
+  '        return count;',
+  '    }',
+  '}'
+) -join [Environment]::NewLine
+Add-Type -TypeDefinition $src
+
+$payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
+$text = [string]$payload.text
+if ($text.Length -gt 4000) {
+  [pscustomobject]@{ ok = $false; error = 'text_too_long'; token = [string]$text.Length } |
+    ConvertTo-Json -Compress
+  exit 0
+}
+$typed = [JarvisType]::Type($text)
+if ($typed -lt 0) {
+  [pscustomobject]@{ ok = $false; error = 'input_blocked'; token = 'text' } |
+    ConvertTo-Json -Compress
+  exit 0
+}
+[pscustomobject]@{ ok = $true; typed = $typed; chars = $text.Length } |
+  ConvertTo-Json -Compress
 """
 
 
@@ -420,6 +1217,56 @@ def _parse_combo(combo: str) -> tuple[list[str], str]:
     return modifiers, key
 
 
+_SHORTCUT_CONFIRMATION_RULES: tuple[tuple[frozenset[str], str, str], ...] = (
+    (
+        frozenset({"Alt"}),
+        "F4",
+        "Alt+F4 closes the active window or opens shutdown",
+    ),
+    (
+        frozenset({"Ctrl", "Alt"}),
+        "Delete",
+        "Ctrl+Alt+Delete is the secure-attention system shortcut",
+    ),
+    (
+        frozenset({"Ctrl", "Shift"}),
+        "Escape",
+        "Ctrl+Shift+Esc opens Task Manager",
+    ),
+    (
+        frozenset({"Ctrl", "Alt"}),
+        "Escape",
+        "Ctrl+Alt+Esc is a system-level shortcut",
+    ),
+    (frozenset({"Win"}), "L", "Win+L locks the workstation"),
+    (
+        frozenset({"Win"}),
+        "R",
+        "Win+R opens the Run dialog for arbitrary commands",
+    ),
+    (frozenset({"Win"}), "X", "Win+X opens the system power-user menu"),
+    (frozenset({"Win"}), "U", "Win+U opens accessibility system settings"),
+)
+
+
+def _shortcut_confirmation_reason(modifiers: list[str], key: str) -> str | None:
+    """Why a system-level shortcut needs explicit confirmation, or None.
+
+    The direct ``press_keys`` tool is auto-allowed, so it must not silently
+    fire shortcuts that close apps, open command/system surfaces, lock the
+    session, or reach Task Manager / secure attention. Confirmed ``act``
+    scripts go through the backend's shortcut bridge directly and are
+    unaffected by this gate.
+    """
+    mods = frozenset(modifiers)
+    for required, target_key, reason in _SHORTCUT_CONFIRMATION_RULES:
+        if key == target_key and required <= mods:
+            return reason
+    if key == "B" and frozenset({"Win", "Ctrl", "Shift"}) <= mods:
+        return "Win+Ctrl+Shift+B resets the graphics driver"
+    return None
+
+
 def _clamp_int(value: Any, *, low: int, high: int, default: int) -> int:
     """Coerce a model-supplied count into range instead of failing the call."""
     if isinstance(value, bool):
@@ -435,6 +1282,10 @@ def _as_coordinate(value: Any) -> int | None:
     """Whole-number screen coordinate, or None when it is not one."""
     if isinstance(value, bool) or value is None:
         return None
+    if isinstance(value, float):
+        if not value.is_integer():
+            return None
+        return int(value)
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -502,6 +1353,83 @@ def _send_click(x: int, y: int, button: str, clicks: int) -> dict[str, Any]:
 
 def _read_cursor() -> dict[str, Any]:
     return _ps_json(_CURSOR_SCRIPT, payload=None, timeout=_READ_TIMEOUT_S)
+
+
+def _send_move(x: int, y: int) -> dict[str, Any]:
+    return _ps_json(_MOVE_SCRIPT, payload={"x": int(x), "y": int(y)}, timeout=_SCRIPT_TIMEOUT_S)
+
+
+def _send_drag(
+    x1: int,
+    y1: int,
+    x2: int,
+    y2: int,
+    button: str = "left",
+    steps: int = 12,
+) -> dict[str, Any]:
+    chosen = str(button or "left").strip().lower()
+    clamped_steps = _clamp_int(steps, low=1, high=_MAX_DRAG_STEPS, default=12)
+    return _ps_json(
+        _DRAG_SCRIPT,
+        payload={
+            "x1": int(x1),
+            "y1": int(y1),
+            "x2": int(x2),
+            "y2": int(y2),
+            "button": chosen,
+            "steps": clamped_steps,
+        },
+        timeout=_SCRIPT_TIMEOUT_S,
+    )
+
+
+def _send_scroll(x: int, y: int, dx: int, dy: int) -> dict[str, Any]:
+    h_notches = _clamp_int(dx, low=-_MAX_SCROLL_NOTCHES, high=_MAX_SCROLL_NOTCHES, default=0)
+    v_notches = _clamp_int(dy, low=-_MAX_SCROLL_NOTCHES, high=_MAX_SCROLL_NOTCHES, default=0)
+    return _ps_json(
+        _SCROLL_SCRIPT,
+        payload={"x": int(x), "y": int(y), "dx": h_notches, "dy": v_notches},
+        timeout=_SCRIPT_TIMEOUT_S,
+    )
+
+
+def _canonical_key_name(key: str) -> str:
+    """Resolve one key or modifier name to its canonical name, or raise."""
+    token = str(key or "").strip().lower()
+    if not token:
+        raise _KeyRejectedError(_CODE_UNSUPPORTED_KEY, token)
+    if token in _MODIFIERS:
+        return _MODIFIERS[token]
+    resolved = _resolve_key(token)
+    if resolved is None:
+        raise _KeyRejectedError(_CODE_UNSUPPORTED_KEY, token)
+    return resolved
+
+
+def _send_key_event(key: str, *, down: bool) -> dict[str, Any]:
+    canonical = _canonical_key_name(key)
+    return _ps_json(
+        _KEY_EVENT_SCRIPT,
+        payload={"key": canonical, "down": bool(down)},
+        timeout=_SCRIPT_TIMEOUT_S,
+    )
+
+
+def _send_key_down(key: str) -> dict[str, Any]:
+    return _send_key_event(key, down=True)
+
+
+def _send_key_up(key: str) -> dict[str, Any]:
+    return _send_key_event(key, down=False)
+
+
+def _send_text(text: str) -> dict[str, Any]:
+    value = str(text)
+    if not value:
+        return {"ok": True, "typed": 0, "chars": 0}
+    if len(value) > _MAX_TYPE_CHARS:
+        return {"ok": False, "error": "text_too_long", "token": str(len(value))}
+    return _ps_json(_TYPE_SCRIPT, payload={"text": value}, timeout=_SCRIPT_TIMEOUT_S)
 
 
 # ── result helpers ──────────────────────────────────────────────────────
@@ -572,7 +1500,13 @@ class PressKeysTool(_WindowsInputTool):
                 error_code="unsupported_platform",
                 message="keyboard shortcuts need Windows",
             )
-        combo_text = str(args.get("keys", "")).strip()
+        raw_keys = args.get("keys")
+        if isinstance(raw_keys, (list, tuple)):
+            combo_text = "+".join(str(part).strip() for part in raw_keys if str(part).strip())
+        elif raw_keys is None:
+            combo_text = ""
+        else:
+            combo_text = str(raw_keys).strip()
         if not combo_text:
             return _build(
                 tool_id,
@@ -594,6 +1528,31 @@ class PressKeysTool(_WindowsInputTool):
                 message=exc.describe(),
             )
         repeat = _clamp_int(args.get("repeat", 1), low=1, high=_MAX_REPEAT, default=1)
+        reason = _shortcut_confirmation_reason(modifiers, key)
+        if reason is not None:
+            label = "+".join([*modifiers, key])
+            return _build(
+                tool_id,
+                start=start,
+                ok=False,
+                verdict="ask",
+                error_code=_CODE_CONFIRMATION_REQUIRED,
+                message=(
+                    f"{label} is a system-level shortcut ({reason}); direct press_keys "
+                    "does not run it silently. Use the act tool's confirmation flow or "
+                    "an explicitly approved path."
+                ),
+            )
+        return self._send_shortcut(tool_id, modifiers, key, repeat, start)
+
+    def _send_shortcut(
+        self,
+        tool_id: str,
+        modifiers: list[str],
+        key: str,
+        repeat: int,
+        start: float,
+    ) -> ToolResult:
         combo = "+".join([*modifiers, key])
         try:
             data = _send_combo(combo, repeat)
@@ -609,13 +1568,25 @@ class PressKeysTool(_WindowsInputTool):
         if not data.get("ok"):
             token = str(data.get("token") or combo)
             code = str(data.get("error") or "unsupported_key")
+            if code in {_CODE_UNSUPPORTED_KEY, _CODE_INVALID_COMBINATION}:
+                verdict: ToolVerdict = "ask"
+                message_text = f"The keyboard script refused {token!r} too; nothing was sent."
+            elif code == "input_blocked":
+                verdict = "failed"
+                message_text = (
+                    f"Windows blocked injecting {token!r} (an elevated window may be in "
+                    "front); the shortcut was not delivered."
+                )
+            else:
+                verdict = "failed"
+                message_text = f"The keyboard script failed for {token!r}: {code}."
             return _build(
                 tool_id,
                 start=start,
                 ok=False,
-                verdict="ask",
+                verdict=verdict,
                 error_code=code,
-                message=f"The keyboard script refused {token!r} too; nothing was sent.",
+                message=message_text,
             )
         sent = _as_names(data.get("sent")) or [*modifiers, key]
         label = "+".join(sent)
@@ -637,7 +1608,7 @@ class PressKeysTool(_WindowsInputTool):
 
 
 class ClickAtTool(_WindowsInputTool):
-    """Level 3: click one validated point on the virtual desktop."""
+    """Level 2: click one validated point on the virtual desktop."""
 
     def _run(self, args: dict[str, Any], start: float) -> ToolResult:
         tool_id = self.definition.id
@@ -693,13 +1664,22 @@ class ClickAtTool(_WindowsInputTool):
             )
         if not data.get("ok"):
             code = str(data.get("error") or "click_rejected")
+            if code == "input_blocked":
+                message = (
+                    "Windows blocked injecting the mouse click (an elevated window may be "
+                    "in front); the click was not delivered."
+                )
+            elif code == "move_failed":
+                message = f"Windows could not move the pointer to {x},{y}; nothing was clicked."
+            else:
+                message = f"the click script refused this click: {data.get('token') or code}"
             return _build(
                 tool_id,
                 start=start,
                 ok=False,
                 verdict="failed",
                 error_code=code,
-                message=f"the click script refused this click: {data.get('token') or code}",
+                message=message,
             )
         cursor = _as_point(data.get("cursor_x"), data.get("cursor_y"))
         landed = (
@@ -838,7 +1818,9 @@ def register(registry: ToolRegistry) -> None:
                 id="press_keys",
                 description=(
                     "Press a keyboard shortcut in the focused window, such as "
-                    "ctrl+s, alt+tab, win+d, ctrl+shift+esc, enter or f5. "
+                    "ctrl+s, ctrl+c, alt+tab, win+d, enter or f5. Dangerous system "
+                    "shortcuts (Alt+F4, Win+L/R/X, Ctrl+Shift+Esc, Ctrl+Alt+Delete) "
+                    "are refused here; use the act tool's confirmation flow instead. "
                     "Fire-and-forget: it reports what was sent, not whether the "
                     "application reacted."
                 ),
@@ -897,7 +1879,7 @@ def register(registry: ToolRegistry) -> None:
                     "additionalProperties": False,
                 },
                 result_schema={"type": "object"},
-                risk_level=RiskLevel.LEVEL_3,
+                risk_level=RiskLevel.LEVEL_2,
                 permission_category="input:control",
                 timeout_s=20.0,
             )

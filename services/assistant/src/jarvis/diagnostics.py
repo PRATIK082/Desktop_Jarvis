@@ -36,6 +36,16 @@ OPTIONAL_DEPENDENCIES: tuple[tuple[str, str], ...] = (
     ("numpy", "numeric and semantic helpers"),
     ("faster_whisper", "local speech recognition"),
 )
+# (pip package, import module, purpose) for optional Windows desktop automation.
+WINDOWS_OPTIONAL_MODULES: tuple[tuple[str, str, str], ...] = (
+    ("pywin32", "win32api", "native Windows API and input helpers"),
+    ("uiautomation", "uiautomation", "UI Automation element inspection"),
+    ("pyautogui", "pyautogui", "mouse and keyboard automation fallback"),
+    ("pyperclip", "pyperclip", "clipboard copy and paste"),
+    ("Pillow", "PIL", "screenshot and image helpers"),
+    ("pygetwindow", "pygetwindow", "window enumeration helpers"),
+    ("comtypes", "comtypes", "COM interop for Windows applications"),
+)
 
 
 def _ok(detail: str) -> CheckResult:
@@ -113,6 +123,26 @@ def _check_optional_dependencies() -> CheckResult:
             "Optional extras can be installed with: pip install pypdf numpy faster-whisper",
         )
     return _ok("All optional dependencies present: " + ", ".join(installed))
+
+
+def _check_windows_optional_dependencies() -> CheckResult:
+    installed: list[str] = []
+    missing: list[str] = []
+    for package_name, module_name, _purpose in WINDOWS_OPTIONAL_MODULES:
+        if _module_available(module_name):
+            installed.append(package_name)
+        else:
+            missing.append(package_name)
+    if missing:
+        installed_text = ", ".join(installed) if installed else "none"
+        return _warn(
+            f"Installed: {installed_text}; missing: {', '.join(missing)}",
+            "Install the optional Windows desktop modules with: "
+            f"pip install {' '.join(missing)}",
+        )
+    return _ok(
+        "All optional Windows desktop modules present: " + ", ".join(installed)
+    )
 
 
 def _data_dir() -> Path:
@@ -309,6 +339,12 @@ def run_doctor(*, include_ollama: bool = False) -> dict[str, Any]:
             "optional_dependencies",
             "Optional dependencies",
             _check_optional_dependencies,
+            error_status="warn",
+        ),
+        _safe_check(
+            "windows_optional_dependencies",
+            "Windows optional dependencies",
+            _check_windows_optional_dependencies,
             error_status="warn",
         ),
         _safe_check("data_dir", "Data directory", _check_data_dir),

@@ -947,6 +947,14 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
           useActStore.getState().handleToolResult(event.result);
         }
         break;
+      case "act_state":
+        useActStore.getState().applyActState({
+          mode: event.mode,
+          pending: event.pending,
+          tasks: event.tasks,
+          notes: event.notes,
+        });
+        break;
       case "approval":
         set((prev) => ({
           pendingApproval:

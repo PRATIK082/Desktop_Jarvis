@@ -13,6 +13,7 @@ import {
 import { useActStore } from "./stores/act";
 import { AnnotationCanvas } from "./components/enhance/AnnotationCanvas";
 import { ClocksPanel } from "./components/enhance/ClocksPanel";
+import { CommandRail } from "./components/enhance/CommandDeck";
 import { CompanionOverlay } from "./components/enhance/CompanionOverlay";
 import { ConfirmationPill } from "./components/enhance/ConfirmationPill";
 import { DoctorPanel } from "./components/enhance/DoctorPanel";
@@ -839,7 +840,7 @@ export default function App() {
   }, [pendingApproval]);
 
   return (
-    <div className="min-h-screen bg-surface-deep text-light font-sans selection:bg-accent-cyan/30">
+    <div className="command-shell min-h-screen bg-surface-deep font-sans text-light selection:bg-accent-cyan/30">
       <a href="#main-content" id="skip-to-content">
         Skip to content
       </a>
@@ -850,7 +851,7 @@ export default function App() {
       {/* Main content area */}
       <main
         id="main-content"
-        className={`flex-1 p-6 relative min-h-[calc(100vh-80px)] pb-24 ${
+        className={`command-main relative min-h-[calc(100vh-80px)] flex-1 p-6 pb-28 ${
           layoutPrefs.navCollapsed ? "md:pl-16" : "md:pl-64"
         }`}
         role="main"
@@ -866,7 +867,16 @@ export default function App() {
           onOpenGuide={openOnboarding}
         />
 
-        {renderScreen()}
+        <div className="command-workspace">
+          <div className="command-primary">{renderScreen()}</div>
+          <aside
+            className="command-rail scrollbar-hud"
+            aria-label="Command deck"
+            tabIndex={0}
+          >
+            <CommandRail />
+          </aside>
+        </div>
 
         {/* Approval card (floating, centered) */}
         {pendingApproval && (
@@ -904,14 +914,19 @@ export default function App() {
 
         {/* Error banner */}
         {lastError && (
-          <div className="fixed top-6 left-1/2 -translate-x-1/2 z-50 w-full max-w-lg p-4 rounded-lg border border-status-error/30 bg-status-error/10">
+          <div
+            className="hud-alert fixed left-1/2 top-6 z-50 w-full max-w-lg -translate-x-1/2 p-4"
+            role="alert"
+          >
             <div className="flex items-start gap-3">
-              <span className="text-status-error">⚠</span>
-              <div className="flex-1">
+              <span className="text-status-error" aria-hidden="true">
+                ⚠
+              </span>
+              <div className="min-w-0 flex-1">
                 <p className="text-sm font-medium text-light">
                   {lastError.code}
                 </p>
-                <p className="text-xs text-surface-panel">
+                <p className="break-words text-xs text-status-idle">
                   {lastError.message}
                 </p>
               </div>
@@ -1028,7 +1043,7 @@ function ConversationsScreen() {
   }, [loadConversationSessions]);
 
   return (
-    <Card>
+    <Card className="hud-screen-card">
       <CardHeader title="Conversations" subtitle="Your conversation history" />
       <div className="p-4 grid gap-4 md:grid-cols-[16rem_1fr]">
         {/* Saved sessions — persisted by the sidecar, reopenable after restart. */}
@@ -1130,7 +1145,7 @@ function ConversationsScreen() {
 }
 function MemoryScreen() {
   return (
-    <Card>
+    <Card className="hud-screen-card">
       <CardHeader title="Memory" subtitle="Explicit long-term memories" />
       <div className="p-4 text-surface-panel text-sm">
         Memory CRUD will render here. Memories are stored locally and can be
@@ -1141,7 +1156,7 @@ function MemoryScreen() {
 }
 function KnowledgeScreen() {
   return (
-    <Card>
+    <Card className="hud-screen-card">
       <CardHeader title="Knowledge" subtitle="Indexed documents and RAG" />
       <div className="p-4 text-surface-panel text-sm">
         Document indexing and retrieval will render here.
@@ -1151,7 +1166,7 @@ function KnowledgeScreen() {
 }
 function AutomationsScreen() {
   return (
-    <Card>
+    <Card className="hud-screen-card">
       <CardHeader title="Automations" subtitle="Reminders and timers" />
       <div className="p-4 text-surface-panel text-sm">
         Scheduler UI will render here (Phase 8 backend ready).
@@ -1162,13 +1177,13 @@ function AutomationsScreen() {
 function ActivityScreen() {
   return (
     <div className="space-y-4">
-      <Card>
+      <Card className="hud-screen-card">
         <CardHeader title="Activity" subtitle="Action history and audit log" />
         <div className="p-4 text-surface-panel text-sm">
           Activity log will render here with filters and clear history.
         </div>
       </Card>
-      <Card>
+      <Card className="hud-screen-card">
         <CardHeader
           title="Action steps"
           subtitle="Latest script outcomes, pending confirmations, and tasks"
@@ -1276,7 +1291,7 @@ function ModelsScreen() {
 
   return (
     <div className="space-y-4">
-      <Card>
+      <Card className="hud-screen-card">
         <CardHeader
           title="Models"
           subtitle={
@@ -1347,7 +1362,7 @@ function ModelsScreen() {
           )}
         </div>
       </Card>
-      <Card>
+      <Card className="hud-screen-card">
         <CardHeader
           title="Audio providers"
           subtitle="Local speech pipeline status"
@@ -1523,7 +1538,7 @@ function CredentialSettings() {
   };
 
   return (
-    <Card>
+    <Card className="hud-screen-card">
       <CardHeader
         title="Cloud provider credentials"
         subtitle="Stored in your operating-system credential vault"
@@ -1697,7 +1712,7 @@ function SettingsScreen() {
   }, [inputDeviceId]);
   return (
     <div className="space-y-4">
-      <Card>
+      <Card className="hud-screen-card">
         <CardHeader title="Appearance" subtitle="HUD accent color" />
         <div className="p-4 space-y-3 text-sm">
           <div
@@ -1749,7 +1764,7 @@ function SettingsScreen() {
           </label>
         </div>
       </Card>
-      <Card>
+      <Card className="hud-screen-card">
         <CardHeader title="Settings" subtitle="Voice and interface" />
         <div className="p-4 space-y-3 text-sm">
           <label className="flex items-center justify-between gap-4">
@@ -1834,7 +1849,7 @@ function SettingsScreen() {
           </label>
         </div>
       </Card>
-      <Card>
+      <Card className="hud-screen-card">
         <CardHeader title="Layout" subtitle="Adaptive workspace" />
         <div className="p-4 space-y-3 text-sm">
           <label className="flex items-center justify-between gap-4">
@@ -1886,7 +1901,7 @@ function SettingsScreen() {
           </label>
         </div>
       </Card>
-      <Card>
+      <Card className="hud-screen-card">
         <CardHeader title="Microphone" subtitle="Input device selection" />
         <div className="p-4 space-y-3 text-sm">
           {!micPermissionGranted && (
@@ -1960,7 +1975,7 @@ function SettingsScreen() {
         </div>
       </Card>
       <CredentialSettings />
-      <Card>
+      <Card className="hud-screen-card">
         <CardHeader
           title="Desktop actions"
           subtitle="Choose how JARVIS may act on this computer"
@@ -1978,7 +1993,7 @@ function SettingsScreen() {
       </Card>
       <UserDataPanel />
       <DoctorPanel />
-      <Card>
+      <Card className="hud-screen-card">
         <CardHeader
           title="Privacy"
           subtitle="Everything stays on this machine"

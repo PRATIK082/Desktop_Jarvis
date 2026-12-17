@@ -23,7 +23,12 @@ from typing import Any
 import pytest
 
 from jarvis.audio.providers import ResilientSTT
-from jarvis.orchestration.events import AssistantEvent, ToolResultEvent, TranscriptEvent
+from jarvis.orchestration.events import (
+    ActStateEvent,
+    AssistantEvent,
+    ToolResultEvent,
+    TranscriptEvent,
+)
 from jarvis.orchestration.orchestrator import (
     _UNVERIFIED_ACTION_REPLY,
     Orchestrator,
@@ -356,3 +361,178 @@ async def test_failed_act_tool_result_is_forwarded_to_ui() -> None:
     assert result_events[0].success is False
     assert result_events[0].verdict == "failed"
     assert result_events[0].result == _FailedActTool.payload
+    state_events = [event for event in events if isinstance(event, ActStateEvent)]
+    assert len(state_events) == 1
+    assert state_events[0].request_id == "r-act"
+    assert state_events[0].conversation_id == "c1"
+    assert state_events[0].mode in {"drive", "dry_run", "background", "guide"}
+    result_index = events.index(result_events[0])
+    state_index = events.index(state_events[0])
+    assert state_index > result_index
+
+
+class _PendingActTool(Tool):
+    payload: dict[str, Any] = {
+        "ok": True,
+        "mode": "drive",
+        "outcomes": [
+            {
+                "line": 1,
+                "raw": 'delete "notes.txt"',
+                "verb": "delete",
+                "status": "awaiting_confirmation",
+                "message": "needs confirmation",
+            }
+        ],
+        "annotations": [],
+        "pending": {
+            "id": "p1",
+            "command_line": 1,
+            "command_raw": 'delete "notes.txt"',
+            "reason": "destructive action",
+            "expires_at": 1234567890.0,
+            "ttl_s": 30.0,
+        },
+    }
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result=dict(self.payload),
+            message="Confirmation required for line 1",
+            verdict="ask",
+        )
+
+
+class _ActOnlyProposal:
+    def __init__(self, script: str) -> None:
+        self.script = script
+
+    async def chat_structured(self, **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        return {
+            "tool_calls": [{"tool_id": "act", "arguments": {"script": self.script}}],
+            "text": "",
+        }
+
+
+def _act_definition() -> ToolDefinition:
+    return ToolDefinition(
+        id="act",
+        description="run a desktop script",
+        input_schema={
+            "type": "object",
+            "properties": {"script": {"type": "string"}},
+            "required": ["script"],
+        },
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category="desktop_control",
+        timeout_s=5.0,
+        group="core",
+    )
+
+
+@pytest.mark.asyncio
+async def test_pending_act_result_asks_for_voice_confirmation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakePendingService:
+        def state(self) -> dict[str, Any]:
+            return {
+                "mode": "drive",
+                "pending": dict(_PendingActTool.payload["pending"]),
+                "tasks": [],
+                "notes": [],
+            }
+
+    monkeypatch.setattr(
+        "jarvis.act.service.get_act_service", _FakePendingService, raising=False
+    )
+    registry = ToolRegistry()
+    registry.register(_PendingActTool(_act_definition()))
+    orchestrator = Orchestrator(
+        ollama=_ActOnlyProposal('delete "notes.txt"'),
+        registry=registry,
+        policy=PolicyEngine(),
+    )
+    events: list[AssistantEvent] = []
+    should_stop, response = await orchestrator._handle_tool_category(  # noqa: SLF001
+        messages=[],
+        category="local_action",
+        context={},
+        request_id="r-pending",
+        conversation_id="c1",
+        turn=_turn(),
+        events=events,
+        model="m",
+    )
+    assert should_stop is True
+    assert "confirm" in response.lower()
+    assert "cancel" in response.lower()
+    assert 'delete "notes.txt"' in response
+    state_events = [event for event in events if isinstance(event, ActStateEvent)]
+    assert len(state_events) == 1
+    assert state_events[0].pending is not None
+    assert state_events[0].pending.get("id") == "p1"
+
+
+@pytest.mark.asyncio
+async def test_act_execution_emits_service_state_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeService:
+        def state(self) -> dict[str, Any]:
+            return {
+                "mode": "guide",
+                "pending": None,
+                "tasks": [{"title": "demo", "status": "open", "active": True}],
+                "notes": ["note one"],
+            }
+
+    monkeypatch.setattr(
+        "jarvis.act.service.get_act_service", _FakeService, raising=False
+    )
+    registry = ToolRegistry()
+    registry.register(
+        _DoneTool(
+            ToolDefinition(
+                id="act",
+                description="run a desktop script",
+                input_schema={
+                    "type": "object",
+                    "properties": {"script": {"type": "string"}},
+                    "required": ["script"],
+                },
+                result_schema={"type": "object"},
+                risk_level=RiskLevel.LEVEL_2,
+                permission_category="desktop_control",
+                timeout_s=5.0,
+            )
+        )
+    )
+    orchestrator = Orchestrator(
+        ollama=_ActOnlyProposal("say done"), registry=registry, policy=PolicyEngine()
+    )
+    events: list[AssistantEvent] = []
+    await orchestrator._handle_tool_category(  # noqa: SLF001
+        messages=[],
+        category="local_action",
+        context={},
+        request_id="r-state",
+        conversation_id="c-state",
+        turn=_turn(),
+        events=events,
+        model="m",
+    )
+    state_events = [event for event in events if isinstance(event, ActStateEvent)]
+    assert len(state_events) == 1
+    event = state_events[0]
+    assert event.mode == "guide"
+    assert event.pending is None
+    assert event.tasks == [{"title": "demo", "status": "open", "active": True}]
+    assert event.notes == ["note one"]
+    assert event.request_id == "r-state"
+    assert event.conversation_id == "c-state"

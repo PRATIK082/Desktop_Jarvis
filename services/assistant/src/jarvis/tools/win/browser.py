@@ -54,6 +54,7 @@ _MIN_TOKEN_LENGTH = 3
 
 # The script's own words for "there was no browser window to navigate".
 _DETAIL_NO_WINDOW = "no_browser_window"
+_DETAIL_FOCUS_FAILED = "focus_failed"
 
 # The bridge can fail as PowerShellError, a subprocess timeout, or an OSError
 # when the host refuses to start PowerShell at all.
@@ -98,6 +99,24 @@ public class JarvisBrowserApi
     public static extern bool SetForegroundWindow(IntPtr hWnd);
 
     [DllImport("user32.dll")]
+    private static extern IntPtr GetForegroundWindow();
+
+    [DllImport("user32.dll")]
+    private static extern bool BringWindowToTop(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SetActiveWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+
+    [DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [DllImport("user32.dll")]
+    private static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint processId);
+
+    [DllImport("user32.dll")]
     private static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
 
     [DllImport("user32.dll")]
@@ -108,6 +127,55 @@ public class JarvisBrowserApi
         StringBuilder buffer = new StringBuilder(1024);
         GetWindowTextW(hWnd, buffer, buffer.Capacity);
         return buffer.ToString();
+    }
+
+    public static string ProcessNameOf(IntPtr hWnd)
+    {
+        try
+        {
+            uint processId;
+            GetWindowThreadProcessId(hWnd, out processId);
+            if (processId == 0) { return string.Empty; }
+            return System.Diagnostics.Process.GetProcessById((int)processId).ProcessName;
+        }
+        catch
+        {
+            return string.Empty;
+        }
+    }
+
+    public static bool FocusWindow(IntPtr hWnd)
+    {
+        if (hWnd == IntPtr.Zero) { return false; }
+        if (IsIconic(hWnd)) { ShowWindow(hWnd, 9); }
+        if (GetForegroundWindow() == hWnd) { return true; }
+        uint ignored;
+        uint fgThread = GetWindowThreadProcessId(GetForegroundWindow(), out ignored);
+        uint targetThread = GetWindowThreadProcessId(hWnd, out ignored);
+        uint currentThread = GetCurrentThreadId();
+        bool attachedFg = false;
+        bool attachedTarget = false;
+        try
+        {
+            if (fgThread != 0 && fgThread != currentThread)
+            {
+                attachedFg = AttachThreadInput(currentThread, fgThread, true);
+            }
+            if (targetThread != 0 && targetThread != currentThread && targetThread != fgThread)
+            {
+                attachedTarget = AttachThreadInput(currentThread, targetThread, true);
+            }
+            ShowWindow(hWnd, 9);
+            BringWindowToTop(hWnd);
+            SetForegroundWindow(hWnd);
+            SetActiveWindow(hWnd);
+        }
+        finally
+        {
+            if (attachedTarget) { AttachThreadInput(currentThread, targetThread, false); }
+            if (attachedFg) { AttachThreadInput(currentThread, fgThread, false); }
+        }
+        return GetForegroundWindow() == hWnd;
     }
 
     public static IntPtr[] VisibleWindows()
@@ -143,6 +211,7 @@ $titleNeedle = ([string]$payload.title).Trim().ToLowerInvariant()
 $hostNeedle = ([string]$payload.host).Trim().ToLowerInvariant()
 $newTab = [bool]$payload.new_tab
 $browserNeedles = @('chrome', 'edge', 'firefox', 'brave', 'opera', 'vivaldi')
+$browserProcesses = @('chrome', 'msedge', 'firefox', 'brave', 'opera', 'vivaldi')
 
 # The host without "www." and without its TLD: a window title shows "YouTube",
 # not "youtube.com", so the short form is what can actually be matched.
@@ -159,21 +228,31 @@ function Get-BrowserName([string]$text) {
     return ''
 }
 
+function Get-BrowserProcessName([string]$name) {
+    $lower = $name.Trim().ToLowerInvariant()
+    if ($browserProcesses -contains $lower) { return $lower }
+    return ''
+}
+
 # EnumWindows returns windows in z-order, so the first candidate is the topmost
-# one: for a person that is the browser they used most recently.
+# one: for a person that is the browser they used most recently. A window only
+# counts as a browser when its process or title proves it, so a title filter
+# can never send keystrokes to an unrelated app that happens to share a word.
 $candidates = @()
 foreach ($handle in [JarvisBrowserApi]::VisibleWindows()) {
     $windowTitle = [JarvisBrowserApi]::TitleOf($handle)
-    $name = Get-BrowserName $windowTitle
+    $processName = [JarvisBrowserApi]::ProcessNameOf($handle)
+    $name = Get-BrowserProcessName $processName
+    if ($name.Length -eq 0) { $name = Get-BrowserName $windowTitle }
+    if ($name.Length -eq 0) { continue }
     if ($titleNeedle.Length -gt 0) {
         if (-not $windowTitle.ToLowerInvariant().Contains($titleNeedle)) { continue }
-    } elseif ($name.Length -eq 0) {
-        continue
     }
     $candidates += [pscustomobject]@{
         handle = $handle
         title = $windowTitle
         browser = $name
+        process = $processName
     }
 }
 
@@ -207,9 +286,17 @@ if ($null -eq $picked) { $picked = $candidates[0] }
 
 # The clipboard must hold the address before a single key is pressed: a paste
 # of the previous address would be worse than doing nothing.
-try {
-    Set-Clipboard -Value $url
-} catch {
+$clipboardOk = $false
+for ($attempt = 0; $attempt -lt 3; $attempt++) {
+    try {
+        Set-Clipboard -Value $url
+        $clipboardOk = $true
+        break
+    } catch {
+        Start-Sleep -Milliseconds 100
+    }
+}
+if (-not $clipboardOk) {
     [ordered]@{
         ok = $false
         detail = 'clipboard_unavailable'
@@ -227,7 +314,23 @@ if ([JarvisBrowserApi]::IsIconic($windowHandle)) {
     # SW_RESTORE: a minimised window ignores keystrokes.
     [void][JarvisBrowserApi]::ShowWindow($windowHandle, 9)
 }
-[void][JarvisBrowserApi]::SetForegroundWindow($windowHandle)
+$focused = [JarvisBrowserApi]::FocusWindow($windowHandle)
+if (-not $focused) {
+    Start-Sleep -Milliseconds 120
+    $focused = [JarvisBrowserApi]::FocusWindow($windowHandle)
+}
+if (-not $focused) {
+    # Never type into whatever happens to be in front: report the failure.
+    [ordered]@{
+        ok = $false
+        detail = 'focus_failed'
+        browser = [string]$picked.browser
+        before_title = $beforeTitle
+        after_title = [JarvisBrowserApi]::TitleOf($windowHandle)
+        url = $url
+    } | ConvertTo-Json -Compress
+    exit 0
+}
 Start-Sleep -Milliseconds 250
 
 # Ctrl+T first when a new tab was asked for: "open a new tab and search for X"
@@ -332,6 +435,115 @@ def _as_bool(value: Any, *, default: bool) -> bool:
     return default
 
 
+_SCHEME_PREFIX = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_ANY_SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+_IPV4_RE = re.compile(r"^\d{1,3}(?:\.\d{1,3}){3}$")
+_MAX_URL_LENGTH = 4096
+_MAX_HOST_LENGTH = 253
+_MAX_PORT_DIGITS = 5
+_MAX_IPV4_OCTET = 255
+_MIN_TLD_LENGTH = 2
+_MIN_DOMAIN_LABELS = 2
+_WRAPPER_LENGTH = 2
+_CONTROL_LIMIT = 0x20
+_DELETE_CODE = 0x7F
+
+
+def _looks_like_host(host: str) -> bool:
+    """True when ``host`` looks like a DNS name, ``localhost`` or an IPv4 address."""
+    if not host or len(host) > _MAX_HOST_LENGTH:
+        return False
+    if host.lower() == "localhost":
+        return True
+    if _IPV4_RE.match(host):
+        octets = [int(octet) for octet in host.split(".")]
+        return all(0 <= octet <= _MAX_IPV4_OCTET for octet in octets)
+    labels = host.split(".")
+    if len(labels) < _MIN_DOMAIN_LABELS:
+        return False
+    if not all(_LABEL_RE.match(label) for label in labels):
+        return False
+    tld = labels[-1]
+    return len(tld) >= _MIN_TLD_LENGTH and tld.isalpha()
+
+
+class _InvalidUrl(ValueError):
+    """Raised for an address that is not a usable http or https URL."""
+
+
+def _strip_url_wrappers(value: str) -> str:
+    """Remove quotes or angle brackets a model wrapped around an address."""
+    if len(value) >= _WRAPPER_LENGTH and value[0] == value[-1] and value[0] in "\"'":
+        value = value[1:-1].strip()
+    if len(value) >= _WRAPPER_LENGTH and value[0] == "<" and value[-1] == ">":
+        value = value[1:-1].strip()
+    return value
+
+
+def _bare_url_candidate(value: str) -> str:
+    """Turn a scheme-less address such as ``gmail.com/x#y`` into an absolute URL."""
+    if _ANY_SCHEME.match(value):
+        host_head, _, port_tail = value.partition(":")
+        if not host_head or not port_tail[:1].isdigit():
+            raise _InvalidUrl
+    if "@" in value:
+        raise _InvalidUrl
+    authority = re.split(r"[/?#]", value, maxsplit=1)[0]
+    if not authority:
+        raise _InvalidUrl
+    host_part = authority
+    if ":" in authority:
+        host_head, port = authority.rsplit(":", 1)
+        if not port.isdigit() or len(port) > _MAX_PORT_DIGITS:
+            raise _InvalidUrl
+        host_part = host_head
+    if not _looks_like_host(host_part):
+        raise _InvalidUrl
+    if host_part.lower() == "localhost" or _IPV4_RE.match(host_part):
+        return "http://" + value
+    return "https://" + value
+
+
+def _normalize_url(raw: str) -> tuple[str, str]:
+    """Return ``(absolute_url, host)`` for a web address, or raise ``ValueError``.
+
+    Bare domains such as ``gmail.com`` or ``mail.google.com/mail/u/0/#inbox``
+    get an ``https://`` scheme; query strings and fragments stay byte-for-byte
+    intact. Non-web schemes (``javascript:``, ``file://``, ``chrome://`` and
+    friends) are refused instead of being guessed at.
+    """
+    value = _strip_url_wrappers(raw.strip())
+    if not value or len(value) > _MAX_URL_LENGTH:
+        raise _InvalidUrl
+    if any(
+        ch.isspace() or ord(ch) < _CONTROL_LIMIT or ord(ch) == _DELETE_CODE for ch in value
+    ):
+        raise _InvalidUrl
+
+    if _SCHEME_PREFIX.match(value):
+        scheme, _, rest = value.partition("://")
+        if scheme.lower() not in {"http", "https"} or not rest:
+            raise _InvalidUrl
+        candidate = f"{scheme.lower()}://{rest}"
+    elif value.startswith("//"):
+        candidate = "https:" + value
+    else:
+        candidate = _bare_url_candidate(value)
+
+    try:
+        parts = urlsplit(candidate)
+        host = parts.hostname or ""
+        _ = parts.port  # raises ValueError for a malformed port
+    except ValueError as exc:
+        raise _InvalidUrl from exc
+    if parts.scheme not in {"http", "https"} or not host:
+        raise _InvalidUrl
+    if any(ch.isspace() for ch in host):
+        raise _InvalidUrl
+    return candidate, host.lower()
+
+
 def _host_of(url: str) -> str:
     """The lower-cased host inside an absolute URL, or ``""`` when unreadable."""
     try:
@@ -404,25 +616,33 @@ def _foreground_title(*, timeout: float) -> str:
 
 
 def _launch_url(url: str, *, timeout: float) -> subprocess.CompletedProcess[str]:
-    """Open the address in a new window; the URL is a quoted value, not code."""
-    return run_powershell(f"Start-Process -FilePath {ps_quote(url)}", timeout=timeout)
+    """Open the address in the default browser; the URL is a quoted value, not code."""
+    script = "$ErrorActionPreference = 'Stop'\n" + f"Start-Process -FilePath {ps_quote(url)}"
+    return run_powershell(script, timeout=timeout)
 
 
 # ── verification ────────────────────────────────────────────────────────
 
 
-def _await_title(url: str) -> str | None:
-    """Poll the foreground title until it proves the page loaded, or time out."""
+def _await_title(url: str, *, before_title: str = "") -> str | None:
+    """Poll the foreground title until it proves the page loaded, or time out.
+
+    A title equal to the page that was already showing is never proof: another
+    Google page can contain the word "google" while a mail.google.com address
+    is still loading, so the title has to change as well as match.
+    """
     tokens = _host_tokens(url) or _query_tokens(url)
     if not tokens:
         return None
+    baseline = _page_title(before_title).strip().lower()
     deadline = time.monotonic() + _VERIFY_TIMEOUT_S
     while True:
         try:
             title = _foreground_title(timeout=_READ_TIMEOUT_S)
         except _BRIDGE_ERRORS:
             return None
-        if _title_matches(_page_title(title), tokens):
+        page = _page_title(title)
+        if _title_matches(page, tokens) and page.strip().lower() != baseline:
             return title
         if time.monotonic() >= deadline:
             return None
@@ -476,16 +696,17 @@ class BrowseTo(Tool):
     def _run(self, args: dict[str, Any], start: float) -> ToolResult:  # noqa: PLR0911
         """Each refusal names one exact reason; that is why there are many exits."""
         tool_id = self.definition.id
-        url = str(args.get("url") or "").strip()
-        host = _host_of(url)
-        if not url.startswith(("http://", "https://")) or not host:
+        raw_url = str(args.get("url") or "").strip()
+        try:
+            url, host = _normalize_url(raw_url)
+        except ValueError:
             return _build(
                 tool_id,
                 start=start,
                 ok=False,
                 verdict="ask",
                 error_code="invalid_url",
-                message="I need a full web address that starts with http or https.",
+                message="I need a web address like example.com or https://example.com.",
             )
         if not _is_windows():
             return _build(
@@ -517,9 +738,12 @@ class BrowseTo(Tool):
             )
 
         if not data.get("ok"):
-            # No window to reuse means a new window, and the user is told so;
-            # claiming reuse that never happened would be a lie.
-            if str(data.get("detail") or "") == _DETAIL_NO_WINDOW:
+            # No window to reuse, or a window Windows refused to bring forward,
+            # means handing the address to the default browser instead. The
+            # user is told it opened in a new window: claiming reuse that never
+            # happened would be a lie.
+            detail = str(data.get("detail") or "")
+            if detail in {_DETAIL_NO_WINDOW, _DETAIL_FOCUS_FAILED}:
                 return self._launch(url, host, start)
             return _build(
                 tool_id,
@@ -573,8 +797,9 @@ class BrowseTo(Tool):
         new_tab: bool = False,
     ) -> ToolResult:
         label = _display_host(host)
-        seen = _await_title(url)
-        fallback_title = str(data.get("after_title") or data.get("before_title") or "")
+        before_title = str(data.get("before_title") or "")
+        seen = _await_title(url, before_title=before_title)
+        fallback_title = str(data.get("after_title") or before_title)
         result: dict[str, Any] = {
             "url": url,
             "hostname": host,

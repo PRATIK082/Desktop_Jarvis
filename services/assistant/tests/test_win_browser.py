@@ -85,7 +85,15 @@ def _install(monkeypatch: pytest.MonkeyPatch, bridge: _FakeBridge) -> _FakeBridg
 
 @pytest.mark.parametrize(
     "url",
-    ["chrome://settings", "youtube.com/results", "file:///C:/notes.txt", ""],
+    [
+        "chrome://settings",
+        "file:///C:/notes.txt",
+        "javascript:alert(1)",
+        "mailto:me@example.com",
+        "ftp://example.com/file",
+        "not a url",
+        "",
+    ],
 )
 def test_an_address_that_is_not_a_web_page_is_refused(
     monkeypatch: pytest.MonkeyPatch, url: str
@@ -101,6 +109,86 @@ def test_an_address_that_is_not_a_web_page_is_refused(
     # Nothing ran: no script, no launch, no keystroke.
     assert bridge.browse_calls == []
     assert bridge.launch_calls == []
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        ("gmail.com", "https://gmail.com"),
+        ("www.google.com/search?q=cats", "https://www.google.com/search?q=cats"),
+        ("youtube.com/results?search_query=cats", "https://youtube.com/results?search_query=cats"),
+        (
+            "mail.google.com/mail/u/0/#inbox",
+            "https://mail.google.com/mail/u/0/#inbox",
+        ),
+        (
+            "https://mail.google.com/mail/u/0/#inbox",
+            "https://mail.google.com/mail/u/0/#inbox",
+        ),
+        ("HTTPS://Example.COM/Path", "https://Example.COM/Path"),
+        ("example.com:8443/x", "https://example.com:8443/x"),
+        ("localhost:3000/demo", "http://localhost:3000/demo"),
+    ],
+)
+def test_bare_domains_and_addresses_are_normalized(
+    monkeypatch: pytest.MonkeyPatch, raw: str, expected: str
+) -> None:
+    bridge = _install(monkeypatch, _FakeBridge())
+    monkeypatch.setattr(browser_mod, "_VERIFY_TIMEOUT_S", 0.0)
+    bridge.browse_reply["url"] = expected
+
+    result = _registry().execute("browse_to", {"url": raw})
+
+    assert result.ok is True
+    assert bridge.browse_calls[0]["url"] == expected
+    assert result.result["url"] == expected
+    # The normalized address is what the browser is told to open, and the
+    # fragment/query part survives untouched.
+    if "#" in expected:
+        assert bridge.browse_calls[0]["url"].endswith("#inbox")
+
+
+def test_gmail_fragment_launches_unchanged(monkeypatch: pytest.MonkeyPatch) -> None:
+    bridge = _install(monkeypatch, _FakeBridge())
+    bridge.browse_reply = {"ok": False, "detail": "no_browser_window"}
+
+    result = _registry().execute(
+        "browse_to", {"url": "mail.google.com/mail/u/0/#inbox"}
+    )
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert bridge.launch_calls == ["https://mail.google.com/mail/u/0/#inbox"]
+
+
+def test_a_focus_failure_falls_back_to_the_default_browser(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bridge = _install(monkeypatch, _FakeBridge())
+    bridge.browse_reply = {"ok": False, "detail": "focus_failed"}
+
+    result = _registry().execute("browse_to", {"url": _URL})
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["reused"] is False
+    assert bridge.launch_calls == [_URL]
+    assert bridge.title_calls == 0
+
+
+def test_a_google_page_that_was_already_open_does_not_verify_gmail(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bridge = _install(monkeypatch, _FakeBridge())
+    monkeypatch.setattr(browser_mod, "_VERIFY_TIMEOUT_S", 0.0)
+    url = "https://mail.google.com/mail/u/0/#inbox"
+    bridge.browse_reply["before_title"] = "Google Docs - Google Chrome"
+    bridge.titles = ["Google Docs - Google Chrome"]
+
+    result = _registry().execute("browse_to", {"url": url})
+
+    assert result.verdict == "unverified"
+    assert result.error_code == "navigation_unverified"
 
 
 def test_a_found_browser_is_navigated_in_place(monkeypatch: pytest.MonkeyPatch) -> None:

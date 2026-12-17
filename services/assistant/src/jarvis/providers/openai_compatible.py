@@ -18,6 +18,7 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from jarvis.providers.safety import LLMProviderError
+from jarvis.providers.structured_parse import extract_json_object
 
 DEFAULT_TIMEOUT_S = 45.0
 MAX_RETRIES = 2
@@ -333,11 +334,8 @@ class OpenAICompatibleProvider:
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str):
             raise _provider_error("provider_malformed_response")
-        try:
-            result = json.loads(content)
-        except json.JSONDecodeError as exc:
-            raise _provider_error("provider_malformed_response") from exc
-        if not isinstance(result, dict):
+        result = extract_json_object(content)
+        if result is None:
             raise _provider_error("provider_malformed_response")
         return result
 

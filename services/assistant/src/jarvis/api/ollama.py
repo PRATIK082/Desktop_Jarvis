@@ -21,6 +21,7 @@ import httpx
 
 from jarvis.config import settings
 from jarvis.providers.safety import LLMProviderError, sanitize_untrusted_output
+from jarvis.providers.structured_parse import extract_json_object
 
 HTTP_OK = 200
 HTTP_NOT_FOUND = 404
@@ -386,14 +387,19 @@ class OllamaClient:
             if not isinstance(content, str) or not content.strip():
                 _msg = "chat response missing text content"
                 raise OllamaMalformedOutputError(_msg)
-            try:
-                parsed: dict[str, object] = json.loads(content)
-            except json.JSONDecodeError as exc:
-                _msg = f"model output is not valid JSON: {exc}"
-                raise OllamaMalformedOutputError(_msg) from exc
-            if not isinstance(parsed, dict):
-                _msg = "model output JSON is not an object"
-                raise OllamaMalformedOutputError(_msg)
+            parsed: dict[str, object] | None = extract_json_object(content)
+            if parsed is None:
+                # Preserve strict failure semantics for truly non-JSON output
+                # and for valid JSON that is not an object.
+                try:
+                    raw: object = json.loads(content)
+                except json.JSONDecodeError as exc:
+                    _msg = f"model output is not valid JSON: {exc}"
+                    raise OllamaMalformedOutputError(_msg) from exc
+                if not isinstance(raw, dict):
+                    _msg = "model output JSON is not an object"
+                    raise OllamaMalformedOutputError(_msg)
+                parsed = cast(dict[str, object], raw)
             _validate_against_schema(parsed, schema)
             return parsed
 
