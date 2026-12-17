@@ -5,6 +5,10 @@ import {
   voiceStateTimeout,
 } from "../../stores/assistant";
 import type { TurnMode, VoiceState } from "../../stores/assistant";
+import { useActStore } from "../../stores/act";
+import { MODE_META } from "../enhance/format";
+import { ModeSwitcher } from "../enhance/ModeSwitcher";
+import { TaskSteps } from "../enhance/TaskSteps";
 import { VoiceOrb } from "../voice/VoiceOrb";
 
 // Minimal Web Speech API shapes (not in this project's TS DOM lib).
@@ -390,11 +394,15 @@ export function micButtonListening(args: {
   return args.continuousListening && args.micPermissionGranted;
 }
 
-export function LeftNav() {
+export function LeftNav({ onOpenGuide }: { onOpenGuide?: () => void } = {}) {
   const { activeScreen, setActiveScreen, ollamaHealthy, micEnabled } =
     useAssistantStore();
   const { prefs } = useLayoutPrefs();
   const collapsed = prefs.navCollapsed;
+  const handleOpenGuide = () => {
+    if (onOpenGuide) onOpenGuide();
+    else window.dispatchEvent(new Event("jarvis:open-onboarding"));
+  };
 
   return (
     <nav
@@ -441,6 +449,20 @@ export function LeftNav() {
       </div>
 
       <div className="p-3 border-t border-surface-panel">
+        <button
+          type="button"
+          onClick={handleOpenGuide}
+          title={collapsed ? "Open guide" : undefined}
+          aria-label="Open guide"
+          className={`mb-2 flex w-full items-center gap-3 rounded-lg px-3 py-2 text-sm text-surface-panel transition-colors hover:bg-surface-panel hover:text-accent-cyan ${
+            collapsed ? "justify-center" : ""
+          }`}
+        >
+          <span className="w-5 text-center" aria-hidden="true">
+            📖
+          </span>
+          {!collapsed && <span>Guide</span>}
+        </button>
         <CardStatusRow label="Ollama" healthy={ollamaHealthy} />
         <CardStatusRow label="Microphone" healthy={micEnabled} />
       </div>
@@ -468,9 +490,11 @@ function CardStatusRow({
 export function TelemetryHeader({
   title,
   subtitle,
+  onOpenGuide,
 }: {
   title: string;
   subtitle: string;
+  onOpenGuide?: () => void;
 }) {
   const {
     state,
@@ -653,22 +677,37 @@ export function TelemetryHeader({
           </div>
         </div>
       </div>
-      <div className="flex flex-wrap items-center gap-2 text-xs">
-        <Badge variant={isListeningState(state) ? "ok" : "idle"}>
-          {(state ?? "idle").replace(/_/g, " ")}
-        </Badge>
-        <Badge variant={sidecarConnected ? "ok" : "error"}>
-          {sidecarConnected ? "sidecar" : "no sidecar"}
-        </Badge>
-        <Badge variant={ollamaHealthy ? "ok" : "error"}>
-          {ollamaHealthy ? "ollama" : "ollama down"}
-        </Badge>
-        <Badge variant={selectedModel ? "idle" : "error"}>
-          {selectedModel ?? "no model"}
-        </Badge>
-        <Badge variant={micReady ? "ok" : "idle"}>
-          mic {micReady ? "ready" : "off"}
-        </Badge>
+      <div className="flex flex-col items-end gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-2 text-xs">
+          <Badge variant={isListeningState(state) ? "ok" : "idle"}>
+            {(state ?? "idle").replace(/_/g, " ")}
+          </Badge>
+          <Badge variant={sidecarConnected ? "ok" : "error"}>
+            {sidecarConnected ? "sidecar" : "no sidecar"}
+          </Badge>
+          <Badge variant={ollamaHealthy ? "ok" : "error"}>
+            {ollamaHealthy ? "ollama" : "ollama down"}
+          </Badge>
+          <Badge variant={selectedModel ? "idle" : "error"}>
+            {selectedModel ?? "no model"}
+          </Badge>
+          <Badge variant={micReady ? "ok" : "idle"}>
+            mic {micReady ? "ready" : "off"}
+          </Badge>
+        </div>
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <ModeSwitcher compact />
+          {onOpenGuide ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={onOpenGuide}
+              title="Open the quick guide"
+            >
+              Guide
+            </Button>
+          ) : null}
+        </div>
       </div>
     </header>
   );
@@ -2290,7 +2329,9 @@ export function RightPanel() {
   );
 }
 
-export function HomeDashboard() {
+export function HomeDashboard({
+  onOpenGuide,
+}: { onOpenGuide?: () => void } = {}) {
   const {
     state,
     ollamaHealthy,
@@ -2300,6 +2341,12 @@ export function HomeDashboard() {
     audioLevelAi,
     reducedMotion,
   } = useAssistantStore();
+  const actMode = useActStore((s) => s.mode);
+  const modeMeta = MODE_META[actMode] ?? MODE_META.dry_run;
+  const handleOpenGuide = () => {
+    if (onOpenGuide) onOpenGuide();
+    else window.dispatchEvent(new Event("jarvis:open-onboarding"));
+  };
 
   return (
     <div className="p-6 space-y-6">
@@ -2427,6 +2474,37 @@ export function HomeDashboard() {
             </svg>
             Push-to-talk
           </Button>
+        </div>
+      </Card>
+
+      <Card padding="lg">
+        <CardHeader
+          title="Guide & steps"
+          subtitle="Current desktop-action mode and the latest action plan"
+        />
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-start justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-[11px] uppercase tracking-wider text-surface-panel">
+                Act mode
+              </p>
+              <p className="text-sm font-medium text-light">{modeMeta.label}</p>
+              <p className="text-xs text-surface-panel">
+                {modeMeta.description}
+              </p>
+            </div>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={handleOpenGuide}
+              title="Open the quick guide"
+            >
+              Open guide
+            </Button>
+          </div>
+          <div className="border-t border-surface-panel pt-3">
+            <TaskSteps maxItems={5} />
+          </div>
         </div>
       </Card>
 

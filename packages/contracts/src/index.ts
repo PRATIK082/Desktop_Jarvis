@@ -20,7 +20,8 @@ export const AssistantState = {
   error: "error",
 } as const;
 
-export type AssistantState = (typeof AssistantState)[keyof typeof AssistantState];
+export type AssistantState =
+  (typeof AssistantState)[keyof typeof AssistantState];
 
 export interface StateTransitionEvent {
   type: "state_transition";
@@ -42,7 +43,13 @@ export interface AssistantErrorEvent {
 
 export interface LatencyMetricEvent {
   type: "latency_metric";
-  name: "wake_detection" | "transcription" | "first_llm_token" | "total_llm" | "first_audio" | "total_turn";
+  name:
+    | "wake_detection"
+    | "transcription"
+    | "first_llm_token"
+    | "total_llm"
+    | "first_audio"
+    | "total_turn";
   duration_ms: number;
   turn_id?: string;
 }
@@ -153,3 +160,166 @@ export const RISK_LEVEL_DESCRIPTIONS: Record<number, string> = {
   2: "Creates or changes local data; opens applications or URLs — preview required unless a narrow remembered rule exists.",
   3: "Destructive, security-sensitive, financial, credential-related, or privacy-sensitive — denied by default in this version.",
 };
+
+// ---------------------------------------------------------------------------
+// Desktop action ("act") companion contracts.
+// These mirror the JSON payloads served by jarvis.act / jarvis.userdata /
+// jarvis.diagnostics / jarvis.telemetry. Field names stay snake_case to match
+// the Python sidecar payloads verbatim; optional fields are permissive so
+// partial or evolving payloads still type-check.
+// ---------------------------------------------------------------------------
+
+export type ActMode = "dry_run" | "background" | "drive" | "guide";
+
+export const ACT_MODES: readonly ActMode[] = [
+  "dry_run",
+  "background",
+  "drive",
+  "guide",
+];
+
+export type ActOutcomeStatus =
+  | "planned"
+  | "done"
+  | "failed"
+  | "skipped"
+  | "blocked"
+  | "awaiting_confirmation"
+  | "annotated";
+
+export interface Annotation {
+  kind: string;
+  x?: number | null;
+  y?: number | null;
+  w?: number | null;
+  h?: number | null;
+  x2?: number | null;
+  y2?: number | null;
+  r?: number | null;
+  text?: string;
+  color?: string;
+  category?: string;
+  [key: string]: unknown;
+}
+
+export interface ActOutcome {
+  line: number;
+  raw: string;
+  verb: string;
+  status: ActOutcomeStatus | string;
+  message?: string;
+  annotation?: Annotation | null;
+  data?: Record<string, unknown>;
+}
+
+export interface PendingConfirmation {
+  id: string;
+  command_line: number;
+  command_raw: string;
+  reason: string;
+  /** Epoch seconds when the confirmation expires. */
+  expires_at: number;
+  ttl_s: number;
+}
+
+export interface ActTask {
+  title: string;
+  status: string;
+  active?: boolean;
+}
+
+export interface ActRunResult {
+  ok: boolean;
+  mode: ActMode;
+  outcomes: ActOutcome[];
+  annotations: Annotation[];
+  pending?: PendingConfirmation | null;
+  spoken?: string[];
+  notes?: string[];
+  done?: string | null;
+  telemetry?: Record<string, unknown>;
+  /** Optional; some payloads carry the task list alongside the result. */
+  tasks?: ActTask[];
+}
+
+export interface ActState {
+  mode: ActMode;
+  pending: PendingConfirmation | null;
+  tasks: ActTask[];
+  notes: string[];
+}
+
+/** Extra knobs accepted by POST /v1/act/run. */
+export interface ActRunExtra {
+  elements?: Array<Record<string, unknown>>;
+  screen_bounds?: Record<string, number>;
+  front_app?: string;
+  compose_like?: boolean;
+  sensitive_field?: boolean;
+  danger_target?: boolean;
+  /** Accepted for wire compatibility; the server ignores it and gates confirmations. */
+  confirm_enabled?: boolean;
+  /** Accepted for wire compatibility; only /v1/act/confirm can approve a gated step. */
+  confirmed?: boolean;
+}
+
+export interface UserBookmark {
+  name: string;
+  url: string;
+  aliases?: string[];
+}
+
+export interface UserShortcut {
+  phrase: string;
+  keys: string;
+  description?: string;
+}
+
+export interface UserApp {
+  name: string;
+  target: string;
+  aliases?: string[];
+}
+
+export interface UserDataSnapshot {
+  bookmarks: UserBookmark[];
+  shortcuts: UserShortcut[];
+  apps: UserApp[];
+  app_notes: Record<string, string[]>;
+  preferences: Record<string, string>;
+}
+
+export type DoctorCheckStatus = "ok" | "warn" | "fail";
+
+export interface DoctorCheck {
+  id: string;
+  label: string;
+  status: DoctorCheckStatus | string;
+  detail?: string;
+  fix?: string;
+}
+
+export interface DoctorReport {
+  healthy: boolean;
+  checks: DoctorCheck[];
+  generated_at: string;
+  platform: string;
+}
+
+export interface ClockEntry {
+  timestamp: string;
+  observation_ms: number;
+  transport_ms: number;
+  inference_ms: number;
+  dispatch_ms: number;
+  app_response_ms: number;
+  feedback_ms: number;
+  total_ms: number;
+  turn_id?: string | null;
+  mode?: string | null;
+  detail?: Record<string, unknown>;
+}
+
+export interface ClocksResponse {
+  entries: ClockEntry[];
+}

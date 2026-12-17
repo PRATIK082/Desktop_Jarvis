@@ -33,7 +33,6 @@ from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import quote_plus
 
 from jarvis.config import settings
 from jarvis.conversations import append_turn, get_conversation
@@ -54,9 +53,6 @@ from jarvis.providers.safety import LLMProviderError, sanitize_untrusted_output
 from jarvis.state import AWAITING_APPROVAL, EXECUTING, IDLE, THINKING
 from jarvis.telemetry.logger import get_logger, log_event
 from jarvis.tools.registry import (
-    ALLOWED_APPLICATIONS,
-    MAX_NEWS_ITEMS,
-    MAX_NEWS_ITEMS_REQUEST,
     ToolDefinition,
     ToolRegistry,
     ToolResult,
@@ -75,28 +71,10 @@ TOOL_PLAN_SCHEMA: dict[str, Any] = {
                 "properties": {
                     "tool_id": {
                         "type": "string",
-                        "enum": [
-                            "get_current_datetime",
-                            "get_system_information",
-                            "get_cpu_memory_disk_status",
-                            "list_allowed_directory",
-                            "read_allowed_text_file",
-                            "search_allowed_files",
-                            "search_local_memories",
-                            "search_indexed_documents",
-                            "list_running_applications",
-                            "get_clipboard_text",
-                            "open_application",
-                            "open_url",
-                            "create_text_file",
-                            "update_text_file",
-                            "copy_text_to_clipboard",
-                            "show_desktop_notification",
-                            "create_reminder",
-                            "cancel_reminder",
-                            "start_timer",
-                            "cancel_timer",
-                        ],
+                        "description": (
+                            "Exact id of a tool from the available tools list "
+                            "for this turn."
+                        ),
                     },
                     "arguments": {"type": "object"},
                 },
@@ -440,65 +418,11 @@ _PC_CONTROL_REQUEST = re.compile(
 
 # ── deterministic intent dispatch --------------------------------------------
 # High-frequency, unambiguous spoken requests are answered directly instead of
-# asking the model to pick one tool out of thirty-two. A 3B model asked to do
-# that answered with prose ("I will use the get_top_news tool..."), emitted
-# bare tool names as text ("start_timer 60 get_top_news general"), or picked
-# get_current_datetime for a news request. For these intents there is exactly
-# one correct tool, so no model judgement is needed.
-_NEWS_CATEGORY_HINTS: tuple[tuple[str, str], ...] = (
-    ("share market", "business"),
-    ("stock market", "business"),
-    ("business", "business"),
-    ("market", "business"),
-    ("technology", "technology"),
-    ("tech", "technology"),
-    ("science", "science"),
-    ("cricket", "sports"),
-    ("sport", "sports"),
-    ("world", "world"),
-)
-# The country decides the feed; the topic only narrows it. Checking "share
-# market" first used to send "top ten news of India from the share market" to
-# the BBC business feed, which answered with UK and US headlines.
-_INDIA_HINTS = ("india", "indian")
-_MARKET_HINTS = ("share market", "stock market", "market", "sensex", "nifty", "business")
-# "global share market news of USA" used to fall through to BBC business, which
-# is London coverage of the world. A US market request gets Google News US.
-_US_HINTS = (
-    "usa",
-    "u.s.",
-    "united states",
-    "america",
-    "american",
-    "wall street",
-    "nasdaq",
-    "dow jones",
-)
-# "top 10 news" / "top ten news" / "10 headlines" / "brief me in three points":
-# the feed decides how many actually exist. Spoken requests say "ten", not "10".
-_NUMBER_WORDS = {
-    "one": 1,
-    "two": 2,
-    "three": 3,
-    "four": 4,
-    "five": 5,
-    "six": 6,
-    "seven": 7,
-    "eight": 8,
-    "nine": 9,
-    "ten": 10,
-}
-# Only a real number word may stand in for a count: the loose "[a-z]+" form let
-# "share market news" read "market" as the count and fall back to eight.
-_COUNT_TOKEN = rf"(?:\d{{1,2}}|{'|'.join(_NUMBER_WORDS)})"
-_TOP_N_REQUEST = re.compile(
-    rf"\btop\s+({_COUNT_TOKEN})\b"
-    rf"|\b({_COUNT_TOKEN})\s+(?:news|headlines|stories|points)\b"
-    rf"|\bin\s+({_COUNT_TOKEN})\s+(?:points|lines|sentences)\b",
-    re.IGNORECASE,
-)
+# asking the model to pick one tool. Only generic linguistic forms live here
+# (datetime, system controls, window arrangement, generic web search): every
+# app, site, shortcut, and data table is model-driven or user-data-driven.
 _OPEN_BROWSER_REQUEST = re.compile(
-    r"\b(?:open|launch|start)\b[^.]{0,24}\b(?:browser|chrome|edge|firefox)\b"
+    r"\b(?:open|launch|start)\b[^.]{0,24}\b(?:browser|internet|web)\b"
     r"|\b(?:go|take me) to (?:the )?(?:browser|internet|web)\b",
     re.IGNORECASE,
 )
@@ -506,7 +430,6 @@ _OPEN_BROWSER_REQUEST = re.compile(
 # anywhere after the verb keeps it working when speech adds filler ("open excel
 # sheet" arrives from the recogniser as "open excel seat").
 _OPEN_APP_VERB = re.compile(r"\b(?:open|launch|start|run|bring up)\b", re.IGNORECASE)
-_APP_NAMES_BY_LENGTH = tuple(sorted(ALLOWED_APPLICATIONS, key=len, reverse=True))
 _NETWORK_STATUS_INTENT = re.compile(
     r"\b(?:network|wifi|wi-fi|internet)\b[^.]{0,24}"
     r"\b(?:status|state|connected|connection|signal)\b"
@@ -521,17 +444,6 @@ _SYSTEM_STATUS_INTENT = re.compile(
     r"|\bsystem (?:information|info|status)\b",
     re.IGNORECASE,
 )
-_CATEGORY_LABELS = {
-    "general": "top",
-    "india": "Indian",
-    "india_business": "Indian business",
-    "us_business": "US market",
-    "business": "business",
-    "technology": "technology",
-    "science": "science",
-    "sports": "sports",
-    "world": "world",
-}
 # Which tool families are worth advertising for a sentence. The catalog used
 # to list every registered tool with its full argument schema; a 3B model
 # handed sixty tools picks the wrong one, so only the families the sentence
@@ -620,57 +532,12 @@ class DirectIntent:
     args: dict[str, Any] = field(default_factory=dict)
 
 
-def _news_category(text: str) -> str:
-    # "Indian news from the share market" is an Indian business request: the
-    # country decides the feed, so it is checked before the topic.
-    if any(hint in text for hint in _INDIA_HINTS):
-        if any(hint in text for hint in _MARKET_HINTS):
-            return "india_business"
-        return "india"
-    # A US market request is a US market request, not London coverage of it.
-    if any(hint in text for hint in _US_HINTS):
-        if any(hint in text for hint in _MARKET_HINTS):
-            return "us_business"
-        return "world"
-    for hint, category in _NEWS_CATEGORY_HINTS:
-        if hint in text:
-            return category
-    return "general"
-
-
-def _requested_news_count(text: str) -> int:
-    match = _TOP_N_REQUEST.search(text)
-    if match is None:
-        return MAX_NEWS_ITEMS
-    raw = (match.group(1) or match.group(2) or match.group(3) or "").lower()
-    try:
-        requested = int(raw)
-    except ValueError:
-        requested = _NUMBER_WORDS.get(raw, MAX_NEWS_ITEMS)
-    return max(1, min(requested, MAX_NEWS_ITEMS_REQUEST))
-
-
-def _named_app(text: str) -> str | None:
-    """Return the allowlisted application named anywhere in the sentence."""
-    for name in _APP_NAMES_BY_LENGTH:
-        if re.search(rf"\b{re.escape(name)}\b", text):
-            return name
-    return None
-
-
-def _requested_app(text: str) -> str | None:
-    """Return the allowlisted application named after an open/launch verb."""
-    if not _OPEN_APP_VERB.search(text):
-        return None
-    return _named_app(text)
-
-
-# "open blender" used to be dropped entirely: only the seventeen hardcoded
-# names matched, so anything else fell through to the model, which answered
-# "I cannot open applications". The installed-app catalog can resolve any real
-# name, so the spoken phrase is handed to launch_app instead.
+# Any spoken app name after an open/launch verb is handed to launch_app, which
+# resolves installed applications dynamically; there is no hardcoded app list.
 _APP_NAME_STOP = re.compile(
-    r"\b(?:and|then|to|for|please|now|in|on|with|so|because|again)\b", re.IGNORECASE
+    r"\b(?:and|then|to|for|please|now|in|on|with|so|because|again"
+    r"|sheet|workbook|spreadsheet|document|file|folder|window|app|application|tab)\b",
+    re.IGNORECASE,
 )
 _NON_APP_STARTS = frozenset(
     {
@@ -755,11 +622,6 @@ _CHART_TYPES = (
     ("area", "area"),
     ("line", "line"),
 )
-_RESUME_REQUEST = re.compile(
-    r"\b(?:create|make|write|draft|prepare|build|start|update|add|type|fill)\b[^.]{0,40}\b(?:resume|cv)\b"
-    r"|\bresume (?:template|format|draft)\b",
-    re.IGNORECASE,
-)
 # "write this in Word: <text>" appends exactly what was dictated. The text has
 # to be explicit: guessing that a long sentence is document content would type
 # ordinary conversation into the user's file.
@@ -778,34 +640,6 @@ _ACCESS_HINT = re.compile(
 )
 # Excel rejects sheet names over 31 characters.
 _MAX_SHEET_NAME = 31
-# A fixed skeleton: a resume template is a format, not invented history, so
-# every placeholder is a bracket the user fills in.
-_RESUME_TEMPLATE = "\n".join(  # noqa: FLY002 - a 25-line literal reads better as a tuple
-    (
-        "YOUR NAME",
-        "[City, Country] | [phone] | [email] | [LinkedIn]",
-        "",
-        "PROFESSIONAL SUMMARY",
-        "[Two lines: your role, years of experience, strongest result.]",
-        "",
-        "CORE SKILLS",
-        "[Skill one] | [Skill two] | [Skill three] | [Skill four]",
-        "",
-        "EXPERIENCE",
-        "[Job title] - [Company], [City] ([Month Year] - [Month Year])",
-        "- [Achievement with a number, for example: cut report time by 40%.]",
-        "- [Responsibility or second achievement.]",
-        "",
-        "[Job title] - [Company], [City] ([Month Year] - [Month Year])",
-        "- [Achievement.]",
-        "",
-        "EDUCATION",
-        "[Degree], [Institution], [Year]",
-        "",
-        "PROJECTS",
-        "[Project name] - [One line on what it does and the stack.]",
-    )
-)
 
 
 def _new_sheet_name(text: str) -> str | None:
@@ -938,30 +772,58 @@ _SNAP_RIGHT_REQUEST = re.compile(
 )
 
 
-# A spoken browser name is a PROCESS, not a window title: no Edge window is
-# called "browser" (it reads "Wikipedia - Microsoft Edge"), so matching the
-# title is why "minimize the second web browser" always failed.
-_BROWSER_PROCESS: dict[str, str] = {
-    "web browser": "",
-    "browser": "",
-    "google chrome": "chrome",
-    "chrome": "chrome",
-    "edge": "msedge",
-    "firefox": "firefox",
-    "brave": "brave",
-    "opera": "opera",
-}
+# Generic target extraction for window arrangement: the phrase between the
+# action verb and a preposition/qualifier is treated as a title fragment.
+# Empty means "the window in front". No app-name or process lookup tables.
+_WINDOW_ACTION_VERB = re.compile(
+    r"\b(?:maximi[sz]e|minimi[sz]e|restore|unmaximi[sz]e|cent(?:er|re)"
+    r"|move|put|send|shift|drag|snap|arrange|throw)\b",
+    re.IGNORECASE,
+)
+_WINDOW_TARGET_STOP = re.compile(
+    r"\b(?:to|on|onto|into|in|at|for|from|that|which|who|is|are|opened|open"
+    r"|left|right|top|bottom|half|side|quarter|corner|screen|monitor|display"
+    r"|and|then|please|now|so|because)\b",
+    re.IGNORECASE,
+)
+_WINDOW_TARGET_LEAD = re.compile(
+    r"^(?:the|my|a|an|this|that|current|active|first|1st|second|2nd|third|3rd"
+    r"|fourth|4th|fifth|5th|opened|open)\b[\s,]*",
+    re.IGNORECASE,
+)
+_WINDOW_PRONOUN_TARGETS = frozenset(
+    {
+        "",
+        "it",
+        "this",
+        "that",
+        "these",
+        "those",
+        "window",
+        "current",
+        "app",
+        "application",
+        "screen",
+        "program",
+    }
+)
 
 
 def _window_target(text: str) -> dict[str, Any]:
-    """Which window the sentence is about: a process for browsers, else a title."""
-    lower = text.lower()
-    for word in sorted(_BROWSER_PROCESS, key=len, reverse=True):
-        if re.search(rf"\b{re.escape(word)}\b", lower):
-            process = _BROWSER_PROCESS[word]
-            return {"title": "", "process": process} if process else {"title": ""}
-    app = _named_app(text)
-    return {"title": app or ""}
+    """Extract a generic window title fragment; empty targets the front window."""
+    match = _WINDOW_ACTION_VERB.search(text)
+    if match is None:
+        return {"title": ""}
+    rest = _WINDOW_TARGET_STOP.split(text[match.end() :], maxsplit=1)[0]
+    phrase = rest.strip(" .,;:'\"-")
+    for _ in range(3):
+        stripped = _WINDOW_TARGET_LEAD.sub("", phrase).strip(" .,;:'\"-")
+        if stripped == phrase:
+            break
+        phrase = stripped
+    if phrase.lower() in _WINDOW_PRONOUN_TARGETS or len(phrase) > _MAX_APP_NAME:
+        phrase = ""
+    return {"title": phrase}
 
 
 def _window_intent(text: str) -> DirectIntent | None:  # noqa: PLR0911, PLR0912
@@ -1006,37 +868,15 @@ def _window_intent(text: str) -> DirectIntent | None:  # noqa: PLR0911, PLR0912
     return None
 
 
-# Site search URLs. "Open YouTube and search the Indian news" used to run the
-# news tool, because nothing in the pipeline knew that a site name plus a
-# search verb means "show me that site's results page".
+# Generic web-search wording. No site lookup table: a request that names a
+# specific site or opens something first is left to the model and user data.
 _SEARCH_VERB = re.compile(r"\b(?:search(?:\s+for)?|look\s+up|google)\b", re.IGNORECASE)
-_SEARCH_SITE = re.compile(
-    r"\b(youtube|google|amazon|flipkart|github|bing|wikipedia|maps|linkedin|reddit)\b",
-    re.IGNORECASE,
-)
-_SEARCH_URLS: dict[str, str] = {
-    "youtube": "https://www.youtube.com/results?search_query={query}",
-    "google": "https://www.google.com/search?q={query}",
-    "amazon": "https://www.amazon.in/s?k={query}",
-    "flipkart": "https://www.flipkart.com/search?q={query}",
-    "github": "https://github.com/search?q={query}",
-    "bing": "https://www.bing.com/search?q={query}",
-    "wikipedia": "https://en.wikipedia.org/w/index.php?search={query}",
-    "maps": "https://www.google.com/maps/search/{query}",
-    "linkedin": "https://www.linkedin.com/search/results/all/?keywords={query}",
-    "reddit": "https://www.reddit.com/search/?q={query}",
-}
 _SEARCH_FILLER = re.compile(
     r"^(?:me|for|about|the|a|an|please|and|to|on|in)\b[\s,]*",
     re.IGNORECASE,
 )
-# "search about Indian cricket in Wikipedia" leaves "in" behind once the site
-# name is cut out, so trailing filler goes too.
+_SEARCH_MEDIUM = re.compile(r"^(?:the\s+)?(?:web|internet|online)\b[\s,]*", re.IGNORECASE)
 _SEARCH_TAIL_FILLER = re.compile(r"[\s,]*\b(?:in|on|at|for|about|and|the|of)\b$", re.IGNORECASE)
-# "open a new tab and search ..." must keep the page the user is reading.
-_NEW_TAB_HINT = re.compile(
-    r"\b(?:new|another|separate|different)\s+tab\b|\bin\s+a\s+new\s+tab\b", re.IGNORECASE
-)
 
 # "How many apps and windows are open" is a question about this machine, so it
 # is answered by listing windows instead of by a model that invents a tool call.
@@ -1048,10 +888,8 @@ _DESKTOP_INVENTORY = re.compile(
     re.IGNORECASE,
 )
 
-# The columns a finance sheet needs before any row can be entered. Day, week
-# and month are the three groupings the user asked for, so they are columns
-# rather than something to derive later.
-_EXPENSE_HEADERS = ["Date", "Category", "Description", "Amount", "Payment Method", "Week", "Month"]
+# Column/header wording has no hardcoded header row: let the model choose the
+# fields from the user's request instead of applying a fixed expense schema.
 _COLUMNS_REQUEST = re.compile(
     r"\b(?:add|create|insert|put|include|set up|setup)\b[^.]{0,40}"
     r"\b(?:columns?|headers?|fields?|table)\b"
@@ -1062,7 +900,11 @@ _COLUMNS_REQUEST = re.compile(
 
 
 def _browser_search_intent(user_input: str) -> DirectIntent | None:
-    """Open a site's own search results instead of asking a model about it."""
+    """Route only generic web-search wording to the generic web_search tool.
+
+    Requests that name a site, open something first, or ask for news are left
+    to the model so it can resolve the target from the user's data or ask.
+    """
     text = user_input or ""
     verb = _SEARCH_VERB.search(text)
     if not verb:
@@ -1072,18 +914,14 @@ def _browser_search_intent(user_input: str) -> DirectIntent | None:
         # the page already open; searching again is the opposite of what was
         # asked, so the click intent gets it.
         return None
-    site_match = _SEARCH_SITE.search(text)
-    if not site_match and _NEWS_KEYWORD.search(text):
+    if _NEWS_KEYWORD.search(text):
         # "search the news" is a news request, not a web search.
         return None
-    site = site_match.group(1).lower() if site_match else "google"
-    # Everything after the search verb is the query. A site named after the
-    # verb ("search youtube for X") is removed; a site named before it ("open
-    # youtube and search X") is already outside the slice.
-    after = text[verb.end() :]
-    if site_match and site_match.start() >= verb.end():
-        after = after[: site_match.start() - verb.end()] + after[site_match.end() - verb.end() :]
-    query = after.strip(" .,;:!?\"'")
+    if _OPEN_APP_VERB.search(text[: verb.start()]):
+        # "open a new tab and search ..." is a multi-step flow for the model.
+        return None
+    query = text[verb.end() :].strip(" .,;:!?\"'")
+    query = _SEARCH_MEDIUM.sub("", query).strip()
     for _ in range(3):
         stripped = _SEARCH_FILLER.sub("", query).strip()
         if stripped == query:
@@ -1096,15 +934,7 @@ def _browser_search_intent(user_input: str) -> DirectIntent | None:
         query = trimmed
     if not query:
         return None
-    template = _SEARCH_URLS.get(site, _SEARCH_URLS["google"])
-    args: dict[str, Any] = {"url": template.format(query=quote_plus(query))}
-    if _NEW_TAB_HINT.search(text):
-        # "open a new tab and search ..." keeps the page being read.
-        args["new_tab"] = True
-    # browse_to reuses the browser window the user already has open, so a
-    # second search replaces the page in that window instead of opening
-    # another YouTube and leaving the first one behind.
-    return DirectIntent("browse_to", args)
+    return DirectIntent("web_search", {"query": query})
 
 
 def _desktop_inventory_intent(text: str) -> DirectIntent | None:
@@ -1160,6 +990,7 @@ _CLICK_TARGET = re.compile(
     re.IGNORECASE,
 )
 _CLICK_FILLER = re.compile(r"^(?:on|the|a|an|that|this|it|please|now)\b[\s,]*", re.IGNORECASE)
+_CLICK_BARE_TARGETS = frozenset({"all", "everything", "none", "it", "that", "this"})
 _MAX_CLICK_TARGET = 40
 
 
@@ -1199,10 +1030,10 @@ def _click_intent(text: str) -> DirectIntent | None:  # noqa: PLR0911
             break
         target = stripped
     target = target.strip(" .,;:'\"-")
-    if not target or len(target) > _MAX_CLICK_TARGET:
+    if not target or target.lower() in _CLICK_BARE_TARGETS or len(target) > _MAX_CLICK_TARGET:
         return None
-    # "open excel" is a launch and "search youtube" is a browse; neither is a click.
-    if _named_app(target) or _SEARCH_SITE.search(target) or _SEARCH_VERB.search(text):
+    # A search sentence points at a query, not at a control to click.
+    if _SEARCH_VERB.search(text):
         return None
     return DirectIntent("click_element", {"name": target})
 
@@ -1249,32 +1080,21 @@ def _path_intent(user_input: str) -> DirectIntent | None:
 
 
 def _office_intent(user_input: str, text: str) -> DirectIntent | None:
-    """Sheet, chart and resume requests that map to one office_document call."""
+    """Sheet, chart and dictated-text requests mapped to one office call.
+
+    Column/header wording is deliberately left to the model: there is no
+    built-in header schema, so the model asks or derives fields from the
+    user's request instead of writing fixed expense headers.
+    """
+    if _COLUMNS_REQUEST.search(text):
+        return None
     # The name comes from the original text: "named Pratik" must not become
     # the sheet "pratik" just because the intent text was lowercased.
     sheet_name = _new_sheet_name(user_input or text)
-    wants_columns = bool(_COLUMNS_REQUEST.search(text))
     if sheet_name:
-        sheet_args: dict[str, Any] = {
-            "app": "excel",
-            "action": "add_sheet",
-            "name": sheet_name,
-        }
-        if wants_columns:
-            # One action, not two: the sheet arrives with its header row.
-            sheet_args["rows"] = [_EXPENSE_HEADERS]
-        return DirectIntent("office_document", sheet_args)
-    if wants_columns:
-        # No sheet name was spoken, so the user means the sheet in front of
-        # them: write the header row into the active one.
         return DirectIntent(
             "office_document",
-            {
-                "app": "excel",
-                "action": "write_cells",
-                "cell": "A1",
-                "rows": [_EXPENSE_HEADERS],
-            },
+            {"app": "excel", "action": "add_sheet", "name": sheet_name},
         )
     if _CHART_REQUEST.search(text):
         args: dict[str, Any] = {
@@ -1298,93 +1118,6 @@ def _office_intent(user_input: str, text: str) -> DirectIntent | None:
                 "office_document",
                 {"app": "word", "action": "write_text", "text": body},
             )
-    if _RESUME_REQUEST.search(text):
-        return DirectIntent(
-            "office_document",
-            {"app": "word", "action": "write_text", "text": _RESUME_TEMPLATE},
-        )
-    return None
-
-
-# Keyboard shortcuts the desktop uses every day. Walking a menu by voice
-# ("go to File, then Save As") is slower and more brittle than the accelerator
-# the application already ships with, and the keys go to whatever window has
-# focus, which is the one the user is looking at.
-_SHORTCUTS: tuple[tuple[str, str], ...] = (
-    (r"\bsave\s+as\b", "ctrl+shift+s"),
-    (r"\b(?:save|save\s+the\s+(?:file|document|sheet|project))\b", "ctrl+s"),
-    (r"\bundo\b", "ctrl+z"),
-    (r"\bredo\b", "ctrl+y"),
-    (r"\b(?:copy|copy\s+that|copy\s+this)\b", "ctrl+c"),
-    (r"\b(?:paste|paste\s+that|paste\s+this)\b", "ctrl+v"),
-    (r"\b(?:cut|cut\s+that|cut\s+this)\b", "ctrl+x"),
-    (r"\bselect\s+all\b", "ctrl+a"),
-    (r"\bfind\s+(?:in\s+this\s+page|on\s+this\s+page|the\s+word)\b", "ctrl+f"),
-    (r"\b(?:print|print\s+the\s+(?:file|document))\b", "ctrl+p"),
-    (r"\bnew\s+tab\b", "ctrl+t"),
-    (r"\b(?:close|shut)\s+(?:the\s+|this\s+)?tab\b", "ctrl+w"),
-    (r"\b(?:reopen|restore)\s+(?:the\s+)?(?:closed\s+)?tab\b", "ctrl+shift+t"),
-    (r"\b(?:switch|change)\s+(?:the\s+)?(?:window|app|application)\b", "alt+tab"),
-    (r"\brename\s+(?:it|this|that|the\s+(?:file|sheet|tab))\b", "f2"),
-    (r"\brefresh\s+(?:the\s+|this\s+)?(?:page|browser|window)\b", "f5"),
-)
-
-
-def _shortcut_intent(text: str) -> DirectIntent | None:
-    """Map "save as" and friends onto the accelerator the app already has."""
-    if _QUESTION_LEAD.match(text):
-        return None
-    if _WINDOWS_PATH.search(text):
-        # "copy the report to D:\Archive" is a file operation, not Ctrl+C.
-        return None
-    for pattern, keys in _SHORTCUTS:
-        if re.search(pattern, text, re.IGNORECASE):
-            return DirectIntent("press_keys", {"keys": keys})
-    return None
-
-
-# Well-known sites, so "open YouTube" goes to youtube.com instead of hunting
-# the Start Menu for a program that was never installed.
-_SITE_URLS: dict[str, str] = {
-    "youtube": "https://www.youtube.com",
-    "gmail": "https://mail.google.com",
-    "google": "https://www.google.com",
-    "wikipedia": "https://en.wikipedia.org",
-    "google maps": "https://maps.google.com",
-    "maps": "https://maps.google.com",
-    "github": "https://github.com",
-    "linkedin": "https://www.linkedin.com",
-    "reddit": "https://www.reddit.com",
-    "amazon": "https://www.amazon.in",
-    "flipkart": "https://www.flipkart.com",
-    "calendar": "https://calendar.google.com",
-    "drive": "https://drive.google.com",
-    "docs": "https://docs.google.com",
-    "sheets": "https://sheets.google.com",
-    "chatgpt": "https://chatgpt.com",
-    "stack overflow": "https://stackoverflow.com",
-}
-_SITE_VERB = re.compile(
-    r"\b(?:open|launch|start|go\s+to|show\s+me|bring\s+up|take\s+me\s+to)\b",
-    re.IGNORECASE,
-)
-
-
-def _site_intent(user_input: str) -> DirectIntent | None:
-    """Map "open YouTube" to the site, not to a program of that name."""
-    text = user_input or ""
-    if _QUESTION_LEAD.match(text) or not _SITE_VERB.search(text):
-        return None
-    if _named_app(text):
-        # "open outlook" is the installed program; only sites win here.
-        return None
-    lower = text.lower()
-    for name in sorted(_SITE_URLS, key=len, reverse=True):
-        if re.search(rf"\b{re.escape(name)}\b", lower):
-            args: dict[str, Any] = {"url": _SITE_URLS[name]}
-            if _NEW_TAB_HINT.search(text):
-                args["new_tab"] = True
-            return DirectIntent("browse_to", args)
     return None
 
 
@@ -1392,22 +1125,16 @@ def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
     """Map an unambiguous spoken request to its single correct tool.
 
     Returns None for anything that needs the model (chatter, ambiguous asks,
-    multi-step desktop work). News is checked before the browser because
-    "browse the internet and tell me the news" wants headlines, not a launch.
+    multi-step desktop work, app/site/shortcut resolution). Only generic
+    linguistic patterns are routed here; no site, app, shortcut, news-category
+    or template tables are consulted.
     """
     text = (user_input or "").lower().strip()
     if not text:
         return None
-    # A named site plus a search verb wins over the news tool: "open YouTube
-    # and search the Indian news" wants YouTube, not a headline list.
     search_intent = _browser_search_intent(user_input)
     if search_intent:
         return search_intent
-    if _NEWS_KEYWORD.search(text) or _NEWS_REQUEST.search(text):
-        return DirectIntent(
-            "get_top_news",
-            {"category": _news_category(text), "limit": _requested_news_count(text)},
-        )
     if _DATETIME_REQUEST.search(text):
         return DirectIntent("get_current_datetime")
     if _NETWORK_STATUS_INTENT.search(text):
@@ -1420,11 +1147,6 @@ def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
     window_intent = _window_intent(text)
     if window_intent:
         return window_intent
-    # Accelerators first: "select all" and "click save" are the same keystroke
-    # the menu would send, and they do not depend on finding a control.
-    shortcut_intent = _shortcut_intent(user_input or text)
-    if shortcut_intent:
-        return shortcut_intent
     click_intent = _click_intent(text)
     if click_intent:
         return click_intent
@@ -1439,15 +1161,12 @@ def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
     office = _office_intent(user_input, text)
     if office:
         return office
-    site_intent = _site_intent(user_input or text)
-    if site_intent:
-        return site_intent
-    app = _requested_app(text)
-    if app:
-        return DirectIntent("open_application", {"name": app})
-    spoken_app = _spoken_app_name(user_input or text)
-    if spoken_app:
-        return DirectIntent("launch_app", {"name": spoken_app})
+    # A sentence that also asks to search is a multi-step flow for the model;
+    # reducing it to a bare launch would silently drop the search.
+    if not _SEARCH_VERB.search(text):
+        spoken_app = _spoken_app_name(user_input or text)
+        if spoken_app:
+            return DirectIntent("launch_app", {"name": spoken_app})
     return None
 
 
@@ -1485,8 +1204,8 @@ def plan_intent_sequence(user_input: str) -> list[DirectIntent]:
         return [whole] if whole else []
     steps = [intent for intent in (plan_direct_intent(clause) for clause in clauses) if intent]
     if len(steps) < _MIN_SEQUENCE_STEPS:
-        return [whole] if whole else steps
-    if whole is not None and (whole.tool_id in _ATOMIC_TOOL_IDS or whole.args.get("rows")):
+        return [whole] if whole else []
+    if whole is not None and whole.tool_id in _ATOMIC_TOOL_IDS:
         # The whole sentence is one action with a payload of its own.
         return [whole]
     return steps
@@ -1503,24 +1222,13 @@ def format_direct_result(  # noqa: PLR0911, PLR0912
     if not result.ok:
         if result.error_code == "network_unavailable":
             return (
-                "I could not reach the news feeds. This one needs an internet "
+                "I could not reach the network. This one needs an internet "
                 "connection."
             )
         detail = _humanize_tool_message(result.message)
         return f"That did not work: {detail}." if detail else "That did not work."
 
     data = result.result or {}
-    if intent.tool_id == "get_top_news":
-        items = data.get("items") or []
-        if not items:
-            return "I could not read any headlines just now."
-        label = _CATEGORY_LABELS.get(str(intent.args.get("category", "general")), "top")
-        headlines = " ".join(
-            f"{index}. {item.get('title', '')}".strip()
-            for index, item in enumerate(items, start=1)
-            if item.get("title")
-        )
-        return f"Here are the {label} {len(items)} headlines. {headlines}"
     if intent.tool_id == "get_current_datetime":
         raw = str(data.get("local_iso", ""))
         try:
@@ -1548,8 +1256,17 @@ def format_direct_result(  # noqa: PLR0911, PLR0912
         if not parts:
             return "I could not read the system load."
         return f"Current load: {', '.join(parts)}."
-    if intent.tool_id == "open_application":
-        return f"Opening {intent.args.get('name', 'the app')}."
+    if intent.tool_id == "web_search":
+        results = data.get("results") or []
+        titles = [
+            str(item.get("title", "")).strip()
+            for item in results
+            if isinstance(item, dict) and str(item.get("title", "")).strip()
+        ]
+        if not titles:
+            detail = _humanize_tool_message(result.message)
+            return f"{detail}." if detail else "I could not find any results."
+        return "Here is what I found: " + "; ".join(titles[:5]) + "."
     if intent.tool_id == "list_windows":
         windows = data.get("windows") or []
         count = int(data.get("count") or len(windows))
@@ -2300,7 +2017,10 @@ class Orchestrator:
             ToolResultEvent(
                 tool_id=tool_id,
                 success=result.ok,
-                result=result.result if result.ok else None,
+                # A failed act run still carries structured outcomes (blocked or
+                # failed steps, pending confirmations) that the UI renders. Other
+                # tools keep the historical success-only result payload.
+                result=result.result if (result.ok or tool_id == "act") else None,
                 error=result.error_code or result.message,
                 duration_ms=result.duration_ms,
                 request_id=request_id,
@@ -2411,8 +2131,76 @@ class Orchestrator:
             turn_id=request_id,
         )
 
+    def _user_data_context(self, context: dict[str, Any]) -> str:
+        """Best-effort saved user-data block for the prompt (never fatal)."""
+        front_app = context.get("front_app")
+        front_app = front_app.strip() if isinstance(front_app, str) else None
+        try:
+            # Imported lazily: user data is optional prompt context and this
+            # keeps orchestration importable even if the store is unavailable.
+            from jarvis.userdata.store import get_user_data_store  # noqa: PLC0415
+
+            store = get_user_data_store()
+            try:
+                text = (
+                    store.context_for_prompt(front_app=front_app)
+                    if front_app
+                    else store.context_for_prompt()
+                )
+            except TypeError:
+                text = store.context_for_prompt()
+        except Exception:  # noqa: BLE001 - prompt data is optional
+            return ""
+        text = (text or "").strip()
+        # Ensure per-app notes appear even when no front app is known, without
+        # duplicating notes the store already rendered.
+        try:
+            snapshot = store.snapshot()
+        except Exception:  # noqa: BLE001 - optional enhancement
+            snapshot = {}
+        app_notes = snapshot.get("app_notes") if isinstance(snapshot, dict) else None
+        if isinstance(app_notes, dict):
+            extra: list[str] = []
+            for app, notes in app_notes.items():
+                if not isinstance(notes, list):
+                    continue
+                cleaned = [str(note).strip() for note in notes if str(note).strip()]
+                if cleaned and not all(note in text for note in cleaned):
+                    extra.append(f"- {app}: " + "; ".join(cleaned))
+            if extra:
+                block = "App notes:\n" + "\n".join(extra)
+                text = f"{text}\n{block}" if text else block
+        return text[:4000]
+
     def _system_prompt(self, category: str, context: dict[str, Any]) -> str:
         now = datetime.now().astimezone().isoformat(timespec="seconds")
+        user_data = self._user_data_context(context)
+        user_data_block = user_data or "User data: none saved."
+        guidance = (
+            "Tool guidance: "
+            "(a) 'act' runs a desktop command script with one command per line; "
+            "commands include move/click/double/drag/scroll/type/press/hold/"
+            "release/wait/inspect/copy/find/open/focus/say/done/note, drawing "
+            "verbs point/box/highlight/circle/ellipse/arrow/step/label/clear, "
+            "and task add/done/activate/list. Use 'click #N' or 'type #N' with "
+            "element references when available. Modes: dry_run plans without "
+            "executing anything; background blocks pointer movement; guide only "
+            "draws annotations; drive executes for real. Sensitive or destructive "
+            "commands pause for user confirmation — never claim a pending "
+            "command ran. "
+            "(b) 'user_data' lets you list, add, update, or remove the user's "
+            "bookmarks, shortcuts, apps, app notes, and preferences. When the "
+            "user asks you to remember, change, or delete one of these, use "
+            "this tool and present only what it returns; never invent stored "
+            "entries. "
+            "(c) There are no built-in site, app, or shortcut tables. Resolve "
+            "names from the user's request or the saved user data above and use "
+            "generic tools (for example launch_app for programs, open_url or "
+            "web_search for the web, and press_keys or act for shortcuts). "
+            "Supply a well-known URL from your own knowledge only when the "
+            "request clearly names one; otherwise ask the user instead of "
+            "guessing."
+        )
         return (
             "You are JARVIS, a privacy-first local desktop assistant. "
             "You use the configured language-model provider under the user's "
@@ -2420,6 +2208,8 @@ class Orchestrator:
             f"Current request category: {category}. "
             f"Current local date and time: {now}. "
             "Available context: " + json.dumps(context)[:1000] + ". "
+            f"User data context:\n{user_data_block}\n"
+            f"{guidance} "
             "Rules: (1) Never pretend you performed an action you did not. "
             "(2) Read-only tools and reversible desktop actions run without a "
             "prompt; destructive ones (delete, move, rename, clicking, sleep, "

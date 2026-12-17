@@ -23,7 +23,7 @@ from typing import Any
 import pytest
 
 from jarvis.audio.providers import ResilientSTT
-from jarvis.orchestration.events import AssistantEvent, TranscriptEvent
+from jarvis.orchestration.events import AssistantEvent, ToolResultEvent, TranscriptEvent
 from jarvis.orchestration.orchestrator import (
     _UNVERIFIED_ACTION_REPLY,
     Orchestrator,
@@ -220,8 +220,8 @@ async def test_scratchpad_proposal_falls_through_to_a_real_answer() -> None:
     assert "conversation shows" not in turn.final_response
 
 
-def test_open_application_is_planned_without_the_model() -> None:
-    """Launching an allowlisted app must not depend on the 3B model proposing it."""
+def test_generic_app_launch_is_planned_without_the_model() -> None:
+    """Launching a spoken app name must not depend on a hardcoded allowlist."""
     for spoken, expected in (
         ("open excel", "excel"),
         ("Open excel sheet", "excel"),
@@ -231,7 +231,7 @@ def test_open_application_is_planned_without_the_model() -> None:
     ):
         intent = plan_direct_intent(spoken)
         assert intent is not None, spoken
-        assert intent.tool_id == "open_application"
+        assert intent.tool_id == "launch_app"
         assert intent.args["name"] == expected
 
 
@@ -276,3 +276,83 @@ def test_ordinary_speech_is_not_mistaken_for_a_claim() -> None:
         _guard_completion_claim(_turn(), "The verdict was not guilty.", "r1")
         == "The verdict was not guilty."
     )
+
+
+class _FailedActTool(Tool):
+    payload: dict[str, Any] = {
+        "ok": False,
+        "mode": "background",
+        "outcomes": [
+            {
+                "line": 1,
+                "raw": "move 1 2",
+                "verb": "move",
+                "status": "blocked",
+                "message": "Pointer actions are blocked in background mode.",
+            }
+        ],
+        "annotations": [],
+        "pending": None,
+    }
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=False,
+            result=dict(self.payload),
+            error_code="act_blocked",
+            message="Background mode: 1 action blocked",
+            verdict="failed",
+        )
+
+
+class _ActProposal:
+    async def chat_structured(self, **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        return {
+            "tool_calls": [{"tool_id": "act", "arguments": {"script": "move 1 2"}}],
+            "text": "",
+        }
+
+
+@pytest.mark.asyncio
+async def test_failed_act_tool_result_is_forwarded_to_ui() -> None:
+    """A failed act run still carries structured outcomes the UI must render."""
+    registry = ToolRegistry()
+    registry.register(
+        _FailedActTool(
+            ToolDefinition(
+                id="act",
+                description="run a desktop script",
+                input_schema={
+                    "type": "object",
+                    "properties": {"script": {"type": "string"}},
+                    "required": ["script"],
+                },
+                result_schema={"type": "object"},
+                risk_level=RiskLevel.LEVEL_2,
+                permission_category="desktop_control",
+                timeout_s=5.0,
+            )
+        )
+    )
+    orchestrator = Orchestrator(
+        ollama=_ActProposal(), registry=registry, policy=PolicyEngine()
+    )
+    events: list[AssistantEvent] = []
+    await orchestrator._handle_tool_category(  # noqa: SLF001
+        messages=[],
+        category="local_action",
+        context={},
+        request_id="r-act",
+        conversation_id="c1",
+        turn=_turn(),
+        events=events,
+        model="m",
+    )
+    result_events = [event for event in events if isinstance(event, ToolResultEvent)]
+    assert len(result_events) == 1
+    assert result_events[0].success is False
+    assert result_events[0].verdict == "failed"
+    assert result_events[0].result == _FailedActTool.payload

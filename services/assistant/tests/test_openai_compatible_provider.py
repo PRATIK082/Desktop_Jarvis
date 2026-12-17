@@ -23,7 +23,8 @@ def _client(handler: httpx.MockTransport) -> httpx.AsyncClient:
 
 
 def test_adapter_implements_provider_neutral_contract() -> None:
-    provider = OpenAICompatibleProvider("test-secret", client=_client(httpx.MockTransport(lambda _: httpx.Response(200))))
+    transport = httpx.MockTransport(lambda _: httpx.Response(200))
+    provider = OpenAICompatibleProvider("test-secret", client=_client(transport))
     assert isinstance(provider, LLMProvider)
 
 

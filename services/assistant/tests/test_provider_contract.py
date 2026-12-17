@@ -47,5 +47,5 @@ async def test_mock_provider_supports_chat_structured_and_embeddings() -> None:
 
     assert chunks
     assert structured["tool_calls"] == []
-    assert len(embedding) == 32
+    assert len(embedding) == 32  # noqa: PLR2004 - deterministic vector size
     assert await provider.health_check() is True

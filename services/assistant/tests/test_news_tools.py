@@ -16,6 +16,8 @@ import jarvis.tools.registry as registry_mod
 from jarvis.policy.engine import RiskLevel
 from jarvis.tools.registry import (
     MAX_NEWS_ITEMS,
+    MAX_NEWS_ITEMS_REQUEST,
+    MAX_NEWS_QUERY_LENGTH,
     NEWS_FETCH_TIMEOUT_S,
     build_default_registry,
 )
@@ -101,17 +103,19 @@ def test_get_top_news_ignores_model_supplied_url(
     assert result.result["feed"] in seen[0]
 
 
-def test_get_top_news_rejects_unknown_category(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_get_top_news_rejects_overlong_query(monkeypatch: pytest.MonkeyPatch) -> None:
     def fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
-        message = "no fetch may run for an invalid category"
+        message = "no fetch may run for an invalid query"
         raise AssertionError(message)
 
     monkeypatch.setattr(registry_mod.urllib.request, "urlopen", fail_if_called)
 
-    result = build_default_registry().execute("get_top_news", {"category": "anything"})
+    result = build_default_registry().execute(
+        "get_top_news", {"query": "x" * (MAX_NEWS_QUERY_LENGTH + 1)}
+    )
 
     assert result.ok is False
-    assert result.error_code == "invalid_category"
+    assert result.error_code == "invalid_query"
     assert result.verdict == "failed"
     assert result.result.get("items") in (None, [])
 
@@ -127,7 +131,13 @@ def test_registry_construction_does_no_network_io(monkeypatch: pytest.MonkeyPatc
     assert registry.get("get_top_news") is not None
 
 
-def test_news_tool_metadata_is_read_only() -> None:
+def test_news_tool_metadata_is_read_only(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_if_called(*_args: Any, **_kwargs: Any) -> Any:
+        message = "no network call allowed while reading tool metadata"
+        raise AssertionError(message)
+
+    monkeypatch.setattr(registry_mod.urllib.request, "urlopen", fail_if_called)
+
     definition = next(
         tool
         for tool in build_default_registry().list_tools()
@@ -138,18 +148,17 @@ def test_news_tool_metadata_is_read_only() -> None:
     assert definition.timeout_s <= NEWS_FETCH_TIMEOUT_S
 
     schema = definition.input_schema
-    assert "url" not in schema.get("properties", {})
-    # The model may only name a known feed; India comes from Google News
-    # because the BBC India feed is world coverage written in London, and
-    # india_business / us_business are the market feeds.
-    assert schema["properties"]["category"]["enum"] == [
-        "general",
-        "world",
-        "india",
-        "india_business",
-        "us_business",
-        "business",
-        "technology",
-        "science",
-        "sports",
-    ]
+    properties = schema.get("properties", {})
+    # The model supplies free-form search text, never a URL or a fixed feed
+    # category; the tool builds the Google News RSS search URL itself.
+    assert "url" not in properties
+    assert "category" not in properties
+    assert "query" in properties and "topic" in properties
+    assert "enum" not in properties["query"]
+    assert "enum" not in properties["topic"]
+    assert properties["query"]["maxLength"] == MAX_NEWS_QUERY_LENGTH
+    assert properties["topic"]["maxLength"] == MAX_NEWS_QUERY_LENGTH
+    assert properties["limit"]["maximum"] == MAX_NEWS_ITEMS_REQUEST
+    assert "category" not in schema.get("required", [])
+    assert "query" not in schema.get("required", [])
+    assert "topic" not in schema.get("required", [])

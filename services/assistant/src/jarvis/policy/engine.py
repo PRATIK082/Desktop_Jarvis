@@ -60,6 +60,19 @@ _AUTO_ALLOW_LEVEL2: dict[str, str] = {
     "create_folder": "files:write",
     "copy_path": "files:write",
     "open_folder": "files:read",
+    # The act tool has its own SafetyGate inside the executor: it denies
+    # javascript:/data: targets, sensitive-field type/inspect/copy and
+    # ctrl+alt+delete, and asks separately for risky key combos; it defaults
+    # to dry-run. Ordinary desktop actions can therefore reach the tool
+    # without a second approval card.
+    "act": "desktop_control",
+}
+
+# Level 1 tools are auto-allowed below. Tools listed here are still Level 1,
+# but get an explicit, auditable category check; user_data edits only touch
+# the user's own saved JSON on an explicit request, so they never need a card.
+_AUTO_ALLOW_LEVEL1: dict[str, str] = {
+    "user_data": "user_data",
 }
 
 
@@ -163,10 +176,14 @@ class PolicyEngine:
         # also why deterministic read intents were silently abandoned: the
         # orchestrator drops any decision that is not ALLOW.
         if risk_level == RiskLevel.LEVEL_1:
+            if _AUTO_ALLOW_LEVEL1.get(tool_id) == permission_category:
+                reason = "user-managed local data action; no approval required"
+            else:
+                reason = "level 1 read-only action; no approval required"
             result = PolicyResult(
                 decision=PolicyDecision.ALLOW,
                 risk_level=risk_level,
-                reason="level 1 read-only action; no approval required",
+                reason=reason,
             )
             self._record(tool_id, args, risk_level, result)
             return result

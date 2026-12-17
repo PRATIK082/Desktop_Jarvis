@@ -113,7 +113,12 @@ async def test_cloud_route_requires_matching_capability() -> None:
         cloud_enabled=True,
     )
     with pytest.raises(RoutingError):
-        await router.select(RoutingRequest(required_capabilities=frozenset({"vision"}), cloud_consent=True))
+        await router.select(
+            RoutingRequest(
+                required_capabilities=frozenset({"vision"}),
+                cloud_consent=True,
+            )
+        )
     assert cloud.calls == 0
 
 

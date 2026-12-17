@@ -28,7 +28,14 @@ from typing import Any
 import psutil  # type: ignore[import-untyped]
 
 from jarvis.policy.engine import RiskLevel
-from jarvis.tools.registry import Tool, ToolDefinition, ToolRegistry, ToolResult
+from jarvis.tools.registry import (
+    Tool,
+    ToolDefinition,
+    ToolRegistry,
+    ToolResult,
+    _clean_app_target,
+    _resolve_user_app,
+)
 from jarvis.tools.win.common import (
     PowerShellError,
     ps_quote,
@@ -54,6 +61,8 @@ _FILLER_WORDS = frozenset({"the", "app", "application"})
 _START_MENU_SUFFIX = os.path.join("Microsoft", "Windows", "Start Menu", "Programs")
 _SOURCE_START_MENU = "start_menu"
 _SOURCE_STORE = "store"
+_SOURCE_USER_DATA = "user_data"
+_SHELL_URI = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:(?![\\/])")
 _START_MENU_SCRIPT = (
     "$roots = @({roots}); "
     "$items = foreach ($root in $roots) {{ "
@@ -423,6 +432,8 @@ def _is_path_like(target: str) -> bool:
 
 def _launch_script(*, target: str, source: str) -> str:
     """The fixed launcher for one catalog target; the target is always a value."""
+    if source == _SOURCE_USER_DATA and _SHELL_URI.match(target):
+        return f"Start-Process {ps_quote(target)}"
     if source == _SOURCE_STORE and not _is_path_like(target):
         shell_target = "shell:AppsFolder\\" + target
         return f"Start-Process {ps_quote(shell_target)}"
@@ -543,6 +554,18 @@ class LaunchApp(Tool):
             message = "application launch is currently Windows-only"
             return self._fail("unsupported_platform", message)
         wait_s = _clamp_wait(args.get("wait_s", DEFAULT_WAIT_S))
+        alias = _resolve_user_app(name)
+        if alias is not None:
+            try:
+                target = _clean_app_target(alias["target"])
+            except ValueError as exc:
+                return self._fail("invalid_target", str(exc), {"name": alias["name"]})
+            entry: _CatalogEntry = {
+                "name": alias["name"],
+                "target": target,
+                "source": _SOURCE_USER_DATA,
+            }
+            return self._launch(entry, wait_s)
         catalog, _cached = _load_catalog()
         match = _resolve_app(name, catalog)
         if match.app is None:

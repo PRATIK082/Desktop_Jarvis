@@ -4,6 +4,7 @@ import type {
   HealthResponse,
   ToolSchema,
 } from "../../../../packages/contracts/src/index.ts";
+import { useActStore } from "./act";
 
 /** "interrupt" cancels the running turn; "queued" waits for it to finish. */
 export type TurnMode = "interrupt" | "queued";
@@ -942,6 +943,9 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
             },
           ],
         });
+        if (event.tool_id === "act") {
+          useActStore.getState().handleToolResult(event.result);
+        }
         break;
       case "approval":
         set((prev) => ({

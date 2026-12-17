@@ -10,6 +10,16 @@ import {
   HomeDashboard,
   TelemetryHeader,
 } from "./components/layout/Layout";
+import { useActStore } from "./stores/act";
+import { AnnotationCanvas } from "./components/enhance/AnnotationCanvas";
+import { ClocksPanel } from "./components/enhance/ClocksPanel";
+import { CompanionOverlay } from "./components/enhance/CompanionOverlay";
+import { ConfirmationPill } from "./components/enhance/ConfirmationPill";
+import { DoctorPanel } from "./components/enhance/DoctorPanel";
+import { ModeSwitcher } from "./components/enhance/ModeSwitcher";
+import { OnboardingModal } from "./components/enhance/OnboardingModal";
+import { TaskSteps } from "./components/enhance/TaskSteps";
+import { UserDataPanel } from "./components/enhance/UserDataPanel";
 import { ApprovalCardDisplay } from "./components/common/ApprovalCard";
 import { Card, CardHeader } from "./components/common/Card";
 import { Button } from "./components/common/Button";
@@ -33,10 +43,23 @@ import {
 const SPEECH_WATCHDOG_MS = 3000;
 const SPEECH_STALL_CANCEL_MS = 20000;
 
+// Marks that the first-run guide has been seen so it only auto-opens once.
+const ONBOARDING_STORAGE_KEY = "jarvis.onboarding.done";
+
+function hasCompletedOnboarding(): boolean {
+  if (typeof window === "undefined") return true;
+  try {
+    return window.localStorage.getItem(ONBOARDING_STORAGE_KEY) !== null;
+  } catch {
+    return false;
+  }
+}
+
 export default function App() {
   const {
     sidecarUrl,
     authToken,
+    sidecarConnected,
     setSidecarConnected,
     setSidecarUrl,
     setAuthToken,
@@ -83,6 +106,49 @@ export default function App() {
   // Apply the persisted HUD accent (Settings → Appearance) once on mount.
   useEffect(() => {
     applyStoredAccent();
+  }, []);
+
+  // First-run guide: opens automatically until dismissed once.
+  const [onboardingOpen, setOnboardingOpen] = useState(
+    () => !hasCompletedOnboarding(),
+  );
+  const closeOnboarding = useCallback(() => {
+    try {
+      window.localStorage.setItem(ONBOARDING_STORAGE_KEY, "1");
+    } catch {
+      // Storage may be unavailable; closing still works for this session.
+    }
+    setOnboardingOpen(false);
+  }, []);
+  const openOnboarding = useCallback(() => setOnboardingOpen(true), []);
+
+  // Keep the desktop-action store pointed at the same sidecar as the rest of
+  // the app. Config is synced when URL/token change, and state is refreshed
+  // once per connection so re-renders cannot loop or trigger duplicate fetches.
+  const actConnectionRef = useRef("");
+  useEffect(() => {
+    if (!sidecarUrl || !authToken) return;
+    const act = useActStore.getState();
+    const normalized = sidecarUrl.trim().replace(/\/+$/, "");
+    if (act.baseUrl !== normalized || act.token !== authToken) {
+      act.configure({ baseUrl: normalized, token: authToken });
+    }
+    if (!sidecarConnected) {
+      actConnectionRef.current = "";
+      return;
+    }
+    const key = `${normalized}|${authToken}`;
+    if (actConnectionRef.current === key) return;
+    actConnectionRef.current = key;
+    void act.refreshState();
+  }, [sidecarUrl, authToken, sidecarConnected]);
+
+  // Support the event-based fallback used by standalone nav/guide buttons.
+  useEffect(() => {
+    const onOpenGuide = () => setOnboardingOpen(true);
+    window.addEventListener("jarvis:open-onboarding", onOpenGuide);
+    return () =>
+      window.removeEventListener("jarvis:open-onboarding", onOpenGuide);
   }, []);
 
   const [inputValue, setInputValue] = useState("");
@@ -779,7 +845,7 @@ export default function App() {
       </a>
 
       {/* Left navigation */}
-      <LeftNav />
+      <LeftNav onOpenGuide={openOnboarding} />
 
       {/* Main content area */}
       <main
@@ -797,6 +863,7 @@ export default function App() {
         <TelemetryHeader
           title={screenTitle(activeScreen)}
           subtitle={screenSubtitle(activeScreen)}
+          onOpenGuide={openOnboarding}
         />
 
         {renderScreen()}
@@ -865,6 +932,14 @@ export default function App() {
         inputValue={inputValue}
         onInputChange={onInputChange}
       />
+
+      {/* Global desktop-action overlays (fixed-position, pointer-events aware). */}
+      <AnnotationCanvas />
+      <CompanionOverlay />
+      <ConfirmationPill />
+
+      {/* First-run guide, reopenable from the nav/header/home card. */}
+      <OnboardingModal open={onboardingOpen} onClose={closeOnboarding} />
     </div>
   );
 
@@ -899,7 +974,7 @@ export default function App() {
   function renderScreen() {
     switch (activeScreen) {
       case "home":
-        return <HomeDashboard />;
+        return <HomeDashboard onOpenGuide={openOnboarding} />;
       case "conversations":
         return <ConversationsScreen />;
       case "memory":
@@ -1086,12 +1161,24 @@ function AutomationsScreen() {
 }
 function ActivityScreen() {
   return (
-    <Card>
-      <CardHeader title="Activity" subtitle="Action history and audit log" />
-      <div className="p-4 text-surface-panel text-sm">
-        Activity log will render here with filters and clear history.
-      </div>
-    </Card>
+    <div className="space-y-4">
+      <Card>
+        <CardHeader title="Activity" subtitle="Action history and audit log" />
+        <div className="p-4 text-surface-panel text-sm">
+          Activity log will render here with filters and clear history.
+        </div>
+      </Card>
+      <Card>
+        <CardHeader
+          title="Action steps"
+          subtitle="Latest script outcomes, pending confirmations, and tasks"
+        />
+        <div className="p-4">
+          <TaskSteps />
+        </div>
+      </Card>
+      <ClocksPanel />
+    </div>
   );
 }
 function ModelsScreen() {
@@ -1873,6 +1960,24 @@ function SettingsScreen() {
         </div>
       </Card>
       <CredentialSettings />
+      <Card>
+        <CardHeader
+          title="Desktop actions"
+          subtitle="Choose how JARVIS may act on this computer"
+        />
+        <div className="p-4 space-y-3 text-sm">
+          <ModeSwitcher />
+          <p className="text-xs text-surface-panel">
+            Dry run plans every step without touching the desktop. Background
+            allows non-pointer actions only. Guide annotates the screen and
+            never clicks or types. Drive executes scripts for real. Sensitive
+            actions always pause for confirmation and time out safely if not
+            approved.
+          </p>
+        </div>
+      </Card>
+      <UserDataPanel />
+      <DoctorPanel />
       <Card>
         <CardHeader
           title="Privacy"

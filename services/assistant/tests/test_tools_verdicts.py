@@ -95,11 +95,16 @@ def test_clipboard_read_is_real_or_unsupported() -> None:
         assert result.error_code == "unsupported_platform"
 
 
-def test_open_application_rejects_unknown_app() -> None:
+def test_open_application_rejects_unknown_app(monkeypatch: Any) -> None:
     registry = build_default_registry()
+    # Hermetic: no user data alias, no catalog scan, no PATH lookup.
+    monkeypatch.setattr(registry_module, "_resolve_user_app", lambda name: None)
+    monkeypatch.setattr(registry_module, "_match_installed_app", lambda name: None)
+    monkeypatch.setattr(registry_module, "_resolve_executable", lambda name: None)
     result = registry.execute("open_application", {"name": "definitely-not-allowed"})
     assert result.ok is False
-    assert result.error_code == "not_allowlisted"
+    assert result.error_code == "app_not_found"
+    assert result.verdict == "ask"
 
 
 def test_open_url_rejects_non_http_scheme() -> None:
@@ -126,16 +131,23 @@ def test_open_url_reports_failed_when_the_browser_rejected_it(monkeypatch: Any) 
     assert result.verdict == "failed"
 
 
-def test_open_application_does_not_report_unverified_when_it_cannot_look_it_up(
+def test_open_application_does_not_report_unverified_for_a_shell_uri(
     monkeypatch: Any,
 ) -> None:
     """A shell URI handler (ms-settings:) has no process to poll; the launch is real."""
     registry = build_default_registry()
     monkeypatch.setattr(registry_module, "_IS_WINDOWS", True)
-    monkeypatch.setattr(registry_module.subprocess, "Popen", lambda *a, **k: None)
+    monkeypatch.setattr(
+        registry_module,
+        "_resolve_user_app",
+        lambda name: {"name": "Settings", "target": "ms-settings:", "source": "user_data"},
+    )
+    launched: list[str] = []
+    monkeypatch.setattr(registry_module, "_launch_with_shell", launched.append)
     result = registry.execute("open_application", {"name": "settings"})
     assert result.ok is True
     assert result.verdict == "done"
+    assert launched == ["ms-settings:"]
 
 
 def test_notification_stub_verdict_started() -> None:

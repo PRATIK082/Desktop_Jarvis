@@ -27,7 +27,7 @@ def test_native_credential_handoff_requires_internal_token(internal_client: Test
             "base_url": "https://provider.example/v1",
         },
     )
-    assert response.status_code == 401
+    assert response.status_code == 401  # noqa: PLR2004 - HTTP status assertion
 
 
 def test_ui_token_cannot_configure_cloud_credentials(internal_client: TestClient) -> None:
@@ -40,7 +40,7 @@ def test_ui_token_cannot_configure_cloud_credentials(internal_client: TestClient
             "base_url": "https://provider.example/v1",
         },
     )
-    assert response.status_code == 401
+    assert response.status_code == 401  # noqa: PLR2004 - HTTP status assertion
 
 
 def test_native_handoff_configures_provider_without_returning_secret(
@@ -55,7 +55,7 @@ def test_native_handoff_configures_provider_without_returning_secret(
             "base_url": "https://provider.example/v1",
         },
     )
-    assert response.status_code == 200, response.text
+    assert response.status_code == 200, response.text  # noqa: PLR2004 - HTTP status
     assert response.json() == {"provider_id": "openai_compatible", "configured": True}
     assert "sk-test-secret" not in response.text
     provider = internal_client.app.state.cloud_provider_manager.get("openai_compatible")
@@ -69,7 +69,7 @@ def test_native_handoff_rejects_unsupported_provider(internal_client: TestClient
         headers={"X-Jarvis-Internal-Token": "native-only-secret"},
         json={"provider_id": "anthropic", "api_key": "sk-test-secret"},
     )
-    assert response.status_code == 400
+    assert response.status_code == 400  # noqa: PLR2004 - HTTP status assertion
 
 
 
@@ -83,12 +83,12 @@ def test_native_handoff_can_deactivate_provider(internal_client: TestClient) -> 
             "base_url": "https://provider.example/v1",
         },
     )
-    assert configured.status_code == 200
+    assert configured.status_code == 200  # noqa: PLR2004 - HTTP status assertion
     response = internal_client.delete(
         "/internal/providers/openai_compatible",
         headers={"X-Jarvis-Internal-Token": "native-only-secret"},
     )
-    assert response.status_code == 200
+    assert response.status_code == 200  # noqa: PLR2004 - HTTP status assertion
     assert response.json() == {
         "provider_id": "openai_compatible",
         "deactivated": True,

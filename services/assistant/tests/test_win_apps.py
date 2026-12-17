@@ -53,6 +53,7 @@ STORE_PAYLOAD: dict[str, Any] = {
 def _pretend_windows(monkeypatch: pytest.MonkeyPatch) -> None:
     """The bridges are stubbed, so the Windows-only paths run on any host."""
     monkeypatch.setattr(apps_mod, "_is_windows", lambda: True)
+    monkeypatch.setattr(apps_mod, "_resolve_user_app", lambda name: None)
 
 
 def _registry() -> ToolRegistry:
@@ -364,6 +365,79 @@ def test_exact_name_launches_the_store_app_and_verifies_it(
     assert result.message == "Launched Figma."
     assert result.result["process"] == "figma.exe"
     assert scripts == ["Start-Process 'shell:AppsFolder\\Figma.Figma_abc!App'"]
+
+
+def test_user_data_alias_launches_the_saved_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        apps_mod,
+        "_resolve_user_app",
+        lambda name: {
+            "name": "My Editor",
+            "target": r"C:\Apps\Editor.exe",
+            "source": "user_data",
+        }
+        if name.lower() == "editor"
+        else None,
+    )
+    scripts = _stub_launch(monkeypatch)
+    _stub_processes(monkeypatch, [["explorer.exe"], ["explorer.exe", "Editor.exe"]])
+
+    result = _registry().execute("launch_app", {"name": "editor", "wait_s": 1})
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["name"] == "My Editor"
+    assert result.result["source"] == "user_data"
+    assert scripts == ["Start-Process -FilePath 'C:\\Apps\\Editor.exe'"]
+
+
+def test_user_data_shell_uri_alias_launches_as_a_shell_target(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        apps_mod,
+        "_resolve_user_app",
+        lambda name: {
+            "name": "Settings",
+            "target": "ms-settings:",
+            "source": "user_data",
+        }
+        if name.lower() == "settings"
+        else None,
+    )
+    scripts = _stub_launch(monkeypatch)
+    _stub_processes(monkeypatch, [["explorer.exe"], ["explorer.exe", "SystemSettings.exe"]])
+
+    result = _registry().execute("launch_app", {"name": "settings", "wait_s": 1})
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["target"] == "ms-settings:"
+    assert scripts == ["Start-Process 'ms-settings:'"]
+
+
+def test_user_data_alias_invalid_target_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        apps_mod,
+        "_resolve_user_app",
+        lambda name: {
+            "name": "Bad",
+            "target": "calc.exe && whoami",
+            "source": "user_data",
+        },
+    )
+    scripts = _stub_launch(monkeypatch)
+
+    result = _registry().execute("launch_app", {"name": "bad"})
+
+    assert result.ok is False
+    assert result.error_code == "invalid_target"
+    assert result.verdict == "failed"
+    assert scripts == []
 
 
 def test_the_filler_words_are_stripped_before_matching(

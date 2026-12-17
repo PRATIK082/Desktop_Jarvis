@@ -40,6 +40,6 @@ def test_no_pii_unchanged():
 def test_redact_many():
     redactor = Redactor()
     res = redactor.redact_many(["a@b.com", "no pii"])
-    assert len(res) == 2
+    assert len(res) == 2  # noqa: PLR2004 - two inputs
     assert res[0][1].redacted_count == 1
     assert res[1][1].redacted_count == 0
