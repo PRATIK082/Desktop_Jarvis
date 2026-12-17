@@ -9,6 +9,7 @@ Exposes:
 - POST /v1/shutdown      (authenticated) — graceful shutdown
 - POST /v1/restart       (authenticated) — restart sidecar + re-check deps
 - GET /v1/logs           (authenticated) — recent sanitized logs
+- Act/user-data/diagnostics/clocks routes (authenticated) — see act_routes.py
 
 All routes require the per-launch ephemeral auth token.
 Sidecar binds to 127.0.0.1 only; never exposes an unauthenticated network service.
@@ -40,6 +41,7 @@ from fastapi import (
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, SecretStr
 
+from jarvis.api.act_routes import configure_act_routes
 from jarvis.api.ollama import OllamaClient
 from jarvis.api.security import (
     PayloadSizeMiddleware,
@@ -335,6 +337,7 @@ def create_app() -> FastAPI:
     _configure_shutdown(app)
     _configure_restart(app)
     _configure_logs(app)
+    configure_act_routes(app)
 
     return app
 

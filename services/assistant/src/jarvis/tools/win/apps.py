@@ -20,15 +20,29 @@ import difflib
 import json
 import os
 import re
+import shutil
+import subprocess
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
 import psutil  # type: ignore[import-untyped]
 
 from jarvis.policy.engine import RiskLevel
-from jarvis.tools.registry import Tool, ToolDefinition, ToolRegistry, ToolResult
+from jarvis.tools.registry import (
+    Tool,
+    ToolDefinition,
+    ToolRegistry,
+    ToolResult,
+    _classify_launch_target,
+    _clean_app_target,
+    _executable_command,
+    _launch_url_hostname,
+    _powershell_failure_detail,
+    _resolve_user_app,
+    _validate_launch_target,
+)
 from jarvis.tools.win.common import (
     PowerShellError,
     ps_quote,
@@ -54,6 +68,13 @@ _FILLER_WORDS = frozenset({"the", "app", "application"})
 _START_MENU_SUFFIX = os.path.join("Microsoft", "Windows", "Start Menu", "Programs")
 _SOURCE_START_MENU = "start_menu"
 _SOURCE_STORE = "store"
+_SOURCE_USER_DATA = "user_data"
+_SOURCE_PATH = "path"
+_SOURCE_URI = "uri"
+_SOURCE_URL = "url"
+_SHELL_ACCEPTED_SOURCES = frozenset({_SOURCE_PATH, _SOURCE_URI, _SOURCE_URL})
+_SHELL_URI = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]+):(?![\\/])")
+_MIN_WINDOW_FRAGMENT = 3
 _START_MENU_SCRIPT = (
     "$roots = @({roots}); "
     "$items = foreach ($root in $roots) {{ "
@@ -182,7 +203,11 @@ def _scan_catalog(*, timeout: float = SCAN_TIMEOUT_S) -> list[_CatalogEntry]:
     for scan in scanners:
         try:
             entries.extend(scan(timeout=timeout))
-        except (PowerShellError, OSError) as exc:  # noqa: PERF203 — sources fail independently
+        except (
+            PowerShellError,
+            OSError,
+            subprocess.SubprocessError,
+        ) as exc:  # noqa: PERF203 — sources fail independently
             failures.append(str(exc))
     catalog = _finalize(entries)
     if not catalog and failures:
@@ -423,6 +448,9 @@ def _is_path_like(target: str) -> bool:
 
 def _launch_script(*, target: str, source: str) -> str:
     """The fixed launcher for one catalog target; the target is always a value."""
+    if source in {_SOURCE_USER_DATA, _SOURCE_URI, _SOURCE_URL}:
+        if source != _SOURCE_USER_DATA or _SHELL_URI.match(target):
+            return f"Start-Process {ps_quote(target)}"
     if source == _SOURCE_STORE and not _is_path_like(target):
         shell_target = "shell:AppsFolder\\" + target
         return f"Start-Process {ps_quote(shell_target)}"
@@ -431,24 +459,39 @@ def _launch_script(*, target: str, source: str) -> str:
     return f"Start-Process -FilePath {ps_quote(target)}"
 
 
-def _running_images() -> set[str] | None:
+class _ProcessSnapshot(set[str]):
+    """Image-name set plus optional PID map for same-image relaunch checks."""
+
+    def __init__(self, names: Iterable[str], pids: dict[int, str] | None = None) -> None:
+        super().__init__(names)
+        self.pids: dict[int, str] = pids or {}
+
+
+def _running_images() -> _ProcessSnapshot | None:
     """Lower-cased process image names, or ``None`` when unreadable."""
     names: set[str] = set()
+    pids: dict[int, str] = {}
     try:
-        for proc in psutil.process_iter(["name"]):
+        for proc in psutil.process_iter(["name", "pid"]):
             try:
-                name = proc.info.get("name")
+                info = proc.info
+                name = info.get("name")
+                pid = info.get("pid")
             except (psutil.NoSuchProcess, psutil.AccessDenied):  # noqa: PERF203
                 continue
             if name:
-                names.add(str(name).lower())
+                lowered = str(name).lower()
+                names.add(lowered)
+                if isinstance(pid, int):
+                    pids[pid] = lowered
     except psutil.Error:
         return None
-    return names
+    return _ProcessSnapshot(names, pids)
 
 
 def _await_new_process(before: set[str], wait_s: float) -> str | None:
-    """Poll for an image name that was not running before we launched."""
+    """Poll for a new image name or a new PID of an already-running image."""
+    before_pids = getattr(before, "pids", None)
     deadline = time.monotonic() + wait_s
     while True:
         current = _running_images()
@@ -456,9 +499,88 @@ def _await_new_process(before: set[str], wait_s: float) -> str | None:
             new = sorted(current - before)
             if new:
                 return new[0]
+            if isinstance(before_pids, dict) and before_pids:
+                current_pids = getattr(current, "pids", None)
+                if isinstance(current_pids, dict):
+                    new_pid_names = sorted(
+                        {
+                            str(name)
+                            for pid, name in current_pids.items()
+                            if pid not in before_pids
+                        }
+                    )
+                    if new_pid_names:
+                        return new_pid_names[0]
         if time.monotonic() >= deadline:
             return None
         time.sleep(POLL_INTERVAL_S)
+
+
+def _visible_window_titles() -> list[str]:
+    """Titles of visible top-level windows; empty on non-Windows hosts."""
+    if not _is_windows():
+        return []
+    try:
+        import ctypes  # noqa: PLC0415
+        from ctypes import wintypes  # noqa: PLC0415
+
+        windll: Any = getattr(ctypes, "windll", None)
+        if windll is None:
+            return []
+        user32 = windll.user32
+        winfunctype: Any = getattr(ctypes, "WINFUNCTYPE", None)
+        if winfunctype is None:
+            return []
+        enum_proc = winfunctype(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        titles: list[str] = []
+
+        def _callback(hwnd: int, _lparam: int) -> bool:
+            if user32.IsWindowVisible(hwnd):
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length:
+                    buf = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, buf, length + 1)
+                    title = buf.value.strip()
+                    if title:
+                        titles.append(title)
+            return True
+
+        user32.EnumWindows(enum_proc(_callback), 0)
+    except Exception:  # noqa: BLE001 - window probing is best-effort
+        return []
+    return titles
+
+
+def _find_app_window(label: str, target: str) -> str | None:
+    """Find a visible window whose title matches the launched app."""
+    fragments: set[str] = set()
+    cleaned_label = label.strip().lower()
+    if len(cleaned_label) >= _MIN_WINDOW_FRAGMENT:
+        fragments.add(cleaned_label)
+    if "!" not in target:
+        base = target.replace("/", "\\").rsplit("\\", 1)[-1].strip().lower()
+        for suffix in (".lnk", ".exe", ".url", ".appref-ms", ".com", ".bat", ".cmd"):
+            if base.endswith(suffix):
+                base = base[: -len(suffix)].strip()
+        if len(base) >= _MIN_WINDOW_FRAGMENT:
+            fragments.add(base)
+    if not fragments:
+        return None
+    for title in _visible_window_titles():
+        lowered = title.lower()
+        if any(fragment in lowered for fragment in fragments):
+            return title
+    return None
+
+
+def _resolve_executable(name: str) -> str | None:
+    """Find an executable on PATH (Windows also tries an implicit .exe)."""
+    found = shutil.which(name)
+    if found is not None:
+        return found
+    if _is_windows() and "." not in os.path.basename(name):
+        return shutil.which(name + ".exe")
+    return None
 
 
 def _clamp_wait(raw: Any) -> float:
@@ -535,25 +657,144 @@ class LaunchApp(Tool):
                 verdict="failed",
             )
 
-    def _start(self, args: dict[str, Any]) -> ToolResult:
-        name = str(args.get("name", "")).strip()
-        if not name:
+    def _start(  # noqa: PLR0911, PLR0912 - explicit branches
+        self, args: dict[str, Any]
+    ) -> ToolResult:
+        raw_name = str(args.get("name", "")).strip()
+        if not raw_name:
             return self._fail("invalid_arguments", "an app name is required")
+        try:
+            classified = _classify_launch_target(raw_name)
+        except ValueError as exc:
+            return self._fail("invalid_arguments", str(exc))
+        alias = _resolve_user_app(raw_name) if classified.kind == "app" else None
+        if alias is None:
+            try:
+                validated = _validate_launch_target(classified)
+            except ValueError as exc:
+                error_code = (
+                    "invalid_arguments" if classified.kind == "app" else "invalid_target"
+                )
+                return self._fail(error_code, str(exc), {"query": raw_name})
+        else:
+            # Saved aliases are authoritative names and may contain punctuation
+            # that a raw app name cannot; their target is validated below.
+            validated = raw_name
         if not _is_windows():
             message = "application launch is currently Windows-only"
             return self._fail("unsupported_platform", message)
         wait_s = _clamp_wait(args.get("wait_s", DEFAULT_WAIT_S))
-        catalog, _cached = _load_catalog()
-        match = _resolve_app(name, catalog)
-        if match.app is None:
-            return self._clarify(name, match)
-        return self._launch(match.app, wait_s)
+        name = validated if classified.kind == "app" else raw_name
+        if alias is None and classified.kind != "app":
+            alias = _resolve_user_app(raw_name)
+        if alias is not None:
+            try:
+                target = _clean_app_target(alias["target"])
+            except ValueError as exc:
+                return self._fail("invalid_target", str(exc), {"name": alias["name"]})
+            entry: _CatalogEntry = {
+                "name": alias["name"],
+                "target": target,
+                "source": _SOURCE_USER_DATA,
+            }
+            return self._launch(entry, wait_s)
+        if classified.kind == "url":
+            display = _launch_url_hostname(validated).removeprefix("www.") or validated
+            entry = {"name": display, "target": validated, "source": _SOURCE_URL}
+            return self._launch(entry, wait_s)
+        if classified.kind == "path":
+            path_entry: _CatalogEntry = {
+                "name": validated,
+                "target": validated,
+                "source": _SOURCE_PATH,
+            }
+            return self._launch(path_entry, wait_s)
+        if classified.kind == "uri":
+            uri_entry: _CatalogEntry = {
+                "name": validated,
+                "target": validated,
+                "source": _SOURCE_URI,
+            }
+            return self._launch(uri_entry, wait_s)
+        catalog_error = ""
+        catalog: list[_CatalogEntry] = []
+        try:
+            catalog, _cached = _load_catalog()
+        except (PowerShellError, OSError, subprocess.SubprocessError) as exc:
+            catalog_error = str(exc)
+        match: _Match
+        if catalog:
+            match = _resolve_app(name, catalog)
+            if match.app is not None:
+                return self._launch(match.app, wait_s)
+            if match.reason == "ambiguous":
+                return self._clarify(name, match)
+        else:
+            match = _Match(None, [], "not_found")
+        executable = _resolve_executable(name)
+        if executable is not None:
+            return self._launch_executable(name, executable)
+        if catalog_error:
+            return self._fail(
+                "app_scan_failed",
+                (
+                    f"I could not read the installed-app list to find {name}: {catalog_error}. "
+                    "You can also give me the full path to the app."
+                ),
+                {"query": name},
+            )
+        return self._clarify(name, match)
+
+    def _launch_executable(self, name: str, executable: str) -> ToolResult:
+        try:
+            proc = subprocess.Popen(  # noqa: S603 - resolved executable, safe argv
+                _executable_command(executable),
+                creationflags=0x08000000 if _is_windows() else 0,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            return self._fail(
+                "launch_failed",
+                f"could not start {name}: {exc}",
+                {"name": name, "query": name, "executable": executable},
+            )
+        pid = getattr(proc, "pid", None)
+        poll = getattr(proc, "poll", None)
+        exit_code = poll() if callable(poll) else None
+        base: dict[str, Any] = {
+            "name": name,
+            "query": name,
+            "executable": executable,
+            "launched": True,
+        }
+        if isinstance(exit_code, int) and exit_code != 0:
+            return self._fail(
+                "launch_failed",
+                f"{name} exited immediately with code {exit_code}",
+                {**base, "launched": False},
+            )
+        if isinstance(pid, int):
+            base["pid"] = pid
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={**base, "verified": True},
+            message=f"Launched {name}.",
+            verdict="done",
+        )
 
     def _launch(self, app: _CatalogEntry, wait_s: float) -> ToolResult:
         display = app.get("name", "")
         target = app.get("target", "")
         source = app.get("source", "")
-        before = _running_images()
+        is_user_shell_target = source == _SOURCE_USER_DATA and (
+            target.lower().startswith(("http://", "https://", "mailto:"))
+            or _SHELL_URI.match(target) is not None
+        )
+        accepted = source in _SHELL_ACCEPTED_SOURCES or is_user_shell_target
+        before = None if accepted else _running_images()
         script = _launch_script(target=target, source=source)
         try:
             completed = run_powershell(script, timeout=LAUNCH_TIMEOUT_S)
@@ -563,25 +804,51 @@ class LaunchApp(Tool):
                 f"could not start {display}: {exc}",
                 {"name": display, "target": target, "source": source},
             )
-        if completed.returncode != 0:
+        failure = _powershell_failure_detail(completed)
+        if failure is not None:
             return self._fail(
                 "launch_failed",
-                _refusal(display, completed.stderr or completed.stdout or ""),
+                _refusal(display, failure),
                 {"name": display, "target": target, "source": source},
             )
-        process = _await_new_process(before, wait_s) if before is not None else None
-        if process is None:
+        base: dict[str, Any] = {"name": display, "target": target, "source": source}
+        if accepted:
+            message = (
+                f"Opened {display} in the default browser."
+                if source == _SOURCE_URL
+                else f"Opened {display}."
+            )
             return ToolResult(
                 tool_id=self.definition.id,
                 ok=True,
-                result={"name": display, "target": target, "source": source},
+                result={**base, "launched": True, "accepted": True, "verified": False},
+                message=message,
+                verdict="done",
+            )
+        process = _await_new_process(before, wait_s) if before is not None else None
+        if process is None:
+            pids = getattr(before, "pids", None)
+            if isinstance(pids, dict) and pids:
+                window = _find_app_window(display, target)
+                if window is not None:
+                    return ToolResult(
+                        tool_id=self.definition.id,
+                        ok=True,
+                        result={**base, "window": window, "verified": True},
+                        message=f"Launched {display}.",
+                        verdict="done",
+                    )
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=True,
+                result={**base, "verified": False},
                 message=f"Started {display} but could not confirm it opened yet.",
                 verdict="unverified",
             )
         return ToolResult(
             tool_id=self.definition.id,
             ok=True,
-            result={"name": display, "target": target, "source": source, "process": process},
+            result={**base, "process": process, "verified": True},
             message=f"Launched {display}.",
             verdict="done",
         )
@@ -673,16 +940,21 @@ def register(registry: ToolRegistry) -> None:
             ToolDefinition(
                 id="launch_app",
                 description=(
-                    "Open an installed application by name, e.g. 'Photoshop', 'Figma' or "
-                    "'Chrome'. Resolves the spoken name against the installed-app catalog and "
-                    "confirms a new process appeared; asks instead of guessing when unsure."
+                    "Open an installed application by name ('Photoshop', 'Figma', 'Chrome'), "
+                    "a program on PATH, a folder/drive path ('C:\\', 'C:/', 'C:', 'C drive', "
+                    "'C:\\Users\\Me'), a shell URI ('ms-settings:') or a web URL. Resolves "
+                    "against the dynamic Start Menu/Store/PATH sources and asks instead of "
+                    "guessing when unsure."
                 ),
                 input_schema={
                     "type": "object",
                     "properties": {
                         "name": {
                             "type": "string",
-                            "description": "Application name as the user said it.",
+                            "description": (
+                                "Application name, folder/drive path, shell URI or http(s) "
+                                "URL as the user said it."
+                            ),
                         },
                         "wait_s": {
                             "type": "number",

@@ -21,6 +21,7 @@ filesystem access, or security-control modification.
 
 from __future__ import annotations
 
+import copy
 import html as html_lib
 import json
 import os
@@ -61,41 +62,6 @@ def _initial_workspace_roots() -> list[str]:
 # Mutable at runtime: grant_workspace_access adds a folder after approval.
 _WORKSPACE_ROOTS: list[str] = []
 
-# Application allowlist for open_application (never arbitrary executables).
-ALLOWED_APPLICATIONS: dict[str, str] = {
-    "notepad": "notepad.exe",
-    "calculator": "calc.exe",
-    "explorer": "explorer.exe",
-    "cmd": "cmd.exe",
-    "powershell": "powershell.exe",
-    "paint": "mspaint.exe",
-    "task manager": "taskmgr.exe",
-    "settings": "ms-settings:",
-    "vscode": "code",
-    "chrome": "chrome",
-    "google chrome": "chrome",
-    "edge": "msedge",
-    "msedge": "msedge",
-    "microsoft edge": "msedge",
-    "browser": "msedge",
-    "excel": "EXCEL.EXE",
-    "word": "WINWORD.EXE",
-    "outlook": "OUTLOOK.EXE",
-}
-
-# Process image names for close_application (only what we can target safely).
-CLOSABLE_APPLICATIONS: dict[str, str] = {
-    "notepad": "notepad.exe",
-    "explorer": "explorer.exe",
-    "paint": "mspaint.exe",
-    "vscode": "Code.exe",
-    "chrome": "chrome.exe",
-    "google chrome": "chrome.exe",
-    "edge": "msedge.exe",
-    "msedge": "msedge.exe",
-    "browser": "msedge.exe",
-}
-
 # Max search results to return from search_allowed_files.
 MAX_SEARCH_RESULTS = 100
 
@@ -105,28 +71,19 @@ MAX_WIFI_NETWORKS = 25
 MAX_SSID_LENGTH = 64
 _SSID_ALLOWED = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 ._-]*$")
 
-# Opt-in news: a fixed allowlist, so the model can never choose a URL. The
+# Opt-in news search: the query is always URL-encoded into the Google News
+# RSS search endpoint, so the model can never choose an arbitrary URL. The
 # fetch happens only when get_top_news is explicitly executed (no startup IO).
-NEWS_FEEDS: dict[str, str] = {
-    "general": "https://feeds.bbci.co.uk/news/rss.xml",
-    "world": "https://feeds.bbci.co.uk/news/world/rss.xml",
-    # BBC's India feed is world coverage *about* India, written in London.
-    # Indian requests get Google News India, which is Indian outlets.
-    "india": "https://news.google.com/rss?hl=en-IN&gl=IN&ceid=IN:en",
-    "india_business": "https://news.google.com/rss/search?q=business+India&hl=en-IN&gl=IN&ceid=IN:en",
-    # US market coverage from the US edition: "USA share market" must not be
-    # answered with BBC business stories written in London.
-    "us_business": "https://news.google.com/rss/search?q=US+stock+market&hl=en-US&gl=US&ceid=US:en",
-    "business": "https://feeds.bbci.co.uk/news/business/rss.xml",
-    "technology": "https://feeds.bbci.co.uk/news/technology/rss.xml",
-    "science": "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml",
-    "sports": "https://feeds.bbci.co.uk/sport/rss.xml",
-}
+GOOGLE_NEWS_RSS_SEARCH = "https://news.google.com/rss/search"
+DEFAULT_NEWS_QUERY = "top stories"
+MAX_NEWS_QUERY_LENGTH = 200
 MAX_NEWS_ITEMS = 8
 # Callers may ask for a specific count ("top 10 news"); the feed decides how
 # many actually exist, so this is an upper bound, not a guarantee.
 MAX_NEWS_ITEMS_REQUEST = 10
 NEWS_FETCH_TIMEOUT_S = 5.0
+# Spoken summaries must stay short enough to hear in one breath.
+MAX_NEWS_MESSAGE_CHARS = 1200
 
 
 ToolVerdict = Literal["done", "unverified", "failed", "ask", "started"]
@@ -550,19 +507,48 @@ class ToolRegistry:
 # ── starter tools -------------------------------------------------------
 
 
+def _fallback_spoken_datetime(moment: datetime) -> str:
+    """Human-friendly date/time when the shared humanize helper is absent."""
+    clock = moment.strftime("%I:%M %p").lstrip("0")
+    return f"It's {moment.strftime('%A')}, {moment.day} {moment.strftime('%B %Y')}, {clock}."
+
+
+def _spoken_datetime(moment: datetime) -> str:
+    """Format a local datetime for speech via humanize when available."""
+    try:
+        from jarvis.orchestration.humanize import (  # noqa: PLC0415
+            format_spoken_datetime,
+        )
+    except Exception:  # noqa: BLE001 - optional module may be absent mid-change
+        return _fallback_spoken_datetime(moment)
+    try:
+        spoken = format_spoken_datetime(moment)
+    except Exception:  # noqa: BLE001 - never break a clock read
+        return _fallback_spoken_datetime(moment)
+    if isinstance(spoken, str) and spoken.strip():
+        return spoken.strip()
+    return _fallback_spoken_datetime(moment)
+
+
 class GetCurrentDateTime(Tool):
     """Level 0: current date/time (read-only calculation)."""
 
     def execute(self, args: dict[str, Any]) -> ToolResult:
+        del args  # no arguments used
         now = datetime.now(UTC)
+        local_now = datetime.now().astimezone()
+        spoken = _spoken_datetime(local_now)
         return ToolResult(
             tool_id=self.definition.id,
             ok=True,
             result={
                 "utc_iso": now.isoformat(),
-                "local_iso": datetime.now().astimezone().isoformat(),
+                "local_iso": local_now.isoformat(),
                 "timestamp": now.timestamp(),
+                "spoken": spoken,
             },
+            message=spoken,
+            verdict="done",
         )
 
 
@@ -840,120 +826,1059 @@ class GetClipboardText(Tool):
         )
 
 
-def _expected_process_name(command: str) -> str | None:
-    """Best-effort process image name to verify a launch via psutil."""
-    low = command.strip().lower()
-    # Shell URI handlers (ms-settings:, ms-clock:, ...) are launched through a
-    # broker whose process name is not dependable, so there is nothing honest
-    # to poll for. The command was still accepted by the shell.
-    if low.endswith(":"):
-        return None
-    mapping = {
-        "chrome": "chrome.exe",
-        "msedge": "msedge.exe",
-        "code": "Code.exe",
-        "ms-settings:": "SystemSettings.exe",
-        "calc.exe": "CalculatorApp.exe",
+# ── dynamic application launch / close helpers ───────────────────────────
+#
+# No hardcoded app table lives here. Aliases come from the user's data store,
+# installed programs from the live Start Menu/Store catalog, executables from
+# PATH, and close targets from the running process/window tables.
+
+_APP_NAME_MAX = 256
+_APP_TARGET_MAX = 1024
+_APP_WAIT_S = 4.0
+_APP_POLL_S = 0.25
+_CLOSE_VERIFY_WAIT_S = 2.0
+_APP_NAME_UNSAFE = re.compile(r"[\x00-\x1f\x7f&|<>^%`;\"'$(){}\[\]\\/]")
+_APP_TARGET_UNSAFE = re.compile(r"[\x00-\x1f\x7f&|<>^%`;\"$\r\n]")
+# Models sometimes shape an open request as {"application": "Excel", "mode":
+# "new_window"}; accept those aliases instead of failing validation. The mode
+# hint is tolerated and ignored because launch behavior is app-specific.
+_APP_LAUNCH_KEYS = ("name", "application", "app", "target")
+_APP_LAUNCH_ALIAS_KEYS = ("application", "app", "target")
+# A URI scheme needs at least two characters: a single letter before a colon
+# is a Windows drive (C:\, C:, C:/), never a scheme.
+_SHELL_URI = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]+):(?![\\/])")
+_URI_SCHEME = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]+):(.*)$", re.DOTALL)
+_URI_SCHEME_CHECK = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*):(?://|(?![\\/]))")
+_WINDOWS_DRIVE_ROOT = re.compile(r"^([A-Za-z]):[\\/]*$")
+_WINDOWS_DRIVE_PATH = re.compile(r"^([A-Za-z]):[\\/](.*)$", re.DOTALL)
+_UNC_PATH = re.compile(r"^\\\\[^\\/]+[\\/][^\\/]+")
+_RELATIVE_PATH = re.compile(r"^(?:\.{1,2}[\\/]|~[\\/])")
+_DRIVE_PHRASE = re.compile(
+    r"^(?:(?:the|my|a)\s+)?(?:"
+    r"([A-Za-z])\s*:?\s+drive"
+    r"|drive\s+([A-Za-z])"
+    r"|local\s+disk\s*\(?\s*([A-Za-z])\s*:?\s*\)?"
+    r")$",
+    re.IGNORECASE,
+)
+_CONTROL_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_URL_UNSAFE = re.compile(r"[\x00-\x1f\x7f\s<>\"`]")
+_URI_UNSAFE = re.compile(r"[\x00-\x1f\x7f\s<>\"`]")
+_UNSAFE_APP_URI_SCHEMES = frozenset(
+    {"javascript", "data", "vbscript", "jscript", "file", "shell", "ms-msdt"}
+)
+
+# Safety blacklist (not an app allowlist): JARVIS refuses to terminate core
+# OS session, memory, service-host and security processes. Every other user
+# process can still be closed on request.
+_PROTECTED_PROCESSES: frozenset[str] = frozenset(
+    {
+        "system",
+        "system idle process",
+        "registry",
+        "memory compression",
+        "secure system",
+        "smss.exe",
+        "csrss.exe",
+        "wininit.exe",
+        "winlogon.exe",
+        "services.exe",
+        "lsass.exe",
+        "lsaiso.exe",
+        "svchost.exe",
+        "fontdrvhost.exe",
+        "dwm.exe",
+        "msmpeng.exe",
+        "securityhealthservice.exe",
     }
-    if low in mapping:
-        return mapping[low]
-    if low.endswith(".exe"):
-        return command
-    if ":" in low:
+)
+
+
+def _clean_app_name(raw: str) -> str:
+    """Trim and validate a user-supplied application name or alias."""
+    name = raw.strip()
+    if not name:
+        message = "an application name is required"
+        raise ValueError(message)
+    if len(name) > _APP_NAME_MAX:
+        message = f"application name must be at most {_APP_NAME_MAX} characters"
+        raise ValueError(message)
+    if _APP_NAME_UNSAFE.search(name):
+        message = "application name contains unsupported characters"
+        raise ValueError(message)
+    return name
+
+
+def _clean_app_target(raw: str) -> str:
+    """Validate a stored user-data launch target (path, URI or app name)."""
+    target = raw.strip()
+    if not target:
+        message = "application target is empty"
+        raise ValueError(message)
+    if len(target) > _APP_TARGET_MAX:
+        message = f"application target must be at most {_APP_TARGET_MAX} characters"
+        raise ValueError(message)
+    if _APP_TARGET_UNSAFE.search(target):
+        message = "application target contains unsupported characters"
+        raise ValueError(message)
+    match = _URI_SCHEME_CHECK.match(target)
+    if match is not None and match.group(1).lower() in _UNSAFE_APP_URI_SCHEMES:
+        message = f"application target scheme {match.group(1)!r} is not allowed"
+        raise ValueError(message)
+    return target
+
+
+@dataclass(frozen=True)
+class _LaunchTarget:
+    """A validated classification of what an open/launch request points at."""
+
+    kind: Literal["url", "path", "uri", "app"]
+    value: str
+
+
+def _normalize_drive_target(raw: str) -> str | None:
+    """Turn 'C drive', 'drive C', 'C:', 'C:/', 'C:\\' into 'C:\\'."""
+    text = raw.strip()
+    phrase = _DRIVE_PHRASE.match(text)
+    if phrase is not None:
+        letter = next((group for group in phrase.groups() if group), "")
+        if letter:
+            return letter.upper() + ":\\"
+    root = _WINDOWS_DRIVE_ROOT.match(text)
+    if root is not None:
+        return root.group(1).upper() + ":\\"
+    return None
+
+
+def _normalize_launch_path(raw: str) -> str:
+    """Normalize Windows separators and expand a leading tilde for paths."""
+    text = raw.strip()
+    drive_path = _WINDOWS_DRIVE_PATH.match(text)
+    if drive_path is not None:
+        letter = drive_path.group(1).upper()
+        tail = drive_path.group(2).replace("/", "\\")
+        return f"{letter}:\\{tail}"
+    if text.startswith("~"):
+        return os.path.expanduser(text)
+    return text
+
+
+def _clean_launch_path(raw: str) -> str:
+    """Validate a file/folder/drive path; it is passed as one argv value."""
+    path = raw.strip()
+    if not path:
+        message = "a path is required"
+        raise ValueError(message)
+    if len(path) > _APP_TARGET_MAX:
+        message = f"path must be at most {_APP_TARGET_MAX} characters"
+        raise ValueError(message)
+    if _APP_TARGET_UNSAFE.search(path):
+        message = "path contains unsupported characters"
+        raise ValueError(message)
+    return path
+
+
+def _clean_launch_url(raw: str) -> str:
+    """Validate an http(s) URL for the default browser."""
+    url = raw.strip()
+    if not url:
+        message = "a web address is required"
+        raise ValueError(message)
+    if len(url) > _APP_TARGET_MAX:
+        message = f"web address must be at most {_APP_TARGET_MAX} characters"
+        raise ValueError(message)
+    if _URL_UNSAFE.search(url):
+        message = "web address contains unsupported characters"
+        raise ValueError(message)
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme.lower() not in {"http", "https"} or not parts.hostname:
+        message = "a full web address starting with http:// or https:// is required"
+        raise ValueError(message)
+    return url
+
+
+def _clean_launch_uri(raw: str) -> str:
+    """Validate a Windows shell/registered URI such as ms-settings:."""
+    uri = raw.strip()
+    if not uri:
+        message = "a link is required"
+        raise ValueError(message)
+    if len(uri) > _APP_TARGET_MAX:
+        message = f"link must be at most {_APP_TARGET_MAX} characters"
+        raise ValueError(message)
+    if _URI_UNSAFE.search(uri):
+        message = "link contains unsupported characters"
+        raise ValueError(message)
+    match = _URI_SCHEME_CHECK.match(uri) or _URI_SCHEME.match(uri)
+    if match is not None and match.group(1).lower() in _UNSAFE_APP_URI_SCHEMES:
+        scheme = match.group(1)
+        message = f"application target scheme {scheme!r} is not allowed"
+        raise ValueError(message)
+    return uri
+
+
+def _classify_launch_target(raw: str) -> _LaunchTarget:
+    """Classify a spoken/typed target before any launch attempt.
+
+    The classification itself is pure and deterministic; target-specific
+    safety rules are applied by :func:`_validate_launch_target` so callers can
+    return the right error code (invalid arguments vs refused target).
+    """
+    text = raw.strip()
+    if not text:
+        message = "an application name is required"
+        raise ValueError(message)
+    if len(text) > _APP_TARGET_MAX:
+        message = f"target must be at most {_APP_TARGET_MAX} characters"
+        raise ValueError(message)
+    if _CONTROL_CHARS.search(text):
+        message = "target contains unsupported control characters"
+        raise ValueError(message)
+    drive_target = _normalize_drive_target(text)
+    if drive_target is not None:
+        return _LaunchTarget("path", drive_target)
+    scheme = _URI_SCHEME.match(text)
+    if scheme is not None:
+        name = scheme.group(1).lower()
+        if name in {"http", "https"}:
+            return _LaunchTarget("url", text)
+        return _LaunchTarget("uri", text)
+    if (
+        _WINDOWS_DRIVE_PATH.match(text)
+        or _UNC_PATH.match(text)
+        or text.startswith("/")
+        or _RELATIVE_PATH.match(text)
+    ):
+        return _LaunchTarget("path", _normalize_launch_path(text))
+    return _LaunchTarget("app", text)
+
+
+def _validate_launch_target(target: _LaunchTarget) -> str:
+    """Apply target-kind safety rules and return the launch-ready value."""
+    if target.kind == "url":
+        return _clean_launch_url(target.value)
+    if target.kind == "path":
+        return _clean_launch_path(target.value)
+    if target.kind == "uri":
+        return _clean_launch_uri(target.value)
+    return _clean_app_name(target.value)
+
+
+def _launch_url_hostname(url: str) -> str:
+    """Lower-case host of a URL, or '' when it cannot be parsed."""
+    try:
+        return (urllib.parse.urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return ""
+
+
+def _get_user_data_store() -> Any | None:
+    """Return the shared user-data store, or None when unavailable."""
+    try:
+        from jarvis.userdata.store import get_user_data_store  # noqa: PLC0415
+    except ImportError:
         return None
-    return command + ".exe"
+    try:
+        return get_user_data_store()
+    except Exception:  # noqa: BLE001 - user data is best-effort here
+        return None
+
+
+def _resolve_user_app(name: str) -> dict[str, str] | None:
+    """Resolve an alias against the user's saved apps; never hardcoded."""
+    store = _get_user_data_store()
+    if store is None:
+        return None
+    try:
+        entry = store.resolve_app(name)
+    except Exception:  # noqa: BLE001 - a malformed store must not crash a tool
+        return None
+    if not isinstance(entry, dict):
+        return None
+    target = entry.get("target")
+    if not isinstance(target, str) or not target.strip():
+        return None
+    label = entry.get("name")
+    return {
+        "name": label.strip() if isinstance(label, str) and label.strip() else name,
+        "target": target.strip(),
+        "source": "user_data",
+    }
+
+
+def _match_installed_app(name: str) -> dict[str, Any] | None:
+    """Resolve a name against the live installed-app catalog (Windows only).
+
+    A failed catalog scan is reported as ``scan_failed`` instead of being
+    disguised as "not found": the caller still tries PATH first, then gives the
+    user an honest reason rather than claiming the app is not installed.
+    """
+    if not _IS_WINDOWS:
+        return None
+    try:
+        from jarvis.tools.win import apps as win_apps  # noqa: PLC0415
+
+        catalog, _cached = win_apps._load_catalog()  # noqa: SLF001
+        match = win_apps._resolve_app(name, catalog)  # noqa: SLF001
+    except Exception as exc:  # noqa: BLE001 - catalog scan is best-effort
+        return {"status": "scan_failed", "detail": str(exc), "candidates": []}
+    if match.app is not None:
+        app = match.app
+        return {
+            "status": "found",
+            "name": app.get("name", name),
+            "target": app.get("target", ""),
+            "source": app.get("source", ""),
+        }
+    return {
+        "status": "ambiguous" if match.reason == "ambiguous" else "not_found",
+        "candidates": list(match.candidates),
+    }
+
+
+def _running_process_names() -> set[str] | None:
+    """Lower-cased running process image names, or None when unreadable."""
+    names: set[str] = set()
+    try:
+        for proc in psutil.process_iter(["name"]):
+            try:
+                proc_name = proc.info.get("name")
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+            if proc_name:
+                names.add(str(proc_name).lower())
+    except psutil.Error:
+        return None
+    return names
+
+
+def _await_new_process(before: set[str] | None, wait_s: float) -> str | None:
+    """Poll for a process image that was not running before the launch."""
+    if before is None:
+        return None
+    deadline = time.monotonic() + wait_s
+    while True:
+        current = _running_process_names()
+        if current is not None:
+            new = sorted(current - before)
+            if new:
+                return new[0]
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(_APP_POLL_S)
+
+
+def _resolve_executable(name: str) -> str | None:
+    """Find an executable on PATH (Windows also tries an implicit .exe)."""
+    found = shutil.which(name)
+    if found is not None:
+        return found
+    if _IS_WINDOWS and "." not in os.path.basename(name):
+        return shutil.which(name + ".exe")
+    return None
+
+
+def _executable_command(executable: str) -> list[str]:
+    """Build a safe argv list for a resolved executable.
+
+    ``.cmd``/``.bat`` shims need the fixed command host; every other program
+    is started directly as a single-element argv, never through a shell.
+    """
+    if executable.lower().endswith((".cmd", ".bat")):
+        return [_COMSPEC, "/c", executable]
+    return [executable]
+
+
+def _powershell_failure_detail(completed: subprocess.CompletedProcess[str]) -> str | None:
+    """Return failure detail for a PowerShell launch, or None on success."""
+    stderr = (completed.stderr or "").strip()
+    stdout = (completed.stdout or "").strip()
+    if completed.returncode != 0:
+        detail = stderr or stdout or "no detail"
+        return detail[:300]
+    if stderr:
+        return stderr[:300]
+    return None
+
+
+def _launch_with_shell(target: str) -> None:
+    """Ask Windows to open a file, folder, shortcut or URI via its shell."""
+    if not _IS_WINDOWS:
+        message = "application launch is currently Windows-only"
+        raise OSError(message)
+    starter = getattr(os, "startfile", None)
+    if not callable(starter):
+        message = "os.startfile is unavailable on this host"
+        raise OSError(message)
+    starter(target)
+
+
+def _start_process_powershell(target: str) -> subprocess.CompletedProcess[str]:
+    """Run one fixed Start-Process script with the target quoted as a value."""
+    from jarvis.tools.win.common import ps_quote, run_powershell  # noqa: PLC0415
+
+    script = f"Start-Process -FilePath {ps_quote(target)}"
+    return run_powershell(script, timeout=15.0)
+
+
+def _process_stem(process_name: str) -> str:
+    stem = process_name.strip().lower()
+    return stem.removesuffix(".exe")
+
+
+def _normalize_label(text: str) -> str:
+    return " ".join(re.findall(r"[a-z0-9]+", text.lower()))
+
+
+def _visible_windows_with_pids() -> list[dict[str, Any]]:
+    """Visible top-level windows with owning process ids (Windows only)."""
+    if not _IS_WINDOWS:
+        return []
+    try:
+        import ctypes  # noqa: PLC0415
+        from ctypes import wintypes  # noqa: PLC0415
+
+        user32 = _user32()
+        winfunctype: Any = getattr(ctypes, "WINFUNCTYPE", None)
+        if winfunctype is None:
+            return []
+        enum_proc = winfunctype(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+        windows: list[dict[str, Any]] = []
+
+        def _callback(hwnd: int, _lparam: int) -> bool:
+            if user32.IsWindowVisible(hwnd):
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length:
+                    buf = ctypes.create_unicode_buffer(length + 1)
+                    user32.GetWindowTextW(hwnd, buf, length + 1)
+                    title = buf.value.strip()
+                    if title:
+                        pid = wintypes.DWORD(0)
+                        user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                        windows.append(
+                            {
+                                "handle": int(hwnd or 0),
+                                "title": title,
+                                "pid": int(pid.value),
+                            }
+                        )
+            return True
+
+        user32.EnumWindows(enum_proc(_callback), 0)
+    except Exception:  # noqa: BLE001 - window enumeration is best-effort
+        return []
+    else:
+        return windows
+
+
+def _close_queries(name: str) -> tuple[set[str], set[str]]:
+    """Build normalized process stems and window fragments from a name/alias."""
+    stems: set[str] = set()
+    titles: set[str] = set()
+    candidates = [name]
+    alias = _resolve_user_app(name)
+    if alias is not None:
+        candidates.append(alias["name"])
+        target = alias["target"]
+        if not _SHELL_URI.match(target):
+            base = target.replace("/", "\\").rsplit("\\", 1)[-1].strip()
+            for suffix in (".lnk", ".exe"):
+                if base.lower().endswith(suffix):
+                    base = base[: -len(suffix)].strip()
+            if base:
+                candidates.append(base)
+    for value in candidates:
+        stems.add(_process_stem(value))
+        normalized = _normalize_label(value)
+        if normalized:
+            stems.add(normalized)
+        if value.strip():
+            titles.add(value.strip().lower())
+    stems.discard("")
+    return stems, titles
+
+
+def _match_running_processes(name: str) -> list[dict[str, Any]] | None:
+    """Find running processes matching a name/alias or visible window title."""
+    stems, titles = _close_queries(name)
+    try:
+        processes: list[dict[str, Any]] = []
+        for proc in psutil.process_iter(["pid", "name"]):
+            try:
+                info = proc.info
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+            pid = info.get("pid")
+            proc_name = info.get("name")
+            if not isinstance(pid, int) or not isinstance(proc_name, str) or not proc_name:
+                continue
+            processes.append(
+                {
+                    "pid": pid,
+                    "name": proc_name,
+                    "stem": _process_stem(proc_name),
+                }
+            )
+    except psutil.Error:
+        return None
+    matched_pids: set[int] = set()
+    for proc in processes:
+        stem = proc["stem"]
+        if stem in stems or _normalize_label(stem) in stems:
+            matched_pids.add(int(proc["pid"]))
+    for window in _visible_windows_with_pids():
+        title = str(window.get("title", "")).lower()
+        if any(fragment and fragment in title for fragment in titles):
+            pid = window.get("pid")
+            if isinstance(pid, int):
+                matched_pids.add(pid)
+    matched = [proc for proc in processes if int(proc["pid"]) in matched_pids]
+    known = {int(proc["pid"]) for proc in matched}
+    for pid in sorted(matched_pids - known):
+        try:
+            proc_name = psutil.Process(pid).name()
+        except (psutil.Error, OSError):
+            continue
+        matched.append({"pid": pid, "name": proc_name, "stem": _process_stem(proc_name)})
+    return matched
+
+
+def _pid_running(pid: int) -> bool:
+    try:
+        return bool(psutil.pid_exists(pid))
+    except psutil.Error:
+        return False
+
+
+def _first_app_launch_value(args: dict[str, Any], keys: tuple[str, ...]) -> str:
+    """Return the first non-empty string among the accepted launch arg keys."""
+    for key in keys:
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+def _normalize_app_launch_args(args: dict[str, Any]) -> dict[str, Any]:
+    """Map model-shaped launch args (application/app/target) onto `name`."""
+    if _first_app_launch_value(args, ("name",)):
+        return args
+    alias = _first_app_launch_value(args, _APP_LAUNCH_ALIAS_KEYS)
+    if not alias:
+        return args
+    return {**args, "name": alias}
 
 
 class OpenApplication(Tool):
-    """Level 1: open an application from the allowlist (real launch)."""
+    """Level 1: launch a resolved application, executable or shell target."""
 
-    def execute(self, args: dict[str, Any]) -> ToolResult:
-        name = str(args.get("name", ""))
-        command = ALLOWED_APPLICATIONS.get(name)
-        if command is None:
+    def execute(  # noqa: PLR0911, PLR0912 - explicit branches
+        self, args: dict[str, Any]
+    ) -> ToolResult:
+        raw = _first_app_launch_value(args, _APP_LAUNCH_KEYS)
+        try:
+            classified = _classify_launch_target(raw)
+        except ValueError as exc:
             return ToolResult(
                 tool_id=self.definition.id,
                 ok=False,
-                error_code="not_allowlisted",
-                message=f"application not in allowlist: {name}",
+                error_code="invalid_arguments",
+                message=str(exc),
+                verdict="failed",
             )
+        entry = _resolve_user_app(raw.strip()) if classified.kind == "app" else None
+        if entry is None:
+            try:
+                validated = _validate_launch_target(classified)
+            except ValueError as exc:
+                error_code = "invalid_arguments" if classified.kind == "app" else "invalid_target"
+                return ToolResult(
+                    tool_id=self.definition.id,
+                    ok=False,
+                    error_code=error_code,
+                    message=str(exc),
+                    verdict="failed",
+                )
+        else:
+            # A saved alias may contain punctuation an app name cannot; the
+            # alias itself is authoritative and its target is validated below.
+            validated = raw.strip()
         if not _IS_WINDOWS:
             return ToolResult(
                 tool_id=self.definition.id,
                 ok=False,
                 error_code="unsupported_platform",
                 message="application launch is currently Windows-only",
+                verdict="failed",
             )
-        # Fixed allowlisted command only: the model never supplies the command.
+        name = validated if classified.kind == "app" else raw.strip()
+        if entry is None and classified.kind != "app":
+            entry = _resolve_user_app(raw.strip())
+        # 1. User-data alias or explicit target saved by the user.
+        if entry is not None:
+            try:
+                target = _clean_app_target(entry["target"])
+            except ValueError as exc:
+                return self._fail("invalid_target", str(exc), {"name": entry["name"]})
+            return self._launch_user_target(name, entry["name"], target)
+        # 2. Direct targets: web URLs, folder/file/drive paths and shell URIs.
+        if classified.kind == "url":
+            return self._launch_direct_url(name, validated)
+        if classified.kind in {"path", "uri"}:
+            return self._launch_direct_shell(
+                name, validated, validated, kind=classified.kind
+            )
+        # 3. Installed-app catalog (Start Menu shortcuts + Store apps).
+        catalog_match = _match_installed_app(name)
+        candidates: list[str] = []
+        catalog_error = ""
+        if catalog_match is not None:
+            status = catalog_match.get("status")
+            if status == "found":
+                return self._launch_catalog_app(
+                    query=name,
+                    label=str(catalog_match.get("name") or name),
+                    target=str(catalog_match.get("target") or ""),
+                    source=str(catalog_match.get("source") or ""),
+                )
+            candidates = [str(c) for c in catalog_match.get("candidates", [])]
+            if status == "ambiguous":
+                return ToolResult(
+                    tool_id=self.definition.id,
+                    ok=False,
+                    result={"query": name, "candidates": candidates},
+                    error_code="app_ambiguous",
+                    message=(
+                        f"I found more than one app matching {name}: "
+                        f"{', '.join(candidates)}. Which one did you mean?"
+                    ),
+                    verdict="ask",
+                )
+            if status == "scan_failed":
+                catalog_error = str(
+                    catalog_match.get("detail") or catalog_match.get("message") or ""
+                )
+        # 4. Executable on PATH (fixed argv, never a shell).
+        executable = _resolve_executable(name)
+        if executable is not None:
+            return self._launch_executable(name, name, executable)
+        if catalog_error:
+            return self._fail(
+                "app_scan_failed",
+                (
+                    f"I could not read the installed-app list to find {name}: {catalog_error}. "
+                    "You can also give me the full path to the app."
+                ),
+                {"query": name, "candidates": candidates},
+            )
+        message = f"application not found: {name}"
+        if candidates:
+            message = (
+                f"I could not find an app called {name}. "
+                f"Closest matches: {', '.join(candidates)}."
+            )
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=False,
+            result={"query": name, "candidates": candidates},
+            error_code="app_not_found",
+            message=message,
+            verdict="ask",
+        )
+
+    def _fail(
+        self,
+        error_code: str,
+        message: str,
+        result: dict[str, Any] | None = None,
+    ) -> ToolResult:
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=False,
+            result=result or {},
+            error_code=error_code,
+            message=message,
+            verdict="failed",
+        )
+
+    def _launch_direct_url(self, query: str, url: str) -> ToolResult:
+        """Open an http(s) URL in the user's default browser."""
+        opened = False
+        detail = ""
         try:
-            subprocess.Popen(  # noqa: S603 - fixed allowlisted command
-                ["cmd", "/c", "start", "", command],  # noqa: S607
-                creationflags=_NO_WINDOW,
+            opened = bool(webbrowser.open(url, new=2))
+        except (OSError, webbrowser.Error) as exc:
+            detail = str(exc)
+        if not opened:
+            # Second chance through the Windows shell: webbrowser can report
+            # False when it cannot pick a registered browser itself.
+            try:
+                _launch_with_shell(url)
+                opened = True
+            except OSError as exc:
+                detail = str(exc)
+        if not opened:
+            reason = f": {detail}" if detail else ""
+            return self._fail(
+                "open_failed",
+                f"The default browser did not accept {url}{reason}.",
+                {"query": query, "url": url, "opened": False},
             )
+        hostname = _launch_url_hostname(url)
+        display = hostname.removeprefix("www.") or url
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={
+                "name": url,
+                "query": query,
+                "url": url,
+                "hostname": hostname,
+                "opened": True,
+                "launched": True,
+            },
+            message=f"Opened {display} in the default browser.",
+            verdict="done",
+        )
+
+    def _launch_direct_shell(
+        self, query: str, label: str, target: str, *, kind: str
+    ) -> ToolResult:
+        """Open a folder/file/drive path or registered shell URI via the shell."""
+        try:
+            _launch_with_shell(target)
         except OSError as exc:
-            return ToolResult(
-                tool_id=self.definition.id,
-                ok=False,
-                error_code="launch_failed",
-                message=str(exc),
-            )
-        # Verify the process actually started (best-effort, within 5s: a cold
-        # Chrome/Excel start regularly takes longer than the old 2s window).
-        expected = _expected_process_name(command)
-        verified = False
-        if expected is not None:
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline:
-                try:
-                    if any(
-                        (proc.info.get("name") or "").lower() == expected.lower()
-                        for proc in psutil.process_iter(["name"])
-                    ):
-                        verified = True
-                        break
-                except (psutil.NoSuchProcess, psutil.AccessDenied):
-                    pass
-                time.sleep(0.25)
-        if verified:
-            return ToolResult(
-                tool_id=self.definition.id,
-                ok=True,
-                result={"name": name, "command": command, "launched": True, "verified": True},
-                message=f"{name} launched and verified running",
-                verdict="done",
-            )
-        if expected is None:
-            # Shell URI handlers such as ms-settings: have no process image to
-            # poll. The shell accepted an allowlisted command, which is the
-            # limit of what we can observe - do not call that "unverified".
-            return ToolResult(
-                tool_id=self.definition.id,
-                ok=True,
-                result={"name": name, "command": command, "launched": True, "verified": False},
-                message=f"{name} launch accepted",
-                verdict="done",
+            missing = isinstance(exc, FileNotFoundError) or getattr(exc, "winerror", None) in {
+                2,
+                3,
+            }
+            if missing:
+                return self._fail(
+                    "path_not_found",
+                    f"I could not find {label}.",
+                    {"name": label, "query": query, "target": target, "launched": False},
+                )
+            return self._fail(
+                "launch_failed",
+                f"Windows could not open {label}: {exc}",
+                {"name": label, "query": query, "target": target, "launched": False},
             )
         return ToolResult(
             tool_id=self.definition.id,
             ok=True,
-            result={"name": name, "command": command, "launched": True, "verified": False},
-            message="launch requested; could not confirm the process started",
-            verdict="unverified",
+            result={
+                "name": label,
+                "query": query,
+                "target": target,
+                "kind": kind,
+                "launched": True,
+                "accepted": True,
+                "verified": False,
+            },
+            message=f"Opened {label}.",
+            verdict="done",
+        )
+
+    def _launch_catalog_app(
+        self, *, query: str, label: str, target: str, source: str
+    ) -> ToolResult:
+        if not target:
+            return self._fail("invalid_target", "the installed app entry has no launch target")
+        try:
+            from jarvis.tools.win import apps as win_apps  # noqa: PLC0415
+
+            before = win_apps._running_images()  # noqa: SLF001
+            script = win_apps._launch_script(target=target, source=source)  # noqa: SLF001
+            completed = win_apps.run_powershell(  # type: ignore[attr-defined]
+                script, timeout=win_apps.LAUNCH_TIMEOUT_S
+            )
+        except Exception as exc:  # noqa: BLE001 - a tool must return a result, never raise
+            return self._fail(
+                "launch_failed",
+                f"could not start {label}: {exc}",
+                {"name": label, "query": query, "target": target, "source": source},
+            )
+        base: dict[str, Any] = {
+            "name": label,
+            "query": query,
+            "target": target,
+            "source": source,
+            "launched": True,
+        }
+        failure = _powershell_failure_detail(completed)
+        if failure is not None:
+            return self._fail(
+                "launch_failed",
+                f"Windows refused to start {label}: {failure}",
+                {**base, "launched": False},
+            )
+        process = (
+            win_apps._await_new_process(before, _APP_WAIT_S)  # noqa: SLF001
+            if before is not None
+            else None
+        )
+        if process is None:
+            window = self._verified_window(win_apps, before, label, target)
+            if window is not None:
+                return ToolResult(
+                    tool_id=self.definition.id,
+                    ok=True,
+                    result={**base, "window": window, "verified": True},
+                    message=f"{label} launched and verified open",
+                    verdict="done",
+                )
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=True,
+                result={**base, "verified": False},
+                message=f"Started {label} but could not confirm it opened yet.",
+                verdict="unverified",
+            )
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={**base, "process": process, "verified": True},
+            message=f"{label} launched and verified running",
+            verdict="done",
+        )
+
+    @staticmethod
+    def _verified_window(win_apps: Any, before: Any, label: str, target: str) -> str | None:
+        """Window-title fallback, only when real PIDs were observed (hermetic)."""
+        pids = getattr(before, "pids", None)
+        if not isinstance(pids, dict) or not pids:
+            return None
+        finder = getattr(win_apps, "_find_app_window", None)
+        if not callable(finder):
+            return None
+        try:
+            found = finder(label, target)
+        except Exception:  # noqa: BLE001 - window probing is best-effort
+            return None
+        return str(found) if found else None
+
+    def _launch_executable(
+        self, query: str, label: str, executable: str, *, target: str | None = None
+    ) -> ToolResult:
+        try:
+            proc = subprocess.Popen(  # noqa: S603 - resolved executable, fixed argv
+                _executable_command(executable),
+                creationflags=_NO_WINDOW,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+        except OSError as exc:
+            return self._fail(
+                "launch_failed",
+                f"could not start {label}: {exc}",
+                {"name": label, "query": query, "executable": executable},
+            )
+        pid = getattr(proc, "pid", None)
+        poll = getattr(proc, "poll", None)
+        exit_code = poll() if callable(poll) else None
+        base: dict[str, Any] = {
+            "name": label,
+            "query": query,
+            "executable": executable,
+            "launched": True,
+        }
+        if target is not None:
+            base["target"] = target
+        if isinstance(exit_code, int) and exit_code != 0:
+            return self._fail(
+                "launch_failed",
+                f"{label} exited immediately with code {exit_code}",
+                {**base, "launched": False},
+            )
+        if isinstance(pid, int):
+            base["pid"] = pid
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={**base, "verified": True},
+            message=f"{label} launched and verified running",
+            verdict="done",
+        )
+
+    def _launch_user_target(  # noqa: PLR0911 - explicit target kinds
+        self, query: str, label: str, target: str
+    ) -> ToolResult:
+        scheme_match = _URI_SCHEME.match(target)
+        if scheme_match is not None and scheme_match.group(1).lower() in {"http", "https"}:
+            return self._launch_direct_url(query, target)
+        if _SHELL_URI.match(target):
+            return self._launch_shell_target(query, label, target, accept_only=True)
+        drive_target = _normalize_drive_target(target)
+        if drive_target is not None:
+            return self._launch_direct_shell(query, label, drive_target, kind="path")
+        if os.path.exists(target):
+            if os.path.isdir(target):
+                return self._launch_direct_shell(query, label, target, kind="path")
+            return self._launch_shell_target(query, label, target, accept_only=False)
+        executable = _resolve_executable(target)
+        if executable is not None:
+            return self._launch_executable(query, label, executable, target=target)
+        if os.path.isabs(target) or target.lower().endswith(
+            (".exe", ".lnk", ".cmd", ".bat", ".com")
+        ):
+            return self._fail(
+                "app_not_found",
+                f"the saved target for {label} does not exist: {target}",
+                {"name": label, "query": query, "target": target},
+            )
+        before = _running_process_names()
+        try:
+            completed = _start_process_powershell(target)
+        except (OSError, subprocess.SubprocessError) as exc:
+            return self._fail(
+                "launch_failed",
+                f"could not start {label}: {exc}",
+                {"name": label, "query": query, "target": target},
+            )
+        base: dict[str, Any] = {
+            "name": label,
+            "query": query,
+            "target": target,
+            "launched": True,
+        }
+        failure = _powershell_failure_detail(completed)
+        if failure is not None:
+            return self._fail(
+                "launch_failed",
+                f"Windows refused to start {label}: {failure}",
+                {**base, "launched": False},
+            )
+        process = _await_new_process(before, _APP_WAIT_S)
+        if process is None:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=True,
+                result={**base, "verified": False},
+                message=f"Started {label} but could not confirm it opened yet.",
+                verdict="unverified",
+            )
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={**base, "process": process, "verified": True},
+            message=f"{label} launched and verified running",
+            verdict="done",
+        )
+
+    def _launch_shell_target(
+        self, query: str, label: str, target: str, *, accept_only: bool
+    ) -> ToolResult:
+        before = None if accept_only else _running_process_names()
+        try:
+            _launch_with_shell(target)
+        except OSError as exc:
+            return self._fail(
+                "launch_failed",
+                f"Windows could not start {label}: {exc}",
+                {"name": label, "query": query, "target": target, "launched": False},
+            )
+        base: dict[str, Any] = {
+            "name": label,
+            "query": query,
+            "target": target,
+            "launched": True,
+        }
+        if accept_only:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=True,
+                result={**base, "verified": False},
+                message=f"{label} launch accepted",
+                verdict="done",
+            )
+        process = _await_new_process(before, _APP_WAIT_S)
+        if process is None:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=True,
+                result={**base, "verified": False},
+                message=f"Launch requested for {label}; could not confirm a new process started",
+                verdict="unverified",
+            )
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result={**base, "process": process, "verified": True},
+            message=f"{label} launched and verified running",
+            verdict="done",
         )
 
 
-class CloseApplication(Tool):
-    """Level 2: close an allowlisted application (graceful taskkill)."""
+class _AliasedLaunchTool(Tool):
+    """Wrap a launch tool so model-shaped argument aliases still work."""
+
+    def __init__(self, inner: Tool, definition: ToolDefinition) -> None:
+        super().__init__(definition)
+        self._inner = inner
 
     def execute(self, args: dict[str, Any]) -> ToolResult:
-        name = str(args.get("name", ""))
-        image = CLOSABLE_APPLICATIONS.get(name)
-        if image is None:
+        result = self._inner.execute(_normalize_app_launch_args(args))
+        return replace(result, tool_id=self.definition.id)
+
+
+def _tolerate_app_launch_schema(definition: ToolDefinition) -> ToolDefinition:
+    """Accept name/application/app plus an ignored mode hint in the schema."""
+    schema = copy.deepcopy(definition.input_schema)
+    properties = schema.setdefault("properties", {})
+    if isinstance(properties, dict):
+        properties.setdefault(
+            "application",
+            {
+                "type": "string",
+                "description": "Alias for name; the app, file, path or URL to open.",
+            },
+        )
+        properties.setdefault(
+            "app",
+            {
+                "type": "string",
+                "description": "Alias for name; the app, file, path or URL to open.",
+            },
+        )
+        properties.setdefault(
+            "target",
+            {
+                "type": "string",
+                "description": "Alias for name; the app, file, path or URL to open.",
+            },
+        )
+        properties.setdefault(
+            "mode",
+            {
+                "type": "string",
+                "description": (
+                    "Optional launch-mode hint such as 'new_window'; accepted for "
+                    "compatibility and currently ignored."
+                ),
+            },
+        )
+    required = schema.get("required")
+    if isinstance(required, list) and "name" in required:
+        # `name` may arrive under the `application`/`app` alias instead.
+        schema["required"] = [key for key in required if key != "name"]
+    return replace(definition, input_schema=schema)
+
+
+class CloseApplication(Tool):
+    """Level 2: close a running app matched by name/alias, process or window."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:  # noqa: PLR0911 - explicit branches
+        raw = str(args.get("name", ""))
+        try:
+            name = _clean_app_name(raw)
+        except ValueError as exc:
             return ToolResult(
                 tool_id=self.definition.id,
                 ok=False,
-                error_code="not_allowlisted",
-                message=f"application not closable by JARVIS: {name}",
+                error_code="invalid_arguments",
+                message=str(exc),
+                verdict="failed",
             )
         if not _IS_WINDOWS:
             return ToolResult(
@@ -961,54 +1886,108 @@ class CloseApplication(Tool):
                 ok=False,
                 error_code="unsupported_platform",
                 message="application close is currently Windows-only",
+                verdict="failed",
             )
-        try:
-            completed = subprocess.run(  # noqa: S603 - fixed taskkill invocation
-                ["taskkill", "/IM", image, "/T"],  # noqa: S607
-                capture_output=True,
-                text=True,
-                timeout=10,
-                creationflags=_NO_WINDOW,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as exc:
+        matches = _match_running_processes(name)
+        if matches is None:
             return ToolResult(
                 tool_id=self.definition.id,
                 ok=False,
-                error_code="close_failed",
-                message=str(exc),
+                error_code="process_list_failed",
+                message="could not read the running process list",
+                verdict="failed",
             )
-        if completed.returncode != 0:
-            detail = (completed.stderr or completed.stdout).strip()[:300]
+        if not matches:
             return ToolResult(
                 tool_id=self.definition.id,
                 ok=False,
+                result={"name": name, "processes": []},
                 error_code="not_running",
-                message=detail or f"{name} is not running",
+                message=f"{name} is not running",
+                verdict="failed",
             )
+        own_pids = {os.getpid(), os.getppid()}
+        protected = [
+            proc
+            for proc in matches
+            if proc["name"].strip().lower() in _PROTECTED_PROCESSES
+            or int(proc["pid"]) in own_pids
+        ]
+        if protected:
+            blocked = ", ".join(sorted({str(proc["name"]) for proc in protected}))
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result={"name": name, "protected": [proc["name"] for proc in protected]},
+                error_code="protected_process",
+                message=f"Refusing to close critical system process: {blocked}",
+                verdict="failed",
+            )
+        pids = [int(proc["pid"]) for proc in matches]
+        failures: list[str] = []
+        for pid in pids:
+            try:
+                completed = subprocess.run(  # noqa: S603 - fixed taskkill argv, shell=False
+                    ["taskkill", "/PID", str(pid), "/T"],  # noqa: S607
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    creationflags=_NO_WINDOW,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                return ToolResult(
+                    tool_id=self.definition.id,
+                    ok=False,
+                    result={"name": name, "processes": matches},
+                    error_code="close_failed",
+                    message=str(exc),
+                    verdict="failed",
+                )
+            if completed.returncode != 0:
+                detail = (completed.stderr or completed.stdout).strip()[:300]
+                failures.append(detail or f"taskkill rejected process {pid}")
         # taskkill without /F only signals the close: an app with unsaved work
         # may stay alive behind a save prompt. Verify exit before claiming done.
-        deadline = time.monotonic() + 2.0
-        still_running = True
-        while time.monotonic() < deadline:
-            try:
-                still_running = any(
-                    (proc.info.get("name") or "").lower() == image.lower()
-                    for proc in psutil.process_iter(["name"])
-                )
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                still_running = False
-            if not still_running:
-                break
+        deadline = time.monotonic() + _CLOSE_VERIFY_WAIT_S
+        remaining = [proc for proc in matches if _pid_running(int(proc["pid"]))]
+        while remaining and time.monotonic() < deadline:
             time.sleep(0.25)
+            remaining = [proc for proc in matches if _pid_running(int(proc["pid"]))]
+        remaining_pids = {int(proc["pid"]) for proc in remaining}
+        closed = [proc for proc in matches if int(proc["pid"]) not in remaining_pids]
+        result: dict[str, Any] = {
+            "name": name,
+            "processes": [{"pid": proc["pid"], "name": proc["name"]} for proc in matches],
+            "closed": [{"pid": proc["pid"], "name": proc["name"]} for proc in closed],
+            "remaining": [{"pid": proc["pid"], "name": proc["name"]} for proc in remaining],
+        }
+        if not remaining:
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=True,
+                result=result,
+                message=f"Closed {name}.",
+                verdict="done",
+            )
+        if failures and len(failures) == len(pids):
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                result=result,
+                error_code="close_failed",
+                message=failures[0],
+                verdict="failed",
+            )
         return ToolResult(
             tool_id=self.definition.id,
             ok=True,
-            result={"name": name, "process": image, "closed": not still_running},
-            message=None
-            if not still_running
-            else "close requested; process is still running (it may be waiting on a save prompt)",
-            verdict="unverified" if still_running else "done",
+            result=result,
+            message=(
+                "close requested; process is still running "
+                "(it may be waiting on a save prompt)"
+            ),
+            verdict="unverified",
         )
 
 
@@ -1637,7 +2616,7 @@ class DisconnectWifi(Tool):
         )
 
 
-# ── opt-in news (fixed RSS allowlist, stdlib only) ───────────────────────
+# ── opt-in news search (Google News RSS, stdlib only) ────────────────────
 
 
 def _xml_name(tag: str) -> str:
@@ -1652,28 +2631,65 @@ def _xml_child_text(item: ET.Element, name: str) -> str:
     return ""
 
 
+def google_news_rss_url(query: str) -> str:
+    """Build the Google News RSS search URL for a query (always encoded)."""
+    params = urllib.parse.urlencode(
+        {"q": query, "hl": "en-US", "gl": "US", "ceid": "US:en"}
+    )
+    return f"{GOOGLE_NEWS_RSS_SEARCH}?{params}"
+
+
+def _format_news_message(query: str, items: list[dict[str, str]]) -> str:
+    """Build a bounded, speakable summary with numbered headlines and sources."""
+    if not items:
+        return f"No headlines found for {query}."
+    prefix = f"Top headlines for {query}: "
+    lines: list[str] = []
+    for index, item in enumerate(items, start=1):
+        title = " ".join(str(item.get("title", "")).split()) or "(untitled)"
+        source = " ".join(str(item.get("source", "")).split())
+        line = f"{index}. {title}"
+        if source:
+            line += f" ({source})"
+        candidate = prefix + "; ".join([*lines, line]) + "."
+        if len(candidate) > MAX_NEWS_MESSAGE_CHARS:
+            if lines:
+                break
+            # Always keep the first headline, bounded to the message cap.
+            return candidate[: MAX_NEWS_MESSAGE_CHARS - 3].rstrip() + "..."
+        lines.append(line)
+    return prefix + "; ".join(lines) + "."
+
+
 class GetTopNews(Tool):
-    """Level 1: fetch an allowlisted RSS feed, only when explicitly invoked."""
+    """Level 1: search Google News RSS for a query; no hardcoded feed table."""
 
     def execute(self, args: dict[str, Any]) -> ToolResult:
-        category = str(args.get("category", "general") or "general").strip().lower()
-        feed_url = NEWS_FEEDS.get(category)
-        if feed_url is None:
+        parts: list[str] = []
+        for key in ("query", "topic"):
+            value = args.get(key)
+            if isinstance(value, str):
+                cleaned = " ".join(value.split())
+                if cleaned and cleaned not in parts:
+                    parts.append(cleaned)
+        query = " ".join(parts) if parts else DEFAULT_NEWS_QUERY
+        if len(query) > MAX_NEWS_QUERY_LENGTH:
             return ToolResult(
                 tool_id=self.definition.id,
                 ok=False,
-                result={"items": []},
-                error_code="invalid_category",
-                message=f"category must be one of: {', '.join(NEWS_FEEDS)}",
+                result={"items": [], "query": query[:MAX_NEWS_QUERY_LENGTH]},
+                error_code="invalid_query",
+                message=f"query must be at most {MAX_NEWS_QUERY_LENGTH} characters",
                 verdict="failed",
             )
+        feed_url = google_news_rss_url(query)
         limit = args.get("limit", MAX_NEWS_ITEMS)
         try:
             limit = int(limit)
         except (TypeError, ValueError):
             limit = MAX_NEWS_ITEMS
         limit = max(1, min(limit, MAX_NEWS_ITEMS_REQUEST))
-        request = urllib.request.Request(  # noqa: S310 - fixed https allowlist
+        request = urllib.request.Request(  # noqa: S310 - fixed https endpoint
             feed_url,
             headers={"User-Agent": "JARVIS-Desktop/0.1 (RSS reader)"},
         )
@@ -1684,18 +2700,18 @@ class GetTopNews(Tool):
             return ToolResult(
                 tool_id=self.definition.id,
                 ok=False,
-                result={"items": [], "category": category, "feed": feed_url},
+                result={"items": [], "query": query, "feed": feed_url},
                 error_code="network_unavailable",
                 message=f"News is offline — the RSS feed could not be reached: {exc}",
                 verdict="failed",
             )
         try:
-            root = ET.fromstring(payload)  # noqa: S314 - fixed allowlisted feeds only
+            root = ET.fromstring(payload)  # noqa: S314 - parsed XML, no scripts
         except ET.ParseError as exc:
             return ToolResult(
                 tool_id=self.definition.id,
                 ok=False,
-                result={"items": [], "category": category, "feed": feed_url},
+                result={"items": [], "query": query, "feed": feed_url},
                 error_code="feed_parse_error",
                 message=f"The RSS feed returned unreadable XML: {exc}",
                 verdict="failed",
@@ -1731,9 +2747,10 @@ class GetTopNews(Tool):
             result={
                 "items": items,
                 "count": len(items),
-                "category": category,
+                "query": query,
                 "feed": feed_url,
             },
+            message=_format_news_message(query, items),
             verdict="done",
         )
 
@@ -1752,8 +2769,35 @@ _OFFICE_ACTIONS = (
     "sample_chart",
     "new_document",
     "write_text",
+    "list_workbooks",
+    "select_workbook",
+    "list_sheets",
+    "select_sheet",
+    "close_workbook",
+    "close_other_workbooks",
+    "delete_sheet",
+    "clear_range",
+    "delete_rows",
+    "format_range",
 )
-_OFFICE_TEXT_KEYS = ("name", "sheet", "cell", "range", "chart_type", "title", "text")
+_OFFICE_TEXT_KEYS = (
+    "name",
+    "sheet",
+    "cell",
+    "range",
+    "chart_type",
+    "title",
+    "text",
+    "number_format",
+    "fill_color",
+    "font_color",
+    "keep",
+)
+_OFFICE_WORD_ACTIONS = frozenset({"new_document", "write_text"})
+_OFFICE_BOOL_KEYS = ("save", "bold")
+_OFFICE_INT_KEYS = ("row", "count")
+_OFFICE_UNSAFE_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_OFFICE_UNSAFE_TEXT_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 # Resolved from PATH on purpose: the venv-free sidecar must use the system
 # PowerShell that owns the Office COM registrations.
 _OFFICE_COMMAND = (  # noqa: S607 - resolved from PATH on purpose
@@ -1787,10 +2831,269 @@ def _run_office_script(payload: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
-class OfficeControl(Tool):
-    """Level 2: create sheets, cells, charts and Word text via COM."""
+def _office_text(args: dict[str, Any], key: str) -> str:
+    """Return a stripped string argument, or '' when missing/not a string."""
+    value = args.get(key)
+    return value.strip() if isinstance(value, str) else ""
 
-    def execute(self, args: dict[str, Any]) -> ToolResult:  # noqa: PLR0911 - explicit validation
+
+def _office_clean_text(raw: str, *, allow_newlines: bool = False) -> str:
+    """Strip surrounding whitespace and reject control characters."""
+    value = raw.strip()
+    pattern = _OFFICE_UNSAFE_TEXT_CHARS if allow_newlines else _OFFICE_UNSAFE_CHARS
+    if pattern.search(value):
+        message = "text contains unsupported control characters"
+        raise ValueError(message)
+    return value
+
+
+def _office_grid(raw: Any) -> list[list[Any]] | None:
+    """Validate a 2D table of scalar cell values, or return None."""
+    if not isinstance(raw, list) or not raw:
+        return None
+    rows: list[list[Any]] = []
+    for row in raw:
+        if not isinstance(row, list):
+            return None
+        clean_row: list[Any] = []
+        for cell in row:
+            if cell is None or isinstance(cell, (str, int, float, bool)):
+                clean_row.append(cell)
+            else:
+                return None
+        rows.append(clean_row)
+    return rows
+
+
+def _office_bool_value(raw: Any, key: str) -> bool:
+    """Validate a boolean payload field."""
+    if isinstance(raw, bool):
+        return raw
+    message = f"{key} must be true or false"
+    raise ValueError(message)
+
+
+def _office_positive_int(raw: Any, key: str) -> int:
+    """Validate a positive whole-number payload field (1-based rows/counts)."""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        number = raw
+    elif isinstance(raw, str) and raw.strip().isdigit():
+        number = int(raw.strip())
+    else:
+        message = f"{key} must be a positive whole number"
+        raise ValueError(message)
+    if number < 1:
+        message = f"{key} must be a positive whole number"
+        raise ValueError(message)
+    return number
+
+
+def _build_office_payload(  # noqa: PLR0911, PLR0912 - explicit field checks
+    app: str, action: str, args: dict[str, Any]
+) -> tuple[dict[str, Any], str | None]:
+    """Validate arguments and build the data-only script payload."""
+    if app == "word" and action not in _OFFICE_WORD_ACTIONS:
+        return {}, "Word supports new_document and write_text"
+    if app == "excel" and action in _OFFICE_WORD_ACTIONS:
+        return {}, f"Excel does not support {action}"
+    name = _office_text(args, "name")
+    sheet = _office_text(args, "sheet")
+    cell = _office_text(args, "cell")
+    source_range = _office_text(args, "range")
+    if action == "add_sheet" and not name:
+        # Guessing a sheet name would be worse than asking for it.
+        return {}, "a new sheet needs a name"
+    if action == "write_text" and not _office_text(args, "text"):
+        return {}, "write_text needs the text to write"
+    if action == "write_cells" and args.get("rows") is None and args.get("values") is None:
+        return {}, "write_cells needs rows or values"
+    if action == "select_workbook" and not name:
+        return {}, "select_workbook needs a workbook name or title"
+    if action == "select_sheet" and not (sheet or name):
+        return {}, "select_sheet needs a sheet name"
+    if action == "delete_sheet" and not (sheet or name):
+        return {}, "delete_sheet needs a sheet name"
+    if action == "clear_range" and not (source_range or cell):
+        return {}, "clear_range needs a range or cell"
+    if action == "delete_rows" and args.get("row") is None:
+        return {}, "delete_rows needs a row number"
+    if action == "format_range" and not source_range:
+        return {}, "format_range needs a range"
+    payload: dict[str, Any] = {"app": app, "action": action}
+    try:
+        for key in _OFFICE_TEXT_KEYS:
+            raw = args.get(key)
+            if isinstance(raw, str):
+                cleaned = _office_clean_text(raw, allow_newlines=key == "text")
+                if cleaned:
+                    payload[key] = cleaned
+        for key in ("rows", "values"):
+            raw = args.get(key)
+            if raw is None:
+                continue
+            grid = _office_grid(raw)
+            if grid is None:
+                message = f"{key} must be a non-empty table of values"
+                return {}, message
+            payload[key] = grid
+        for key in _OFFICE_BOOL_KEYS:
+            raw = args.get(key)
+            if raw is not None:
+                payload[key] = _office_bool_value(raw, key)
+        for key in _OFFICE_INT_KEYS:
+            raw = args.get(key)
+            if raw is not None:
+                payload[key] = _office_positive_int(raw, key)
+    except ValueError as exc:
+        return {}, str(exc)
+    return payload, None
+
+
+def _office_where(workbook: str, sheet: str) -> str:
+    if workbook and sheet:
+        return f"{workbook} (sheet {sheet})"
+    if workbook:
+        return workbook
+    if sheet:
+        return f"sheet {sheet}"
+    return "the active workbook"
+
+
+def _office_success_message(  # noqa: PLR0911, PLR0912, PLR0915 - explicit actions
+    label: str,
+    action: str,
+    detail: str,
+    args: dict[str, Any],
+    result: dict[str, Any],
+    data: dict[str, Any],
+) -> str:
+    """Build a human-friendly success message naming workbook/sheet."""
+    workbook = str(result.get("workbook") or "")
+    sheet = str(result.get("sheet") or "")
+    where = _office_where(workbook, sheet)
+    if action == "add_sheet":
+        # Existing spoken contract for sheet creation stays unchanged.
+        return f"{detail} in {label}"
+    if action == "list_workbooks":
+        workbooks = data.get("workbooks")
+        active = str(data.get("active_workbook") or workbook or "")
+        if isinstance(workbooks, list) and workbooks:
+            names: list[str] = []
+            for item in workbooks:
+                if isinstance(item, dict):
+                    item_name = str(item.get("name") or item.get("full_name") or "")
+                    if not item_name:
+                        continue
+                    item_sheets = item.get("sheets")
+                    if isinstance(item_sheets, list) and item_sheets:
+                        joined = ", ".join(str(s) for s in item_sheets)
+                        names.append(f"{item_name} ({joined})")
+                    else:
+                        names.append(item_name)
+                elif isinstance(item, str) and item.strip():
+                    names.append(item.strip())
+            if names:
+                text = "Open workbooks: " + "; ".join(names)
+                if active:
+                    text += f". Active workbook: {active}"
+                return text + "."
+        return f"No {label} workbooks are open."
+    if action == "select_workbook":
+        target = workbook or str(data.get("active_workbook") or "") or detail
+        if not target:
+            return f"Switched workbooks in {label}."
+        if sheet:
+            return f"Switched to workbook {target} (sheet {sheet}) in {label}."
+        return f"Switched to workbook {target} in {label}."
+    if action == "list_sheets":
+        sheets = data.get("sheets")
+        active_sheet = str(data.get("active_sheet") or sheet or "")
+        if isinstance(sheets, list) and sheets:
+            joined = ", ".join(str(s) for s in sheets)
+            text = f"Sheets in {workbook or 'the active workbook'}: {joined}"
+            if active_sheet:
+                text += f"; active sheet: {active_sheet}"
+            return text + "."
+        return detail or f"No sheets found in the active {label} workbook."
+    if action == "select_sheet":
+        target = sheet or detail or "the requested sheet"
+        return f"Activated sheet {target} in {where} ({label})."
+    if action == "close_workbook":
+        closed = data.get("closed")
+        if isinstance(closed, list):
+            closed_text = ", ".join(str(item) for item in closed)
+        else:
+            closed_text = str(closed or workbook or detail or "the workbook")
+        saved = " and saved it" if data.get("saved") is True else ""
+        return f"Closed workbook {closed_text} in {label}{saved}."
+    if action == "close_other_workbooks":
+        kept = str(data.get("kept") or workbook or "the active workbook")
+        closed_raw = data.get("closed")
+        closed_list = (
+            [str(item) for item in closed_raw]
+            if isinstance(closed_raw, list)
+            else [str(closed_raw)]
+            if closed_raw
+            else []
+        )
+        if closed_list:
+            joined = ", ".join(closed_list)
+            return (
+                f"Kept workbook {kept} and closed {len(closed_list)} other "
+                f"workbook(s) in {label}: {joined}."
+            )
+        return f"Kept workbook {kept} in {label}; there were no other workbooks open."
+    if action == "delete_sheet":
+        target = sheet or detail or "the requested sheet"
+        return f"Deleted sheet {target} from {where} ({label})."
+    if action == "clear_range":
+        target = (
+            str(data.get("range") or "")
+            or _office_text(args, "range")
+            or _office_text(args, "cell")
+            or "the range"
+        )
+        return f"Cleared {target} in {where} ({label})."
+    if action == "delete_rows":
+        row = data.get("row", args.get("row", ""))
+        count = data.get("count", args.get("count", 1))
+        if row:
+            return f"Deleted {count} row(s) starting at row {row} in {where} ({label})."
+        return f"Deleted {count} row(s) in {where} ({label})."
+    if action == "format_range":
+        target = (
+            str(data.get("range") or "")
+            or _office_text(args, "range")
+            or "the range"
+        )
+        return f"Formatted {target} in {where} ({label})."
+    if workbook or sheet:
+        return f"{detail} in {label} — {where}."
+    return f"{detail} in {label}"
+
+
+def _office_failure_code(data: dict[str, Any], detail: str) -> str:
+    for key in ("error_code", "error"):
+        raw = data.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    if detail.strip().lower() in {"no_workbook_open", "no workbook open"}:
+        return "no_workbook_open"
+    return "office_action_failed"
+
+
+def _office_failure_message(label: str, detail: str, error_code: str) -> str:
+    if error_code == "no_workbook_open":
+        return f"No {label} workbook is open. Open or create one first, then try again."
+    if error_code == "not_found":
+        return f"{label} could not find it: {detail or 'not found'}"
+    return f"{label} did not apply the change: {detail or 'no detail'}"
+
+
+class OfficeControl(Tool):
+    """Level 2: edit the active Excel workbook or Word document via COM."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:  # noqa: PLR0911 - explicit failures
         app = str(args.get("app", "")).strip().lower()
         action = str(args.get("action", "")).strip().lower()
         if app not in ("excel", "word"):
@@ -1809,31 +3112,15 @@ class OfficeControl(Tool):
                 message=f"action must be one of: {', '.join(_OFFICE_ACTIONS)}",
                 verdict="ask",
             )
-        if action == "add_sheet" and not str(args.get("name", "")).strip():
-            # Guessing a sheet name would be worse than asking for it.
+        payload, validation_error = _build_office_payload(app, action, args)
+        if validation_error is not None:
             return ToolResult(
                 tool_id=self.definition.id,
                 ok=False,
                 error_code="invalid_arguments",
-                message="a new sheet needs a name",
+                message=validation_error,
                 verdict="ask",
             )
-        if action == "write_text" and not str(args.get("text", "")).strip():
-            return ToolResult(
-                tool_id=self.definition.id,
-                ok=False,
-                error_code="invalid_arguments",
-                message="write_text needs the text to write",
-                verdict="ask",
-            )
-        payload: dict[str, Any] = {"app": app, "action": action}
-        for key in _OFFICE_TEXT_KEYS:
-            value = args.get(key)
-            if isinstance(value, str) and value.strip():
-                payload[key] = value.strip()
-        rows = args.get("rows")
-        if isinstance(rows, list) and rows:
-            payload["rows"] = rows
         label = "Excel" if app == "excel" else "Word"
         try:
             data = _run_office_script(payload)
@@ -1858,7 +3145,7 @@ class OfficeControl(Tool):
             )
         detail = str(data.get("detail") or "").strip()
         ok = bool(data.get("ok"))
-        result = {
+        result: dict[str, Any] = {
             "app": app,
             "action": action,
             "detail": detail,
@@ -1866,20 +3153,24 @@ class OfficeControl(Tool):
             "sheet": str(data.get("sheet") or ""),
             "document": str(data.get("document") or ""),
         }
+        for key, value in data.items():
+            if key not in {"ok", "detail"} and key not in result:
+                result[key] = value
         if not ok:
+            error_code = _office_failure_code(data, detail)
             return ToolResult(
                 tool_id=self.definition.id,
                 ok=False,
                 result=result,
-                error_code="office_action_failed",
-                message=f"{label} did not apply the change: {detail or 'no detail'}",
+                error_code=error_code,
+                message=_office_failure_message(label, detail, error_code),
                 verdict="failed",
             )
         return ToolResult(
             tool_id=self.definition.id,
             ok=True,
             result=result,
-            message=f"{detail} in {label}",
+            message=_office_success_message(label, action, detail, args, result, data),
             verdict="done",
         )
 
@@ -2132,6 +3423,7 @@ _TOOL_GROUPS: dict[str, str] = {
     "launch_app": "apps",
     "list_installed_apps": "apps",
     "open_in_editor": "apps",
+    "editor_control": "apps",
     "run_coding_agent": "apps",
     # windows
     "list_windows": "windows",
@@ -2190,11 +3482,62 @@ _TOOL_GROUPS: dict[str, str] = {
     "open_url": "web",
     "open_web_browser": "web",
     "browse_to": "web",
+    "browser_control": "web",
     "get_top_news": "web",
 }
 
 
-def build_default_registry() -> ToolRegistry:
+def _register_editor_control(registry: ToolRegistry) -> None:
+    """Register the optional editor/IDE control tool when its module exists."""
+    try:
+        from jarvis.tools.win import editor as win_editor  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 - optional module may be absent mid-change
+        return
+    if registry.get("editor_control") is not None:
+        return
+    module_register = getattr(win_editor, "register", None)
+    if callable(module_register):
+        try:
+            module_register(registry)
+        except Exception:  # noqa: BLE001 - never break registry construction
+            return
+        if registry.get("editor_control") is not None:
+            return
+    editor_cls = getattr(win_editor, "EditorControl", None)
+    if editor_cls is None:
+        return
+    try:
+        registry.register(editor_cls())
+    except Exception:  # noqa: BLE001 - never break registry construction
+        return
+
+
+def _register_browser_control(registry: ToolRegistry) -> None:
+    """Register the optional generic browser control tool when its module exists."""
+    try:
+        from jarvis.tools.win import browser_actions as win_browser_actions  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 - optional module may be absent mid-change
+        return
+    if registry.get("browser_control") is not None:
+        return
+    module_register = getattr(win_browser_actions, "register", None)
+    if callable(module_register):
+        try:
+            module_register(registry)
+        except Exception:  # noqa: BLE001 - never break registry construction
+            return
+        if registry.get("browser_control") is not None:
+            return
+    browser_cls = getattr(win_browser_actions, "BrowserControl", None)
+    if browser_cls is None:
+        return
+    try:
+        registry.register(browser_cls())
+    except Exception:  # noqa: BLE001 - never break registry construction
+        return
+
+
+def build_default_registry() -> ToolRegistry:  # noqa: PLR0915 - explicit registrations
     """Build the default registry with all starter tools (§10)."""
     registry = ToolRegistry()
 
@@ -2348,17 +3691,56 @@ def build_default_registry() -> ToolRegistry:
     _add(
         OpenApplication,
         id="open_application",
-        description="Open an application from the allowlist.",
+        description=(
+            "Open an application, executable, folder/drive path ('C:\\', 'C:/', 'C:', "
+            "'C drive'), shell URI ('ms-settings:'), or http(s) URL. Resolves aliases "
+            "from the user's saved apps, then installed apps on this PC (Start Menu and "
+            "Store), then executables on PATH; shell metacharacters are rejected. "
+            "Accepts the target as name, application, app or target; an optional "
+            "mode hint such as 'new_window' is tolerated and ignored."
+        ),
         input_schema={
             "type": "object",
-            "properties": {"name": {"type": "string", "enum": list(ALLOWED_APPLICATIONS)}},
-            "required": ["name"],
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "maxLength": _APP_NAME_MAX,
+                    "description": (
+                        "Application name or alias, folder/drive path, shell URI or "
+                        "web URL as the user said it"
+                    ),
+                },
+                "application": {
+                    "type": "string",
+                    "maxLength": _APP_NAME_MAX,
+                    "description": "Alias for name; the application to open",
+                },
+                "app": {
+                    "type": "string",
+                    "maxLength": _APP_NAME_MAX,
+                    "description": "Alias for name; the application to open",
+                },
+                "target": {
+                    "type": "string",
+                    "maxLength": _APP_NAME_MAX,
+                    "description": "Alias for name; the application, file or target to open",
+                },
+                "mode": {
+                    "type": "string",
+                    "description": (
+                        "Optional launch-mode hint such as 'new_window'; accepted "
+                        "for compatibility and currently ignored"
+                    ),
+                },
+            },
+            # `name` may arrive under application/app; the tool validates it.
+            "required": [],
             "additionalProperties": False,
         },
         result_schema={"type": "object"},
         risk_level=RiskLevel.LEVEL_1,
         permission_category="apps:launch",
-        timeout_s=10.0,
+        timeout_s=15.0,
     )
     _add(
         OpenUrl,
@@ -2395,10 +3777,23 @@ def build_default_registry() -> ToolRegistry:
     _add(
         CloseApplication,
         id="close_application",
-        description="Close an allowlisted desktop application.",
+        description=(
+            "Close a running desktop application gracefully, matched by app "
+            "name, saved alias, process name or visible window title. Refuses "
+            "critical system processes."
+        ),
         input_schema={
             "type": "object",
-            "properties": {"name": {"type": "string", "enum": list(CLOSABLE_APPLICATIONS)}},
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "maxLength": _APP_NAME_MAX,
+                    "description": (
+                        "Running application name, window title fragment, or "
+                        "user-data app alias"
+                    ),
+                }
+            },
             "required": ["name"],
             "additionalProperties": False,
         },
@@ -2682,16 +4077,22 @@ def build_default_registry() -> ToolRegistry:
         GetTopNews,
         id="get_top_news",
         description=(
-            "Fetch the latest headlines from a fixed allowlisted RSS feed. "
+            "Search Google News RSS for the latest headlines matching an optional "
+            "query or topic (for example a subject, company, person or region). "
             "Only runs when explicitly invoked; no background or startup network calls."
         ),
         input_schema={
             "type": "object",
             "properties": {
-                "category": {
+                "query": {
                     "type": "string",
-                    "enum": list(NEWS_FEEDS),
-                    "description": "Fixed feed category; arbitrary URLs are not accepted",
+                    "maxLength": MAX_NEWS_QUERY_LENGTH,
+                    "description": "Search query for headlines; optional",
+                },
+                "topic": {
+                    "type": "string",
+                    "maxLength": MAX_NEWS_QUERY_LENGTH,
+                    "description": "Optional topic name; combined with query when both are given",
                 },
                 "limit": {
                     "type": "integer",
@@ -2713,9 +4114,11 @@ def build_default_registry() -> ToolRegistry:
         OfficeControl,
         id="office_document",
         description=(
-            "Create and edit real documents in Excel and Word: add a worksheet, "
-            "write a table of cells, insert a chart, start a Word document, or "
-            "write text into it. Use this instead of typing into the window."
+            "Create and edit real documents in Excel and Word. Excel actions "
+            "always work on the active workbook/sheet unless a name is given: "
+            "list/select workbooks and sheets, close or delete, write cells, "
+            "clear ranges, delete rows, format ranges, add charts. Word actions "
+            "start a document or write text. Use this instead of typing into the window."
         ),
         input_schema={
             "type": "object",
@@ -2724,7 +4127,10 @@ def build_default_registry() -> ToolRegistry:
                 "action": {"type": "string", "enum": list(_OFFICE_ACTIONS)},
                 "name": {
                     "type": "string",
-                    "description": "Sheet name for add_sheet, for example 'Pratik'",
+                    "description": (
+                        "Sheet name for add_sheet, or workbook name/path/title "
+                        "fragment for select_workbook/close_workbook"
+                    ),
                 },
                 "sheet": {
                     "type": "string",
@@ -2732,16 +4138,24 @@ def build_default_registry() -> ToolRegistry:
                 },
                 "cell": {
                     "type": "string",
-                    "description": "Top-left cell for write_cells, default A1",
+                    "description": "Top-left cell for write_cells or clear_range, default A1",
                 },
                 "rows": {
                     "type": "array",
                     "items": {"type": "array", "items": {}},
                     "description": "Rows of values for write_cells, first row is the header",
                 },
+                "values": {
+                    "type": "array",
+                    "items": {"type": "array", "items": {}},
+                    "description": "Alternative 2D table of values for write_cells",
+                },
                 "range": {
                     "type": "string",
-                    "description": "Source range for add_chart, for example A1:C5",
+                    "description": (
+                        "Range for add_chart, clear_range or format_range, "
+                        "for example A1:C5"
+                    ),
                 },
                 "chart_type": {
                     "type": "string",
@@ -2751,6 +4165,39 @@ def build_default_registry() -> ToolRegistry:
                 "text": {
                     "type": "string",
                     "description": "Text for write_text; separate lines with a newline",
+                },
+                "save": {
+                    "type": "boolean",
+                    "description": "Save before closing for close_workbook/close_other_workbooks",
+                },
+                "keep": {
+                    "type": "string",
+                    "description": (
+                        "Workbook name/path/title fragment to keep for close_other_workbooks"
+                    ),
+                },
+                "bold": {"type": "boolean", "description": "Bold the range for format_range"},
+                "number_format": {
+                    "type": "string",
+                    "description": "Excel number format for format_range, e.g. '0.00%'",
+                },
+                "fill_color": {
+                    "type": "string",
+                    "description": "Background color for format_range",
+                },
+                "font_color": {
+                    "type": "string",
+                    "description": "Font color for format_range",
+                },
+                "row": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "1-based starting row for delete_rows",
+                },
+                "count": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Number of rows to delete for delete_rows (default 1)",
                 },
             },
             "required": ["app", "action"],
@@ -2839,6 +4286,15 @@ def build_default_registry() -> ToolRegistry:
         permission_category="code:execute",
         timeout_s=15.0,
     )
+    # Enhanced desktop command scripts and user-managed data. Imported here
+    # for the same reason as the win modules below: they import Tool from this
+    # module, so module-level imports would be circular.
+    from jarvis.act.tool import ActTool  # noqa: PLC0415
+    from jarvis.userdata.tools import UserDataTool  # noqa: PLC0415
+
+    registry.register(ActTool())
+    registry.register(UserDataTool())
+
     # Everyday desktop work lives in jarvis.tools.win, one module per family.
     # Imported inside the function because those modules import Tool and
     # ToolRegistry from this one, so a module-level import would be circular.
@@ -2864,5 +4320,17 @@ def build_default_registry() -> ToolRegistry:
         win_windows,
     ):
         module.register(registry)
+
+    # launch_app is owned by the apps module; wrap it here so model-shaped
+    # aliases (application/app, optional mode) pass schema validation too.
+    launch_app = registry.get("launch_app")
+    if launch_app is not None:
+        registry.register(
+            _AliasedLaunchTool(
+                launch_app, _tolerate_app_launch_schema(launch_app.definition)
+            )
+        )
+    _register_editor_control(registry)
+    _register_browser_control(registry)
 
     return registry

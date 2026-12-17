@@ -13,6 +13,7 @@ from typing import Any, cast
 import httpx
 import pytest
 
+import jarvis.api.ollama as ollama_module
 import jarvis.orchestration.orchestrator as orchestrator_module
 from jarvis.api.ollama import OllamaClient
 from jarvis.orchestration.events import LatencyMetricEvent
@@ -30,10 +31,7 @@ from jarvis.policy.engine import PolicyEngine
 from jarvis.providers.base import MockOllamaProvider
 from jarvis.tools.registry import ToolRegistry
 
-_STREAM_BODY = (
-    '{"message":{"content":"ok"},"done":false}\n'
-    '{"message":{"content":""},"done":true}\n'
-)
+_STREAM_BODY = '{"message":{"content":"ok"},"done":false}\n{"message":{"content":""},"done":true}\n'
 _STRUCTURED_BODY = json.dumps({"tool_calls": [], "text": "ok"})
 _SCHEMA: dict[str, object] = {
     "type": "object",
@@ -224,9 +222,7 @@ async def test_proposal_timeout_cancels_generation(
 
     monkeypatch.setattr(orchestrator_module, "TOOL_PROPOSAL_TIMEOUT_S", 0.01)
     llm = _StallingLLM()
-    orch = Orchestrator(
-        ollama=cast(Any, llm), registry=ToolRegistry(), policy=PolicyEngine()
-    )
+    orch = Orchestrator(ollama=cast(Any, llm), registry=ToolRegistry(), policy=PolicyEngine())
     proposal = await orch._request_tool_proposal([], "r1")  # noqa: SLF001
     assert proposal == {"tool_calls": [], "text": ""}
     assert llm.cancelled == 1, "GPU generation was left running after timeout"
@@ -245,6 +241,193 @@ async def test_warm_up_sends_keep_alive(
     assert len(captured_payloads) == 1
     assert captured_payloads[0]["keep_alive"] == "30m"
     assert captured_payloads[0]["stream"] is False
+
+
+def _replace_transport(client: OllamaClient, handler: Any) -> httpx.AsyncClient:
+    """Swap the client transport for a hermetic MockTransport."""
+    return httpx.AsyncClient(
+        base_url=client.base_url,
+        transport=httpx.MockTransport(handler),
+    )
+
+
+@pytest.mark.asyncio
+async def test_is_model_loaded_uses_residency_hints_to_skip_extra_ps_call() -> None:
+    """The warm/cold metric hint must not add an ``/api/ps`` call every turn."""
+    ps_calls = 0
+    chat_calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal ps_calls, chat_calls
+        if request.url.path == "/api/ps":
+            ps_calls += 1
+            return httpx.Response(200, json={"models": []})
+        if request.url.path == "/api/chat":
+            chat_calls += 1
+            payload = json.loads(request.content)
+            if payload.get("stream") is True:
+                return httpx.Response(200, text=_STREAM_BODY)
+            return httpx.Response(200, json={"message": {"content": "hi"}})
+        return httpx.Response(404)
+
+    client = OllamaClient("http://127.0.0.1:11434")
+    old_client = client._client  # noqa: SLF001
+    await old_client.aclose()
+    client._client = _replace_transport(client, handler)  # noqa: SLF001
+    try:
+        assert await client.is_model_loaded("qwen3:14b") is False
+        assert ps_calls == 1
+        # Cold hint is cached briefly: no immediate second /api/ps request.
+        assert await client.is_model_loaded("qwen3:14b") is False
+        assert ps_calls == 1
+        chunks = [
+            chunk
+            async for chunk in client.chat_stream(
+                [{"role": "user", "content": "hello"}], model="qwen3:14b"
+            )
+        ]
+        assert "".join(chunks) == "ok"
+        assert chat_calls == 1
+        # A successful chat marks the model warm (keep_alive keeps it loaded).
+        assert await client.is_model_loaded("qwen3:14b") is True
+        assert await client.is_model_loaded("qwen3") is True
+        assert ps_calls == 1
+        assert await client.warm_up(model="qwen3:14b") is True
+        assert chat_calls == 2  # noqa: PLR2004 — stream + warm-up requests
+        assert await client.is_model_loaded("qwen3:14b") is True
+        assert ps_calls == 1
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_chat_structured_does_not_retry_read_timeout() -> None:
+    """Read timeouts already waited; retrying would multiply latency."""
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        msg = "slow model"
+        raise httpx.ReadTimeout(msg, request=request)
+
+    client = OllamaClient("http://127.0.0.1:11434")
+    old_client = client._client  # noqa: SLF001
+    await old_client.aclose()
+    client._client = _replace_transport(client, handler)  # noqa: SLF001
+    try:
+        with pytest.raises(httpx.ReadTimeout):
+            await client.chat_structured(
+                [{"role": "user", "content": "respond"}],
+                _SCHEMA,
+                model="qwen3:14b",
+            )
+        assert attempts == 1
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_chat_structured_retries_connection_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Connection failures are still retried with bounded attempts."""
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        msg = "refused"
+        raise httpx.ConnectError(msg, request=request)
+
+    monkeypatch.setattr(ollama_module, "BACKOFF_BASE_S", 0.0)
+    client = OllamaClient("http://127.0.0.1:11434")
+    old_client = client._client  # noqa: SLF001
+    await old_client.aclose()
+    client._client = _replace_transport(client, handler)  # noqa: SLF001
+    try:
+        with pytest.raises(httpx.ConnectError):
+            await client.chat_structured(
+                [{"role": "user", "content": "respond"}],
+                _SCHEMA,
+                model="qwen3:14b",
+            )
+        assert attempts == ollama_module.MAX_RETRY_ATTEMPTS
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_ollama_timeouts_are_bounded_per_phase() -> None:
+    client = OllamaClient("http://127.0.0.1:11434", timeout_s=120.0)
+    try:
+        chat = client._timeout(client.timeout_s)  # noqa: SLF001
+        assert chat.connect == ollama_module.CONNECT_TIMEOUT_S
+        assert chat.read == 120.0  # noqa: PLR2004 — configured timeout preserved
+        assert chat.write == ollama_module.WRITE_TIMEOUT_S
+        assert chat.pool == ollama_module.POOL_TIMEOUT_S
+        short = client._timeout(3.0)  # noqa: SLF001
+        assert short.read == 3.0  # noqa: PLR2004
+        assert short.connect <= 3.0  # noqa: PLR2004
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_cancel_generation_cancels_active_stream_task() -> None:
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(200, json={"ok": True})
+
+    client = OllamaClient("http://127.0.0.1:11434")
+    old_client = client._client  # noqa: SLF001
+    await old_client.aclose()
+    client._client = _replace_transport(client, handler)  # noqa: SLF001
+    task = asyncio.create_task(asyncio.sleep(10))
+    client._active_stream_task = task  # noqa: SLF001
+    try:
+        await client.cancel_generation()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert "/api/generate/cancel" in paths
+    finally:
+        await client.close()
+
+
+@pytest.mark.asyncio
+async def test_chat_structured_logs_timing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, dict[str, object]]] = []
+
+    def record_log(component: str, event: str, **kwargs: object) -> None:
+        del component
+        events.append((event, kwargs))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        del request
+        return httpx.Response(200, json={"message": {"content": _STRUCTURED_BODY}})
+
+    monkeypatch.setattr(ollama_module, "log_event", record_log)
+    client = OllamaClient("http://127.0.0.1:11434")
+    old_client = client._client  # noqa: SLF001
+    await old_client.aclose()
+    client._client = _replace_transport(client, handler)  # noqa: SLF001
+    try:
+        result = await client.chat_structured(
+            [{"role": "user", "content": "respond"}],
+            _SCHEMA,
+            model="qwen3:14b",
+        )
+    finally:
+        await client.close()
+    assert result["text"] == "ok"
+    assert any(event == "chat_structured_complete" for event, _ in events)
+    details = next(kwargs for event, kwargs in events if event == "chat_structured_complete")
+    assert isinstance(details.get("duration_ms"), float)
+    assert details["duration_ms"] >= 0.0
 
 
 @pytest.mark.asyncio
@@ -266,9 +449,7 @@ async def test_first_token_timeout_cancels_generation(
 
     monkeypatch.setattr(orchestrator_module, "FIRST_TOKEN_TIMEOUT_S", 0.01)
     llm = _StallingStream()
-    orch = Orchestrator(
-        ollama=cast(Any, llm), registry=ToolRegistry(), policy=PolicyEngine()
-    )
+    orch = Orchestrator(ollama=cast(Any, llm), registry=ToolRegistry(), policy=PolicyEngine())
     events = [
         event
         async for event in orch._stream_conversational(  # noqa: SLF001
@@ -394,10 +575,11 @@ async def test_first_stream_chunk_emitted_before_reply_completes() -> None:
 
 # ── Leaked model planning must never reach the user -------------------------
 
+
 @pytest.mark.parametrize(
     "leaked",
     [
-        "No tool call is needed. The user's request is to \"try with Indian news,\" "
+        'No tool call is needed. The user\'s request is to "try with Indian news," '
         "which is a general instruction without requiring any specific tool execution.",
         "unverified",
         "done",

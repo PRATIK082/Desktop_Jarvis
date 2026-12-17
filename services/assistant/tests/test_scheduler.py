@@ -8,17 +8,17 @@ from __future__ import annotations
 
 import os
 import tempfile
+
 import pytest
 
-from jarvis.scheduler.database import SchedulerDatabase, close_db, get_db
+from jarvis.scheduler.database import SchedulerDatabase, close_db
 from jarvis.scheduler.models import (
-    Reminder,
     SCHEDULED_ACTION_ALLOWLIST,
+    Reminder,
     ScheduleEntry,
     Timer,
 )
-from jarvis.scheduler.service import SchedulerService
-
+from jarvis.scheduler.service import SchedulerService, _validate_action
 
 # ── fixtures ─────────────────────────────────────────────────────────────
 
@@ -71,7 +71,7 @@ def test_timer_dataclass():
         status="running",
     )
     assert t.id == "t1"
-    assert t.duration_seconds == 600
+    assert t.duration_seconds == 600  # noqa: PLR2004 - fixture duration
     assert t.elapsed_seconds == 0
     assert t.status == "running"
 
@@ -86,7 +86,7 @@ def test_schedule_entry():
         remaining_seconds=3600,
     )
     assert e.kind == "reminder"
-    assert e.remaining_seconds == 3600
+    assert e.remaining_seconds == 3600  # noqa: PLR2004 - fixture remaining time
 
 
 def test_action_allowlist_contains_notification():
@@ -160,7 +160,7 @@ def test_pause_resume_cancel_reminder(service):
 def test_create_and_list_timer(service):
     t = service.create_timer(title="Pasta", duration_seconds=300)
     assert t.id is not None
-    assert t.duration_seconds == 300
+    assert t.duration_seconds == 300  # noqa: PLR2004 - fixture duration
     assert t.status == "running"
 
     timers = service.list_timers()
@@ -201,12 +201,10 @@ def test_list_schedule(service):
     kinds = {e.kind for e in entries}
     assert "reminder" in kinds
     assert "timer" in kinds
-    assert all(e.status == "active" or e.status == "running" for e in entries)
+    assert all(e.status in {"active", "running"} for e in entries)
 
 
 def test_validate_action_rejects_disallowed():
-    from jarvis.scheduler.service import _validate_action
-
     # Allowed action should not raise.
     _validate_action("show_desktop_notification", {})
 

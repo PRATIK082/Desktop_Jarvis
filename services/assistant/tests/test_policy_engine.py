@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import importlib.util
+
+import pytest
+
 from jarvis.policy.engine import (
     _AUTO_ALLOW_LEVEL2,
     PolicyDecision,
@@ -9,6 +13,49 @@ from jarvis.policy.engine import (
     RiskLevel,
 )
 from jarvis.tools.registry import build_default_registry
+
+_BENIGN_DESKTOP_TOOLS = [
+    ("open_application", "apps:launch"),
+    ("open_url", "url:open"),
+    ("type_text", "input:control"),
+    ("editor_control", "input:control"),
+    ("browser_control", "input:control"),
+    ("focus_window", "apps:control"),
+    ("click_at", "input:control"),
+    ("get_top_news", "network:read"),
+    ("web_search", "web:read"),
+    ("show_desktop_notification", "notification:show"),
+    ("create_text_file", "filesystem:write"),
+    ("update_text_file", "filesystem:write"),
+    ("copy_text_to_clipboard", "clipboard:write"),
+    ("get_screen_layout", "screen:read"),
+]
+
+
+def _editor_module_available() -> bool:
+    return importlib.util.find_spec("jarvis.tools.win.editor") is not None
+
+
+def _browser_module_available() -> bool:
+    return importlib.util.find_spec("jarvis.tools.win.browser_actions") is not None
+
+
+def _optional_module_absent(tool_id: str) -> bool:
+    if tool_id == "editor_control":
+        return not _editor_module_available()
+    if tool_id == "browser_control":
+        return not _browser_module_available()
+    return False
+
+_DESTRUCTIVE_TOOLS = (
+    "delete_path",
+    "move_path",
+    "rename_path",
+    "sleep_pc",
+    "empty_recycle_bin",
+    "close_application",
+    "run_coding_agent",
+)
 
 
 def test_allowlisted_app_launch_is_auto_approved() -> None:
@@ -52,15 +99,42 @@ def test_every_level1_read_is_auto_approved() -> None:
     assert result.requires_approval is False
 
 
-def test_level2_tools_still_require_approval() -> None:
-    """A future risk-level bump on open_application must not auto-allow it."""
+def test_non_allowlisted_level2_tools_still_require_approval() -> None:
+    """Tools outside the benign map keep their approval card at Level 2."""
     result = PolicyEngine().evaluate(
-        tool_id="open_application",
-        args={"name": "notepad"},
+        tool_id="create_reminder",
+        args={"title": "Call back", "due_at": "2026-01-01T09:00:00"},
         risk_level=RiskLevel.LEVEL_2,
-        permission_category="apps:launch",
+        permission_category="scheduler:write",
     )
     assert result.decision is PolicyDecision.REQUIRE_APPROVAL
+    assert result.requires_approval is True
+
+
+@pytest.mark.parametrize(("tool_id", "category"), _BENIGN_DESKTOP_TOOLS)
+def test_benign_desktop_tools_are_auto_approved(tool_id: str, category: str) -> None:
+    """Everyday desktop actions run without an approval card at Level 2."""
+    result = PolicyEngine().evaluate(
+        tool_id=tool_id,
+        args={},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category=category,
+    )
+    assert result.decision is PolicyDecision.ALLOW
+    assert result.requires_approval is False
+
+
+@pytest.mark.parametrize(("tool_id", "category"), _BENIGN_DESKTOP_TOOLS)
+def test_benign_desktop_tools_require_matching_category(tool_id: str, category: str) -> None:
+    """A mismatched category cannot ride the Level 2 auto-allow map."""
+    result = PolicyEngine().evaluate(
+        tool_id=tool_id,
+        args={},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category=f"{category}:wrong",
+    )
+    assert result.decision is PolicyDecision.REQUIRE_APPROVAL
+    assert result.requires_approval is True
 
 
 def test_additive_document_writes_are_auto_approved() -> None:
@@ -99,34 +173,70 @@ def test_a_wrong_category_does_not_ride_the_level2_allowlist() -> None:
 
 
 def test_every_auto_allow_entry_matches_a_registered_tool() -> None:
-    """A renamed tool must not silently fall back to an approval card."""
+    """A renamed tool or changed category must not silently diverge from policy."""
     registry = build_default_registry()
     for tool_id, category in _AUTO_ALLOW_LEVEL2.items():
         tool = registry.get(tool_id)
+        if tool is None and _optional_module_absent(tool_id):
+            # EditorControl and BrowserControl ship in optional modules; when
+            # present they are registered and must match the policy map.
+            continue
         assert tool is not None, f"{tool_id} is not registered"
         assert tool.definition.permission_category == category
-        assert tool.definition.risk_level is RiskLevel.LEVEL_2
+
+
+def test_every_auto_allow_entry_allows_at_level2() -> None:
+    """Each map entry must actually match its category at Level 2."""
+    engine = PolicyEngine()
+    for tool_id, category in _AUTO_ALLOW_LEVEL2.items():
+        result = engine.evaluate(
+            tool_id=tool_id,
+            args={},
+            risk_level=RiskLevel.LEVEL_2,
+            permission_category=category,
+        )
+        assert result.decision is PolicyDecision.ALLOW, tool_id
+        assert result.requires_approval is False
+
+
+def test_every_auto_allow_entry_is_allowed_at_its_registered_risk_level() -> None:
+    """A map entry registered as Level 3 would still be denied at runtime."""
+    registry = build_default_registry()
+    engine = PolicyEngine()
+    for tool_id in _AUTO_ALLOW_LEVEL2:
+        tool = registry.get(tool_id)
+        if tool is None and _optional_module_absent(tool_id):
+            continue
+        assert tool is not None, f"{tool_id} is not registered"
+        definition = tool.definition
+        result = engine.evaluate(
+            tool_id=tool_id,
+            args={},
+            risk_level=RiskLevel(int(definition.risk_level)),
+            permission_category=definition.permission_category,
+        )
+        assert result.decision is PolicyDecision.ALLOW, (tool_id, definition.risk_level)
 
 
 def test_destructive_desktop_actions_still_ask() -> None:
-    """Delete, move, click, sleep and coding agents keep their approval card."""
+    """Delete, move, sleep, close and coding agents never auto-allow."""
     registry = build_default_registry()
     engine = PolicyEngine()
-    for tool_id in (
-        "delete_path",
-        "move_path",
-        "rename_path",
-        "click_at",
-        "sleep_pc",
-        "empty_recycle_bin",
-        "run_coding_agent",
-    ):
-        definition = registry.get(tool_id).definition
+    for tool_id in _DESTRUCTIVE_TOOLS:
+        assert tool_id not in _AUTO_ALLOW_LEVEL2, tool_id
+        tool = registry.get(tool_id)
+        assert tool is not None, tool_id
+        definition = tool.definition
         result = engine.evaluate(
             tool_id=tool_id,
             args={},
             risk_level=definition.risk_level,
             permission_category=definition.permission_category,
         )
-        # Level 3 is denied by default, level 2 without an entry asks first.
+        # Level 3 is denied by default; Level 2 without an entry asks first.
         assert result.decision is not PolicyDecision.ALLOW, tool_id
+        if definition.risk_level is RiskLevel.LEVEL_3:
+            assert result.decision is PolicyDecision.DENY, tool_id
+        else:
+            assert result.decision is PolicyDecision.REQUIRE_APPROVAL, tool_id
+            assert result.requires_approval is True

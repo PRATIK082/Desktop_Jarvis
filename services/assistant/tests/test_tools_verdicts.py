@@ -5,8 +5,8 @@ WITHOUT the verdict field (silently discarding tool-set verdicts); stubs
 reported ok=True with did-nothing payloads; ListRunningApplications was an
 empty stub; the orchestrator prompt had no verdict-speaking rules.
 
-Hermetic: no live Ollama, no UI, no real side effects (open_application is
-only tested against the allowlist gate + delegation verdict, never launched).
+Hermetic: no live Ollama, no UI, no real side effects (open_application launch
+paths are exercised with stubbed shell/browser seams, never launched for real).
 """
 
 from __future__ import annotations
@@ -95,11 +95,17 @@ def test_clipboard_read_is_real_or_unsupported() -> None:
         assert result.error_code == "unsupported_platform"
 
 
-def test_open_application_rejects_unknown_app() -> None:
+def test_open_application_rejects_unknown_app(monkeypatch: Any) -> None:
     registry = build_default_registry()
+    # Hermetic: no user data alias, no catalog scan, no PATH lookup.
+    monkeypatch.setattr(registry_module, "_IS_WINDOWS", True)
+    monkeypatch.setattr(registry_module, "_resolve_user_app", lambda name: None)
+    monkeypatch.setattr(registry_module, "_match_installed_app", lambda name: None)
+    monkeypatch.setattr(registry_module, "_resolve_executable", lambda name: None)
     result = registry.execute("open_application", {"name": "definitely-not-allowed"})
     assert result.ok is False
-    assert result.error_code == "not_allowlisted"
+    assert result.error_code == "app_not_found"
+    assert result.verdict == "ask"
 
 
 def test_open_url_rejects_non_http_scheme() -> None:
@@ -126,16 +132,50 @@ def test_open_url_reports_failed_when_the_browser_rejected_it(monkeypatch: Any) 
     assert result.verdict == "failed"
 
 
-def test_open_application_does_not_report_unverified_when_it_cannot_look_it_up(
+def test_open_application_does_not_report_unverified_for_a_shell_uri(
     monkeypatch: Any,
 ) -> None:
     """A shell URI handler (ms-settings:) has no process to poll; the launch is real."""
     registry = build_default_registry()
     monkeypatch.setattr(registry_module, "_IS_WINDOWS", True)
-    monkeypatch.setattr(registry_module.subprocess, "Popen", lambda *a, **k: None)
+    monkeypatch.setattr(
+        registry_module,
+        "_resolve_user_app",
+        lambda name: {"name": "Settings", "target": "ms-settings:", "source": "user_data"},
+    )
+    launched: list[str] = []
+    monkeypatch.setattr(registry_module, "_launch_with_shell", launched.append)
     result = registry.execute("open_application", {"name": "settings"})
     assert result.ok is True
     assert result.verdict == "done"
+    assert launched == ["ms-settings:"]
+
+
+def test_open_application_opens_drive_with_done_verdict(monkeypatch: Any) -> None:
+    registry = build_default_registry()
+    monkeypatch.setattr(registry_module, "_IS_WINDOWS", True)
+    monkeypatch.setattr(registry_module, "_resolve_user_app", lambda name: None)
+    launched: list[str] = []
+    monkeypatch.setattr(registry_module, "_launch_with_shell", launched.append)
+    result = registry.execute("open_application", {"name": "C drive"})
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["target"] == "C:\\"
+    assert launched == ["C:\\"]
+
+
+def test_open_application_opens_url_with_done_verdict(monkeypatch: Any) -> None:
+    registry = build_default_registry()
+    monkeypatch.setattr(registry_module, "_IS_WINDOWS", True)
+    monkeypatch.setattr(registry_module, "_resolve_user_app", lambda name: None)
+    monkeypatch.setattr(registry_module.webbrowser, "open", lambda *a, **k: True)
+    result = registry.execute(
+        "open_application", {"name": "https://example.com"}
+    )
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["url"] == "https://example.com"
+    assert result.result["opened"] is True
 
 
 def test_notification_stub_verdict_started() -> None:
@@ -148,6 +188,55 @@ def test_scheduler_stub_verdict_ask() -> None:
     registry = build_default_registry()
     result = registry.execute("create_reminder", {"text": "x", "at": "tomorrow"})
     assert result.verdict == "ask"
+
+
+def test_model_shaped_app_args_pass_proposal_validation() -> None:
+    registry = build_default_registry()
+    orchestrator = Orchestrator(
+        ollama=MockOllama(), registry=registry, policy=PolicyEngine()
+    )
+    for tool_id in ("open_application", "launch_app"):
+        for args in (
+            {"application": "Excel", "mode": "new_window"},
+            {"app": "Excel"},
+            {"target": "Excel", "mode": "new_window"},
+        ):
+            validation = orchestrator._validate_proposal(  # noqa: SLF001
+                tool_id, args
+            )
+            assert validation.ok is True, (tool_id, args, validation.error)
+        normalized = orchestrator._normalize_tool_arguments(  # noqa: SLF001
+            tool_id, {"target": "Excel", "mode": "new_window"}
+        )
+        assert normalized["name"] == "Excel"
+        assert orchestrator._validate_proposal(tool_id, normalized).ok is True  # noqa: SLF001
+
+
+def test_open_application_executes_model_shaped_args(monkeypatch: Any) -> None:
+    registry = build_default_registry()
+    monkeypatch.setattr(registry_module, "_IS_WINDOWS", True)
+    monkeypatch.setattr(
+        registry_module,
+        "_resolve_user_app",
+        lambda name: {"name": "Excel", "target": "excel.exe", "source": "user_data"},
+    )
+    monkeypatch.setattr(
+        registry_module, "_resolve_executable", lambda target: r"C:\Office\excel.exe"
+    )
+    launched: list[list[str]] = []
+    monkeypatch.setattr(
+        registry_module.subprocess,
+        "Popen",
+        lambda argv, **kwargs: launched.append(argv)
+        or type("P", (), {"pid": 7, "poll": lambda self: None})(),
+    )
+    result = registry.execute(
+        "open_application", {"application": "Excel", "mode": "new_window"}
+    )
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["name"] == "Excel"
+    assert launched == [[r"C:\Office\excel.exe"]]
 
 
 def test_system_prompt_has_verdict_speaking_rules() -> None:

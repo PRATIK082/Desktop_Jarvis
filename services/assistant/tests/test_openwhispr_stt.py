@@ -17,6 +17,7 @@ import jarvis.audio.providers as provmod
 from jarvis.audio.providers import OpenWhisprSTT
 
 BRIDGE_TOKEN = "test-token"  # noqa: S105 — not a real credential
+_EXPECTED_RETRY_ATTEMPTS = 2
 
 
 def _write_bridge(tmp_path: Path, port: int = 8200) -> str:
@@ -112,6 +113,141 @@ async def test_empty_and_degenerate_text_are_rejected(tmp_path: Path) -> None:
 
     assert await provider.transcribe_audio(b"audio") == ""
     assert await provider.transcribe_audio(b"audio") == ""
+
+
+def _capture_events(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict[str, Any]]]:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    def _fake_log_event(component: str, event: str, **kwargs: Any) -> None:
+        events.append((event, dict(kwargs)))
+
+    monkeypatch.setattr(provmod, "log_event", _fake_log_event)
+    return events
+
+
+async def test_empty_reply_logs_empty_not_degenerate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": {"text": "   "}})
+
+    events = _capture_events(monkeypatch)
+    provider = _provider(_write_bridge(tmp_path), handler, model="openwhispr-ribbon-1")
+
+    assert await provider.transcribe_audio(b"audio") == ""
+    names = [event for event, _ in events]
+    assert "openwhispr_empty_transcript" in names
+    assert "openwhispr_degenerate" not in names
+    assert "openwhispr_transcribed" not in names
+    empty_details = next(
+        details for event, details in events if event == "openwhispr_empty_transcript"
+    )
+    assert empty_details["details"]["chars"] == 0
+
+
+async def test_degenerate_reply_logs_degenerate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": {"text": "aaaaaaaaaaaa"}})
+
+    events = _capture_events(monkeypatch)
+    provider = _provider(_write_bridge(tmp_path), handler, model="openwhispr-ribbon-1")
+
+    assert await provider.transcribe_audio(b"audio") == ""
+    names = [event for event, _ in events]
+    assert "openwhispr_degenerate" in names
+    assert "openwhispr_empty_transcript" not in names
+    assert "openwhispr_transcribed" not in names
+
+
+async def test_unicode_transcript_is_not_dropped(tmp_path: Path) -> None:
+    transcript = "नमस्ते जार्विस कृपया आज की खबरें बताओ"
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"data": {"text": transcript}})
+
+    provider = _provider(_write_bridge(tmp_path), handler, model="openwhispr-ribbon-1")
+
+    assert await provider.transcribe_audio(b"audio") == transcript
+
+
+async def test_transient_500_invalid_response_is_retried_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return httpx.Response(
+                500,
+                json={"error": {"code": "invalid_response", "message": "model returned junk"}},
+            )
+        return httpx.Response(200, json={"data": {"text": "open the browser"}})
+
+    events = _capture_events(monkeypatch)
+    provider = _provider(_write_bridge(tmp_path), handler, model="openwhispr-ribbon-1")
+
+    assert await provider.transcribe_audio(b"audio") == "open the browser"
+    assert calls == _EXPECTED_RETRY_ATTEMPTS
+    names = [event for event, _ in events]
+    assert "openwhispr_retrying" in names
+    assert "openwhispr_transcribed" in names
+    assert "openwhispr_http_error" not in names
+
+
+async def test_persistent_500_reports_clear_http_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            httpx.codes.INTERNAL_SERVER_ERROR,
+            json={
+                "error": {"code": "invalid_response", "message": "model returned invalid response"}
+            },
+        )
+
+    events = _capture_events(monkeypatch)
+    provider = _provider(_write_bridge(tmp_path), handler, model="openwhispr-ribbon-1")
+
+    assert await provider.transcribe_audio(b"audio") == ""
+    assert calls == _EXPECTED_RETRY_ATTEMPTS
+    error_details = next(details for event, details in events if event == "openwhispr_http_error")
+    assert error_details["details"]["status"] == httpx.codes.INTERNAL_SERVER_ERROR
+    assert error_details["details"]["error_code"] == "invalid_response"
+    assert error_details["details"]["error_message"] == "model returned invalid response"
+    assert error_details["details"]["attempts"] == _EXPECTED_RETRY_ATTEMPTS
+    assert "openwhispr_transcribed" not in [event for event, _ in events]
+
+
+async def test_400_clip_rejected_is_not_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(
+            400,
+            json={"error": {"code": "bad_request", "message": "audio too short"}},
+        )
+
+    events = _capture_events(monkeypatch)
+    provider = _provider(_write_bridge(tmp_path), handler, model="openwhispr-ribbon-1")
+
+    assert await provider.transcribe_audio(b"audio") == ""
+    assert calls == 1
+    names = [event for event, _ in events]
+    assert "openwhispr_clip_rejected" in names
+    assert "openwhispr_http_error" not in names
+    assert provider.model_name == "openwhispr-ribbon-1"
 
 
 async def test_auto_discovery_prefers_ribbon(tmp_path: Path) -> None:
