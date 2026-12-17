@@ -79,7 +79,7 @@ No cloud, no telemetry, no paid APIs for core features.
 
 ![JARVIS Desktop demo](assets/demo.gif)
 
-_Local desktop UI: chat, voice-to-text dictation, settings, and adaptive layout._
+_Voice-driven demo: speak to JARVIS, then open and close an app by voice alone._
 
 ## Architecture
 
