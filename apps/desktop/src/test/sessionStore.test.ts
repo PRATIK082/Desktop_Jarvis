@@ -155,6 +155,56 @@ describe("conversation sessions", () => {
     ]);
   });
 
+  it("loadConversation extracts inner text from persisted artifact rows", async () => {
+    useAssistantStore.setState({
+      sidecarUrl: "http://127.0.0.1:9000",
+      authToken: "secret",
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          conversation_id: "session-9",
+          messages: [
+            {
+              id: "req-1:user",
+              role: "user",
+              text: "save the sheet",
+              timestamp: "2026-01-01T10:00:00+00:00",
+            },
+            {
+              id: "req-1:assistant-artifact",
+              role: "assistant",
+              text: '(tool_calls=[],"text":"Sheet saved.")',
+              timestamp: "2026-01-01T10:00:01+00:00",
+            },
+            {
+              id: "req-1:assistant-dict",
+              role: "assistant",
+              text: "{'tool_calls': [], 'text': 'Book1 is still open.'}",
+              timestamp: "2026-01-01T10:00:02+00:00",
+            },
+            {
+              id: "req-1:assistant-empty",
+              role: "assistant",
+              text: '(tool_calls=[],"text":"")',
+              timestamp: "2026-01-01T10:00:03+00:00",
+            },
+          ],
+        }),
+      }),
+    );
+
+    await useAssistantStore.getState().loadConversation("session-9");
+
+    expect(useAssistantStore.getState().messages.map((m) => m.text)).toEqual([
+      "save the sheet",
+      "Sheet saved.",
+      "Book1 is still open.",
+    ]);
+  });
+
   it("loadConversation surfaces sidecar errors without throwing", async () => {
     useAssistantStore.setState({
       sidecarUrl: null,

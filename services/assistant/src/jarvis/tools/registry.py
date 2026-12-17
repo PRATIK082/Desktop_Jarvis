@@ -507,19 +507,48 @@ class ToolRegistry:
 # ── starter tools -------------------------------------------------------
 
 
+def _fallback_spoken_datetime(moment: datetime) -> str:
+    """Human-friendly date/time when the shared humanize helper is absent."""
+    clock = moment.strftime("%I:%M %p").lstrip("0")
+    return f"It's {moment.strftime('%A')}, {moment.day} {moment.strftime('%B %Y')}, {clock}."
+
+
+def _spoken_datetime(moment: datetime) -> str:
+    """Format a local datetime for speech via humanize when available."""
+    try:
+        from jarvis.orchestration.humanize import (  # noqa: PLC0415
+            format_spoken_datetime,
+        )
+    except Exception:  # noqa: BLE001 - optional module may be absent mid-change
+        return _fallback_spoken_datetime(moment)
+    try:
+        spoken = format_spoken_datetime(moment)
+    except Exception:  # noqa: BLE001 - never break a clock read
+        return _fallback_spoken_datetime(moment)
+    if isinstance(spoken, str) and spoken.strip():
+        return spoken.strip()
+    return _fallback_spoken_datetime(moment)
+
+
 class GetCurrentDateTime(Tool):
     """Level 0: current date/time (read-only calculation)."""
 
     def execute(self, args: dict[str, Any]) -> ToolResult:
+        del args  # no arguments used
         now = datetime.now(UTC)
+        local_now = datetime.now().astimezone()
+        spoken = _spoken_datetime(local_now)
         return ToolResult(
             tool_id=self.definition.id,
             ok=True,
             result={
                 "utc_iso": now.isoformat(),
-                "local_iso": datetime.now().astimezone().isoformat(),
+                "local_iso": local_now.isoformat(),
                 "timestamp": now.timestamp(),
+                "spoken": spoken,
             },
+            message=spoken,
+            verdict="done",
         )
 
 
@@ -2740,8 +2769,35 @@ _OFFICE_ACTIONS = (
     "sample_chart",
     "new_document",
     "write_text",
+    "list_workbooks",
+    "select_workbook",
+    "list_sheets",
+    "select_sheet",
+    "close_workbook",
+    "close_other_workbooks",
+    "delete_sheet",
+    "clear_range",
+    "delete_rows",
+    "format_range",
 )
-_OFFICE_TEXT_KEYS = ("name", "sheet", "cell", "range", "chart_type", "title", "text")
+_OFFICE_TEXT_KEYS = (
+    "name",
+    "sheet",
+    "cell",
+    "range",
+    "chart_type",
+    "title",
+    "text",
+    "number_format",
+    "fill_color",
+    "font_color",
+    "keep",
+)
+_OFFICE_WORD_ACTIONS = frozenset({"new_document", "write_text"})
+_OFFICE_BOOL_KEYS = ("save", "bold")
+_OFFICE_INT_KEYS = ("row", "count")
+_OFFICE_UNSAFE_CHARS = re.compile(r"[\x00-\x1f\x7f]")
+_OFFICE_UNSAFE_TEXT_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 # Resolved from PATH on purpose: the venv-free sidecar must use the system
 # PowerShell that owns the Office COM registrations.
 _OFFICE_COMMAND = (  # noqa: S607 - resolved from PATH on purpose
@@ -2775,10 +2831,269 @@ def _run_office_script(payload: dict[str, Any]) -> dict[str, Any]:
     return data
 
 
-class OfficeControl(Tool):
-    """Level 2: create sheets, cells, charts and Word text via COM."""
+def _office_text(args: dict[str, Any], key: str) -> str:
+    """Return a stripped string argument, or '' when missing/not a string."""
+    value = args.get(key)
+    return value.strip() if isinstance(value, str) else ""
 
-    def execute(self, args: dict[str, Any]) -> ToolResult:  # noqa: PLR0911 - explicit validation
+
+def _office_clean_text(raw: str, *, allow_newlines: bool = False) -> str:
+    """Strip surrounding whitespace and reject control characters."""
+    value = raw.strip()
+    pattern = _OFFICE_UNSAFE_TEXT_CHARS if allow_newlines else _OFFICE_UNSAFE_CHARS
+    if pattern.search(value):
+        message = "text contains unsupported control characters"
+        raise ValueError(message)
+    return value
+
+
+def _office_grid(raw: Any) -> list[list[Any]] | None:
+    """Validate a 2D table of scalar cell values, or return None."""
+    if not isinstance(raw, list) or not raw:
+        return None
+    rows: list[list[Any]] = []
+    for row in raw:
+        if not isinstance(row, list):
+            return None
+        clean_row: list[Any] = []
+        for cell in row:
+            if cell is None or isinstance(cell, (str, int, float, bool)):
+                clean_row.append(cell)
+            else:
+                return None
+        rows.append(clean_row)
+    return rows
+
+
+def _office_bool_value(raw: Any, key: str) -> bool:
+    """Validate a boolean payload field."""
+    if isinstance(raw, bool):
+        return raw
+    message = f"{key} must be true or false"
+    raise ValueError(message)
+
+
+def _office_positive_int(raw: Any, key: str) -> int:
+    """Validate a positive whole-number payload field (1-based rows/counts)."""
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        number = raw
+    elif isinstance(raw, str) and raw.strip().isdigit():
+        number = int(raw.strip())
+    else:
+        message = f"{key} must be a positive whole number"
+        raise ValueError(message)
+    if number < 1:
+        message = f"{key} must be a positive whole number"
+        raise ValueError(message)
+    return number
+
+
+def _build_office_payload(  # noqa: PLR0911, PLR0912 - explicit field checks
+    app: str, action: str, args: dict[str, Any]
+) -> tuple[dict[str, Any], str | None]:
+    """Validate arguments and build the data-only script payload."""
+    if app == "word" and action not in _OFFICE_WORD_ACTIONS:
+        return {}, "Word supports new_document and write_text"
+    if app == "excel" and action in _OFFICE_WORD_ACTIONS:
+        return {}, f"Excel does not support {action}"
+    name = _office_text(args, "name")
+    sheet = _office_text(args, "sheet")
+    cell = _office_text(args, "cell")
+    source_range = _office_text(args, "range")
+    if action == "add_sheet" and not name:
+        # Guessing a sheet name would be worse than asking for it.
+        return {}, "a new sheet needs a name"
+    if action == "write_text" and not _office_text(args, "text"):
+        return {}, "write_text needs the text to write"
+    if action == "write_cells" and args.get("rows") is None and args.get("values") is None:
+        return {}, "write_cells needs rows or values"
+    if action == "select_workbook" and not name:
+        return {}, "select_workbook needs a workbook name or title"
+    if action == "select_sheet" and not (sheet or name):
+        return {}, "select_sheet needs a sheet name"
+    if action == "delete_sheet" and not (sheet or name):
+        return {}, "delete_sheet needs a sheet name"
+    if action == "clear_range" and not (source_range or cell):
+        return {}, "clear_range needs a range or cell"
+    if action == "delete_rows" and args.get("row") is None:
+        return {}, "delete_rows needs a row number"
+    if action == "format_range" and not source_range:
+        return {}, "format_range needs a range"
+    payload: dict[str, Any] = {"app": app, "action": action}
+    try:
+        for key in _OFFICE_TEXT_KEYS:
+            raw = args.get(key)
+            if isinstance(raw, str):
+                cleaned = _office_clean_text(raw, allow_newlines=key == "text")
+                if cleaned:
+                    payload[key] = cleaned
+        for key in ("rows", "values"):
+            raw = args.get(key)
+            if raw is None:
+                continue
+            grid = _office_grid(raw)
+            if grid is None:
+                message = f"{key} must be a non-empty table of values"
+                return {}, message
+            payload[key] = grid
+        for key in _OFFICE_BOOL_KEYS:
+            raw = args.get(key)
+            if raw is not None:
+                payload[key] = _office_bool_value(raw, key)
+        for key in _OFFICE_INT_KEYS:
+            raw = args.get(key)
+            if raw is not None:
+                payload[key] = _office_positive_int(raw, key)
+    except ValueError as exc:
+        return {}, str(exc)
+    return payload, None
+
+
+def _office_where(workbook: str, sheet: str) -> str:
+    if workbook and sheet:
+        return f"{workbook} (sheet {sheet})"
+    if workbook:
+        return workbook
+    if sheet:
+        return f"sheet {sheet}"
+    return "the active workbook"
+
+
+def _office_success_message(  # noqa: PLR0911, PLR0912, PLR0915 - explicit actions
+    label: str,
+    action: str,
+    detail: str,
+    args: dict[str, Any],
+    result: dict[str, Any],
+    data: dict[str, Any],
+) -> str:
+    """Build a human-friendly success message naming workbook/sheet."""
+    workbook = str(result.get("workbook") or "")
+    sheet = str(result.get("sheet") or "")
+    where = _office_where(workbook, sheet)
+    if action == "add_sheet":
+        # Existing spoken contract for sheet creation stays unchanged.
+        return f"{detail} in {label}"
+    if action == "list_workbooks":
+        workbooks = data.get("workbooks")
+        active = str(data.get("active_workbook") or workbook or "")
+        if isinstance(workbooks, list) and workbooks:
+            names: list[str] = []
+            for item in workbooks:
+                if isinstance(item, dict):
+                    item_name = str(item.get("name") or item.get("full_name") or "")
+                    if not item_name:
+                        continue
+                    item_sheets = item.get("sheets")
+                    if isinstance(item_sheets, list) and item_sheets:
+                        joined = ", ".join(str(s) for s in item_sheets)
+                        names.append(f"{item_name} ({joined})")
+                    else:
+                        names.append(item_name)
+                elif isinstance(item, str) and item.strip():
+                    names.append(item.strip())
+            if names:
+                text = "Open workbooks: " + "; ".join(names)
+                if active:
+                    text += f". Active workbook: {active}"
+                return text + "."
+        return f"No {label} workbooks are open."
+    if action == "select_workbook":
+        target = workbook or str(data.get("active_workbook") or "") or detail
+        if not target:
+            return f"Switched workbooks in {label}."
+        if sheet:
+            return f"Switched to workbook {target} (sheet {sheet}) in {label}."
+        return f"Switched to workbook {target} in {label}."
+    if action == "list_sheets":
+        sheets = data.get("sheets")
+        active_sheet = str(data.get("active_sheet") or sheet or "")
+        if isinstance(sheets, list) and sheets:
+            joined = ", ".join(str(s) for s in sheets)
+            text = f"Sheets in {workbook or 'the active workbook'}: {joined}"
+            if active_sheet:
+                text += f"; active sheet: {active_sheet}"
+            return text + "."
+        return detail or f"No sheets found in the active {label} workbook."
+    if action == "select_sheet":
+        target = sheet or detail or "the requested sheet"
+        return f"Activated sheet {target} in {where} ({label})."
+    if action == "close_workbook":
+        closed = data.get("closed")
+        if isinstance(closed, list):
+            closed_text = ", ".join(str(item) for item in closed)
+        else:
+            closed_text = str(closed or workbook or detail or "the workbook")
+        saved = " and saved it" if data.get("saved") is True else ""
+        return f"Closed workbook {closed_text} in {label}{saved}."
+    if action == "close_other_workbooks":
+        kept = str(data.get("kept") or workbook or "the active workbook")
+        closed_raw = data.get("closed")
+        closed_list = (
+            [str(item) for item in closed_raw]
+            if isinstance(closed_raw, list)
+            else [str(closed_raw)]
+            if closed_raw
+            else []
+        )
+        if closed_list:
+            joined = ", ".join(closed_list)
+            return (
+                f"Kept workbook {kept} and closed {len(closed_list)} other "
+                f"workbook(s) in {label}: {joined}."
+            )
+        return f"Kept workbook {kept} in {label}; there were no other workbooks open."
+    if action == "delete_sheet":
+        target = sheet or detail or "the requested sheet"
+        return f"Deleted sheet {target} from {where} ({label})."
+    if action == "clear_range":
+        target = (
+            str(data.get("range") or "")
+            or _office_text(args, "range")
+            or _office_text(args, "cell")
+            or "the range"
+        )
+        return f"Cleared {target} in {where} ({label})."
+    if action == "delete_rows":
+        row = data.get("row", args.get("row", ""))
+        count = data.get("count", args.get("count", 1))
+        if row:
+            return f"Deleted {count} row(s) starting at row {row} in {where} ({label})."
+        return f"Deleted {count} row(s) in {where} ({label})."
+    if action == "format_range":
+        target = (
+            str(data.get("range") or "")
+            or _office_text(args, "range")
+            or "the range"
+        )
+        return f"Formatted {target} in {where} ({label})."
+    if workbook or sheet:
+        return f"{detail} in {label} — {where}."
+    return f"{detail} in {label}"
+
+
+def _office_failure_code(data: dict[str, Any], detail: str) -> str:
+    for key in ("error_code", "error"):
+        raw = data.get(key)
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip()
+    if detail.strip().lower() in {"no_workbook_open", "no workbook open"}:
+        return "no_workbook_open"
+    return "office_action_failed"
+
+
+def _office_failure_message(label: str, detail: str, error_code: str) -> str:
+    if error_code == "no_workbook_open":
+        return f"No {label} workbook is open. Open or create one first, then try again."
+    if error_code == "not_found":
+        return f"{label} could not find it: {detail or 'not found'}"
+    return f"{label} did not apply the change: {detail or 'no detail'}"
+
+
+class OfficeControl(Tool):
+    """Level 2: edit the active Excel workbook or Word document via COM."""
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:  # noqa: PLR0911 - explicit failures
         app = str(args.get("app", "")).strip().lower()
         action = str(args.get("action", "")).strip().lower()
         if app not in ("excel", "word"):
@@ -2797,31 +3112,15 @@ class OfficeControl(Tool):
                 message=f"action must be one of: {', '.join(_OFFICE_ACTIONS)}",
                 verdict="ask",
             )
-        if action == "add_sheet" and not str(args.get("name", "")).strip():
-            # Guessing a sheet name would be worse than asking for it.
+        payload, validation_error = _build_office_payload(app, action, args)
+        if validation_error is not None:
             return ToolResult(
                 tool_id=self.definition.id,
                 ok=False,
                 error_code="invalid_arguments",
-                message="a new sheet needs a name",
+                message=validation_error,
                 verdict="ask",
             )
-        if action == "write_text" and not str(args.get("text", "")).strip():
-            return ToolResult(
-                tool_id=self.definition.id,
-                ok=False,
-                error_code="invalid_arguments",
-                message="write_text needs the text to write",
-                verdict="ask",
-            )
-        payload: dict[str, Any] = {"app": app, "action": action}
-        for key in _OFFICE_TEXT_KEYS:
-            value = args.get(key)
-            if isinstance(value, str) and value.strip():
-                payload[key] = value.strip()
-        rows = args.get("rows")
-        if isinstance(rows, list) and rows:
-            payload["rows"] = rows
         label = "Excel" if app == "excel" else "Word"
         try:
             data = _run_office_script(payload)
@@ -2846,7 +3145,7 @@ class OfficeControl(Tool):
             )
         detail = str(data.get("detail") or "").strip()
         ok = bool(data.get("ok"))
-        result = {
+        result: dict[str, Any] = {
             "app": app,
             "action": action,
             "detail": detail,
@@ -2854,20 +3153,24 @@ class OfficeControl(Tool):
             "sheet": str(data.get("sheet") or ""),
             "document": str(data.get("document") or ""),
         }
+        for key, value in data.items():
+            if key not in {"ok", "detail"} and key not in result:
+                result[key] = value
         if not ok:
+            error_code = _office_failure_code(data, detail)
             return ToolResult(
                 tool_id=self.definition.id,
                 ok=False,
                 result=result,
-                error_code="office_action_failed",
-                message=f"{label} did not apply the change: {detail or 'no detail'}",
+                error_code=error_code,
+                message=_office_failure_message(label, detail, error_code),
                 verdict="failed",
             )
         return ToolResult(
             tool_id=self.definition.id,
             ok=True,
             result=result,
-            message=f"{detail} in {label}",
+            message=_office_success_message(label, action, detail, args, result, data),
             verdict="done",
         )
 
@@ -3179,6 +3482,7 @@ _TOOL_GROUPS: dict[str, str] = {
     "open_url": "web",
     "open_web_browser": "web",
     "browse_to": "web",
+    "browser_control": "web",
     "get_top_news": "web",
 }
 
@@ -3204,6 +3508,31 @@ def _register_editor_control(registry: ToolRegistry) -> None:
         return
     try:
         registry.register(editor_cls())
+    except Exception:  # noqa: BLE001 - never break registry construction
+        return
+
+
+def _register_browser_control(registry: ToolRegistry) -> None:
+    """Register the optional generic browser control tool when its module exists."""
+    try:
+        from jarvis.tools.win import browser_actions as win_browser_actions  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 - optional module may be absent mid-change
+        return
+    if registry.get("browser_control") is not None:
+        return
+    module_register = getattr(win_browser_actions, "register", None)
+    if callable(module_register):
+        try:
+            module_register(registry)
+        except Exception:  # noqa: BLE001 - never break registry construction
+            return
+        if registry.get("browser_control") is not None:
+            return
+    browser_cls = getattr(win_browser_actions, "BrowserControl", None)
+    if browser_cls is None:
+        return
+    try:
+        registry.register(browser_cls())
     except Exception:  # noqa: BLE001 - never break registry construction
         return
 
@@ -3785,9 +4114,11 @@ def build_default_registry() -> ToolRegistry:  # noqa: PLR0915 - explicit regist
         OfficeControl,
         id="office_document",
         description=(
-            "Create and edit real documents in Excel and Word: add a worksheet, "
-            "write a table of cells, insert a chart, start a Word document, or "
-            "write text into it. Use this instead of typing into the window."
+            "Create and edit real documents in Excel and Word. Excel actions "
+            "always work on the active workbook/sheet unless a name is given: "
+            "list/select workbooks and sheets, close or delete, write cells, "
+            "clear ranges, delete rows, format ranges, add charts. Word actions "
+            "start a document or write text. Use this instead of typing into the window."
         ),
         input_schema={
             "type": "object",
@@ -3796,7 +4127,10 @@ def build_default_registry() -> ToolRegistry:  # noqa: PLR0915 - explicit regist
                 "action": {"type": "string", "enum": list(_OFFICE_ACTIONS)},
                 "name": {
                     "type": "string",
-                    "description": "Sheet name for add_sheet, for example 'Pratik'",
+                    "description": (
+                        "Sheet name for add_sheet, or workbook name/path/title "
+                        "fragment for select_workbook/close_workbook"
+                    ),
                 },
                 "sheet": {
                     "type": "string",
@@ -3804,16 +4138,24 @@ def build_default_registry() -> ToolRegistry:  # noqa: PLR0915 - explicit regist
                 },
                 "cell": {
                     "type": "string",
-                    "description": "Top-left cell for write_cells, default A1",
+                    "description": "Top-left cell for write_cells or clear_range, default A1",
                 },
                 "rows": {
                     "type": "array",
                     "items": {"type": "array", "items": {}},
                     "description": "Rows of values for write_cells, first row is the header",
                 },
+                "values": {
+                    "type": "array",
+                    "items": {"type": "array", "items": {}},
+                    "description": "Alternative 2D table of values for write_cells",
+                },
                 "range": {
                     "type": "string",
-                    "description": "Source range for add_chart, for example A1:C5",
+                    "description": (
+                        "Range for add_chart, clear_range or format_range, "
+                        "for example A1:C5"
+                    ),
                 },
                 "chart_type": {
                     "type": "string",
@@ -3823,6 +4165,39 @@ def build_default_registry() -> ToolRegistry:  # noqa: PLR0915 - explicit regist
                 "text": {
                     "type": "string",
                     "description": "Text for write_text; separate lines with a newline",
+                },
+                "save": {
+                    "type": "boolean",
+                    "description": "Save before closing for close_workbook/close_other_workbooks",
+                },
+                "keep": {
+                    "type": "string",
+                    "description": (
+                        "Workbook name/path/title fragment to keep for close_other_workbooks"
+                    ),
+                },
+                "bold": {"type": "boolean", "description": "Bold the range for format_range"},
+                "number_format": {
+                    "type": "string",
+                    "description": "Excel number format for format_range, e.g. '0.00%'",
+                },
+                "fill_color": {
+                    "type": "string",
+                    "description": "Background color for format_range",
+                },
+                "font_color": {
+                    "type": "string",
+                    "description": "Font color for format_range",
+                },
+                "row": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "1-based starting row for delete_rows",
+                },
+                "count": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Number of rows to delete for delete_rows (default 1)",
                 },
             },
             "required": ["app", "action"],
@@ -3956,5 +4331,6 @@ def build_default_registry() -> ToolRegistry:  # noqa: PLR0915 - explicit regist
             )
         )
     _register_editor_control(registry)
+    _register_browser_control(registry)
 
     return registry

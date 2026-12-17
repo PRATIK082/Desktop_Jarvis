@@ -33,11 +33,8 @@ import type { AssistantEvent } from "../../../packages/contracts/src/index.ts";
 import { useAudioLevel } from "./hooks/useAudioLevel";
 import { useLayoutPrefs } from "./hooks/useLayoutPrefs";
 import { isChatCapableModel } from "./models";
-import {
-  sanitizeSpeechText,
-  splitForSpeech,
-  stableSpeechPrefix,
-} from "./speech";
+import { sanitizeSpeechText, splitForSpeech } from "./speech";
+import { SpeechTurnController } from "./components/voice/speechTurn";
 import {
   ACCENT_PRESETS,
   applyAccent,
@@ -49,8 +46,8 @@ import {
 // How often the speech watchdog re-checks, and how long the synthesizer may
 // report itself busy without any utterance starting or finishing before the
 // queue is treated as hung. Long enough that a normal sentence never trips it.
-const SPEECH_WATCHDOG_MS = 3000;
-const SPEECH_STALL_CANCEL_MS = 20000;
+export const SPEECH_WATCHDOG_MS = 1000;
+export const SPEECH_STALL_CANCEL_MS = 20000;
 
 // Marks that the first-run guide has been seen so it only auto-opens once.
 const ONBOARDING_STORAGE_KEY = "jarvis.onboarding.done";
@@ -183,13 +180,14 @@ export default function App() {
   // Every transition is mirrored into store.speechSettledAt (epoch ms when
   // the synthesizer went fully quiet; 0 while speech is live) so the
   // hands-free echo gate in Layout never opens the mic over our own TTS.
-  const ttsBufferRef = useRef("");
-  const ttsStreamedRef = useRef(false);
-  // Raw stream deltas accumulated and the sanitized offset already forwarded
-  // to ttsBufferRef. Sanitizing the cumulative stream keeps a tool-call block
-  // split across chunks from leaking into speech.
-  const ttsRawStreamRef = useRef("");
-  const ttsRawSpokenLenRef = useRef(0);
+  // The per-turn controller owns the sanitized stream buffer (stableSpeechPrefix)
+  // and dedupes repeated final transcripts / late chunks so one reply is
+  // spoken exactly once.
+  const speechTurnRef = useRef(new SpeechTurnController());
+  // Local turn id the speech controller currently accepts events for. In
+  // queued mode an earlier turn keeps streaming after a new turn was sent;
+  // its chunks/final must not finalize or speak over the new turn.
+  const activeSpeechTurnIdRef = useRef<string | null>(null);
   const speechSafetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
@@ -216,10 +214,6 @@ export default function App() {
       ttsGenerationRef.current += 1;
       ttsPendingRef.current = 0;
       ttsLastActivityRef.current = 0;
-      ttsBufferRef.current = "";
-      ttsStreamedRef.current = false;
-      ttsRawStreamRef.current = "";
-      ttsRawSpokenLenRef.current = 0;
       setIsSpeaking(false);
       setSpeechSettledAt(Date.now());
       setSpeechCancelled(cancelled);
@@ -272,10 +266,12 @@ export default function App() {
   );
 
   const enqueueSpeech = useCallback(
-    (text: string) => {
+    (text: string): boolean => {
       const clean = sanitizeSpeechText(text);
       if (!clean || !speechEnabled || muted || !("speechSynthesis" in window))
-        return;
+        return false;
+      const sentences = splitForSpeech(clean);
+      if (sentences.length === 0) return false;
       setIsSpeaking(true);
       setSpeechSettledAt(0);
       setSpeechCancelled(false);
@@ -287,7 +283,8 @@ export default function App() {
       setLastSpokenReply(clean);
       // One sentence per utterance: a single long utterance never reports
       // progress, which is indistinguishable from a hung queue.
-      for (const sentence of splitForSpeech(clean)) speakUtterance(sentence);
+      for (const sentence of sentences) speakUtterance(sentence);
+      return true;
     },
     [
       speechEnabled,
@@ -338,60 +335,60 @@ export default function App() {
   const feedSpeechStream = useCallback(
     (delta: string) => {
       if (!delta) return;
-      const raw = ttsRawStreamRef.current + delta;
-      ttsRawStreamRef.current = raw;
-      const cleanStream = stableSpeechPrefix(raw);
-      const fresh = cleanStream.slice(ttsRawSpokenLenRef.current);
-      if (!fresh) return;
-      ttsRawSpokenLenRef.current = cleanStream.length;
-      ttsStreamedRef.current = true;
-      ttsBufferRef.current += fresh;
-      const buf = ttsBufferRef.current;
-      const boundary = /[.!?](?=\s|$)|\n/g;
-      let lastEnd = -1;
-      let match: RegExpExecArray | null;
-      while ((match = boundary.exec(buf)) !== null) lastEnd = match.index + 1;
-      if (lastEnd > 0) {
-        ttsBufferRef.current = buf.slice(lastEnd);
-        enqueueSpeech(buf.slice(0, lastEnd));
-      }
+      const step = speechTurnRef.current.feed(delta);
+      if (!step.fresh && !step.chunk) return;
+      if (step.chunk) enqueueSpeech(step.chunk);
       armSpeechSafety();
     },
     [enqueueSpeech, armSpeechSafety],
   );
 
   // Flush the last partial sentence; if nothing streamed (REST fallback),
-  // speak the final text as one utterance.
+  // speak the final text as one utterance. Repeated finals and late stream
+  // chunks for the same turn are ignored until handleSend resets the turn.
   const finishSpeechStream = useCallback(
     (fullText: string) => {
+      const step = speechTurnRef.current.finish(fullText);
+      if (step.duplicate) return;
       if (speechSafetyTimerRef.current) {
         clearTimeout(speechSafetyTimerRef.current);
         speechSafetyTimerRef.current = null;
       }
-      const streamed = ttsStreamedRef.current;
-      ttsStreamedRef.current = false;
-      const tail = ttsBufferRef.current;
-      ttsBufferRef.current = "";
-      ttsRawStreamRef.current = "";
-      ttsRawSpokenLenRef.current = 0;
-      const cleanFull = sanitizeSpeechText(fullText);
+      let queued = false;
+      if (step.tail.trim()) queued = enqueueSpeech(step.tail);
+      else if (step.fallbackFull !== null && step.fallbackFull.trim()) {
+        queued = enqueueSpeech(step.fallbackFull);
+      }
       // The whole reply is the reference text for the echo guard, not just
-      // the last streamed sentence.
-      if (cleanFull.trim()) setLastSpokenReply(cleanFull);
-      if (tail.trim()) enqueueSpeech(tail);
-      else if (!streamed) enqueueSpeech(cleanFull);
-      // The tail utterance still needs its own stall safety net.
-      armSpeechSafety();
+      // the last streamed sentence (enqueueSpeech records chunks as it goes).
+      if (step.cleanFull.trim()) setLastSpokenReply(step.cleanFull);
+      if (queued || ttsPendingRef.current > 0) {
+        // The tail utterance still needs its own stall safety net.
+        armSpeechSafety();
+      } else {
+        // Nothing was spoken (muted/disabled/silent reply): clear the interim
+        // thinking state right away instead of leaving a stale TTS/voice state.
+        settleSpeech(false);
+      }
     },
-    [enqueueSpeech, armSpeechSafety, setLastSpokenReply],
+    [enqueueSpeech, armSpeechSafety, setLastSpokenReply, settleSpeech],
   );
 
   const speakReply = useCallback(
     (text: string) => {
+      const clean = sanitizeSpeechText(text);
+      // A REST turn is complete in one shot; mark it finalized so no late
+      // stream/final events can queue the same reply a second time.
+      speechTurnRef.current.resetTurn();
+      speechTurnRef.current.suppressUntilNextTurn();
       stopSpeech();
-      enqueueSpeech(text);
+      if (clean.trim()) setLastSpokenReply(clean);
+      if (!enqueueSpeech(clean)) {
+        // speech disabled/muted: make sure "thinking" does not linger.
+        settleSpeech(false);
+      }
     },
-    [stopSpeech, enqueueSpeech],
+    [stopSpeech, enqueueSpeech, setLastSpokenReply, settleSpeech],
   );
 
   const speechRef = useRef({
@@ -411,6 +408,9 @@ export default function App() {
   // utterance queue is already cancelled, so just drop our pending buffer.
   useEffect(() => {
     const onStopped = () => {
+      // Stop/mute/barge-in owns the rest of this turn: ignore its final
+      // transcript so the cancelled reply cannot start speaking again.
+      speechTurnRef.current.suppressUntilNextTurn();
       settleSpeech(true);
     };
     window.addEventListener("jarvis:speech-stopped", onStopped);
@@ -525,18 +525,34 @@ export default function App() {
                 }`,
               );
             processEvent(ev);
+            const activeSpeechTurnId = activeSpeechTurnIdRef.current;
+            const eventTurnId =
+              ev.type === "stream_chunk" || ev.type === "transcript"
+                ? (ev.turn_id ?? "")
+                : "";
+            const supersededSpeechTurn =
+              activeSpeechTurnId !== null &&
+              eventTurnId !== "" &&
+              eventTurnId !== activeSpeechTurnId;
             // Speak as the answer streams: each completed sentence is queued
             // immediately, so voice starts within a second of the first one.
-            if (ev.type === "stream_chunk" && ev.delta) {
+            if (
+              ev.type === "stream_chunk" &&
+              ev.delta &&
+              !supersededSpeechTurn
+            ) {
               speechRef.current.feedSpeechStream(ev.delta);
             }
             if (
               ev.type === "transcript" &&
               ev.role === "assistant" &&
               ev.is_final &&
-              ev.text
+              ev.text &&
+              !supersededSpeechTurn
             ) {
               speechRef.current.finishSpeechStream(ev.text);
+              // Final transcript settles the interim thinking state even when
+              // speech is muted/disabled (finishSpeechStream handles that).
               // A turn just completed: refresh the saved-session list so the
               // Conversations screen reflects the new message count.
               void useAssistantStore.getState().loadConversationSessions();
@@ -692,12 +708,20 @@ export default function App() {
       }
       // Barge-in: stop any ongoing speech before sending.
       speechRef.current.stopSpeech();
+      // A new turn starts a fresh speech-stream/dedupe generation.
+      speechTurnRef.current.resetTurn();
       // A new turn invalidates the previous reply as echo reference.
       setLastSpokenReply("");
       const turnId = crypto.randomUUID();
+      activeSpeechTurnIdRef.current = turnId;
       setCurrentTurnId(turnId);
       setStreamingText("");
       setLiveTranscript(text);
+      // Immediate interim feedback: clear any stale listening/advisory status
+      // and show "thinking" on the same render as the send, before the
+      // backend's state_transition event can arrive.
+      useAssistantStore.getState().setVoiceStatus(null);
+      setVoiceState("thinking", "speech");
       // Echo the user's message locally right away. The sidecar processes
       // WS turns serially, so the backend confirmation (transcript event
       // with turn_id === turnId) can lag behind in-flight turns; the store
@@ -748,6 +772,7 @@ export default function App() {
       // through the same store reducer the WS path uses.
       try {
         if (!sidecarUrl || !authToken) {
+          setVoiceState("off", "speech");
           setLastError({
             code: "sidecar_disconnected",
             message:
@@ -806,8 +831,12 @@ export default function App() {
               e?.type === "transcript" && e?.role === "assistant" && e?.text,
           )?.text as string | undefined;
         if (reply) speakReply(reply);
-        else setIsSpeaking(false);
+        else {
+          setIsSpeaking(false);
+          setVoiceState("off", "speech");
+        }
       } catch (err) {
+        setVoiceState("off", "speech");
         setLastError({
           code: "chat_failed",
           message: `Typed chat failed: ${err}`,
@@ -825,6 +854,7 @@ export default function App() {
       setCurrentTurnId,
       setStreamingText,
       setLiveTranscript,
+      setVoiceState,
       addMessage,
       processEvent,
       setLastError,

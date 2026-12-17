@@ -59,6 +59,9 @@ _AUTO_ALLOW_LEVEL2: dict[str, str] = {
     # browse_to types a URL into the browser window that is already open; it
     # is how a second search replaces the page instead of opening another tab.
     "browse_to": "apps:launch",
+    # Generic browser tab/navigation/scroll/read actions are the same
+    # reversible desktop-input class as typing or pressing keys.
+    "browser_control": "input:control",
     "arrange_window": "window:control",
     "focus_window": "apps:control",
     "set_volume": "system:control",

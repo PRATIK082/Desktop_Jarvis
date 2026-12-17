@@ -49,6 +49,12 @@ from jarvis.orchestration.events import (
     ToolResultEvent,
     TranscriptEvent,
 )
+from jarvis.orchestration.humanize import (
+    format_spoken_datetime,
+    is_confirmation_question,
+    is_confirmation_utterance,
+    strip_model_artifacts,
+)
 from jarvis.orchestration.proposal_recovery import recover_proposal
 from jarvis.policy.engine import PolicyEngine, RiskLevel
 from jarvis.providers.base import LLMProvider
@@ -175,9 +181,30 @@ _JSON_STREAM_HOLD_MAX_CHARS = 4000
 _FENCE_LEN = 3
 
 
+_TOOL_WRAPPER_HINT = re.compile(
+    r"\(\s*['\"]?tool_calls\b|\{\s*['\"]?tool_calls['\"]?\s*[:=]|\btool_calls\s*=",
+    re.IGNORECASE,
+)
+
+
 def _contains_tool_json(text: str) -> bool:
     """True when text contains a raw JSON object shaped like a tool call."""
-    return bool(_PSEUDO_TOOL_JSON.search(text or ""))
+    return bool(_PSEUDO_TOOL_JSON.search(text or "") or _TOOL_WRAPPER_HINT.search(text or ""))
+
+
+def _has_model_artifacts(text: str) -> bool:
+    """True when text carries leaked tool-call wrapper syntax."""
+    if not text:
+        return False
+    if _contains_tool_json(text):
+        return True
+    try:
+        stripped = strip_model_artifacts(text)
+    except Exception:  # noqa: BLE001 - artifact cleanup must never break speech
+        return False
+    normalized_text = re.sub(r"\s+", " ", text).strip()
+    normalized_stripped = re.sub(r"\s+", " ", stripped).strip()
+    return normalized_stripped != normalized_text
 
 
 def _contains_code_fence(text: str) -> bool:
@@ -224,10 +251,12 @@ def _json_prefix_complete(text: str) -> bool:
     return _json_prefix_end(text) > 0
 
 
-def _should_hold_stream_prefix(text: str) -> bool:
+def _should_hold_stream_prefix(text: str) -> bool:  # noqa: PLR0911
     """Hold a streamed opening that may be a JSON tool call or code fence."""
     stripped = text.lstrip()
     if not stripped:
+        return True
+    if _should_hold_artifact_opening(stripped):
         return True
     if stripped.startswith(("```", "~~~")):
         fence = stripped[:3]
@@ -241,14 +270,65 @@ def _should_hold_stream_prefix(text: str) -> bool:
     return False
 
 
+_PAREN_ARTIFACT_START = re.compile(r"\(\s*['\"]?tool_calls\b", re.IGNORECASE)
+
+
+def _paren_prefix_end(text: str) -> int:
+    """Return the index after a balanced parenthesized artifact, else -1."""
+    if not text:
+        return -1
+    depth = 0
+    in_string = False
+    escaped = False
+    quote = ""
+    for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                in_string = False
+            continue
+        if char in "\"'":
+            in_string = True
+            quote = char
+        elif char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0 and index > 0:
+                return index + 1
+    return -1
+
+
+def _should_hold_artifact_opening(text: str) -> bool:
+    """Hold an opening that may be a leaked ``(tool_calls=...)`` wrapper."""
+    stripped = (text or "").lstrip()
+    if not stripped:
+        return True
+    lowered = stripped.lower()
+    marker = "(tool_calls"
+    if marker.startswith(lowered):
+        return True
+    if _PAREN_ARTIFACT_START.match(stripped) and _paren_prefix_end(stripped) < 0:
+        return len(stripped) < _JSON_STREAM_HOLD_MAX_CHARS
+    return False
+
+
 def _next_stream_block(  # noqa: PLR0911, PLR0912 - small stream scanner
     text: str, *, final: bool
 ) -> tuple[int, str] | None:
-    """Find the next fence or potential JSON object in streamed text."""
+    """Find the next fence or potential JSON/artifact block in streamed text."""
     length = len(text)
     for index, char in enumerate(text):
         if text.startswith("```", index) or text.startswith("~~~", index):
             return index, "fence"
+        if char == "(":
+            if _PAREN_ARTIFACT_START.match(text, index):
+                return index, "artifact"
+            if not final and "(tool_calls".startswith(text[index:].lower()):
+                return index, "hold"
         if char not in "{[":
             continue
         if index == length - 1:
@@ -298,6 +378,21 @@ class _StreamingSpeechSanitizer:  # noqa: PLR0912 - incremental block state mach
     def flush(self) -> str:
         return self._drain(final=True)
 
+    @staticmethod
+    def _emit_resolved_block(out: list[str], block: str) -> None:
+        """Emit an ordinary block, or only the inner text of a tool artifact."""
+        if not block:
+            return
+        if not _contains_tool_json(block):
+            out.append(block)
+            return
+        try:
+            extracted = strip_model_artifacts(block).strip()
+        except Exception:  # noqa: BLE001 - cleanup must never break streaming
+            extracted = ""
+        if extracted:
+            out.append(extracted)
+
     def _drain(self, *, final: bool) -> str:  # noqa: PLR0912, PLR0915
         out: list[str] = []
         while True:
@@ -309,15 +404,13 @@ class _StreamingSpeechSanitizer:  # noqa: PLR0912 - incremental block state mach
                     block = self._pending[:end]
                     self._pending = self._pending[end:]
                     self._mode = "text"
-                    if not _contains_tool_json(block):
-                        out.append(block)
+                    self._emit_resolved_block(out, block)
                     continue
                 if final or len(self._pending) >= self._max_hold:
                     block = self._pending
                     self._pending = ""
                     self._mode = "text"
-                    if not _contains_tool_json(block):
-                        out.append(block)
+                    self._emit_resolved_block(out, block)
                     continue
                 break
             if self._mode == "json":
@@ -326,15 +419,28 @@ class _StreamingSpeechSanitizer:  # noqa: PLR0912 - incremental block state mach
                     block = self._pending[:end]
                     self._pending = self._pending[end:]
                     self._mode = "text"
-                    if not _contains_tool_json(block):
-                        out.append(block)
+                    self._emit_resolved_block(out, block)
                     continue
                 if final or len(self._pending) >= self._max_hold:
                     block = self._pending
                     self._pending = ""
                     self._mode = "text"
-                    if not _contains_tool_json(block):
-                        out.append(block)
+                    self._emit_resolved_block(out, block)
+                    continue
+                break
+            if self._mode == "artifact":
+                end = _paren_prefix_end(self._pending)
+                if end > 0:
+                    block = self._pending[:end]
+                    self._pending = self._pending[end:]
+                    self._mode = "text"
+                    self._emit_resolved_block(out, block)
+                    continue
+                if final or len(self._pending) >= self._max_hold:
+                    block = self._pending
+                    self._pending = ""
+                    self._mode = "text"
+                    self._emit_resolved_block(out, block)
                     continue
                 break
             if not self._pending:
@@ -356,6 +462,9 @@ class _StreamingSpeechSanitizer:  # noqa: PLR0912 - incremental block state mach
             if kind == "fence":
                 self._fence_char = self._pending[0]
                 self._mode = "fence"
+                continue
+            if kind == "artifact":
+                self._mode = "artifact"
                 continue
             self._mode = "json"
         return "".join(out)
@@ -410,7 +519,16 @@ def clean_spoken_text(text: str) -> str:  # noqa: PLR0911, PLR0912 - early exits
     Returns an empty string when nothing legitimate survives, so the caller
     can fall back to a real streamed answer instead of showing scratchpad.
     """
-    cleaned = (text or "").strip()
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    # Models leak Python-repr style tool wrappers such as
+    # ``(tool_calls=[],"text":"...")`` and ``{'tool_calls': [], 'text': '...'}``.
+    # Extract any inner natural sentence first; never speak wrapper syntax.
+    try:
+        cleaned = strip_model_artifacts(raw).strip()
+    except Exception:  # noqa: BLE001 - artifact cleanup must never break speech
+        cleaned = raw
     if not cleaned:
         return ""
     if _contains_tool_json(cleaned):
@@ -462,6 +580,12 @@ def clean_spoken_text(text: str) -> str:  # noqa: PLR0911, PLR0912 - early exits
             lambda match: fences[int(match.group(1))],
             result,
         )
+    try:
+        result = strip_model_artifacts(result).strip()
+    except Exception:  # noqa: BLE001 - artifact cleanup must never break speech
+        result = result.strip()
+    if _TOOL_WRAPPER_HINT.search(result) or _contains_tool_json(result):
+        return ""
     if result.strip(" .!\"'").lower() in _BARE_VERDICTS:
         return ""
     return result
@@ -549,6 +673,7 @@ _OPENING_TOOL_IDS = frozenset(
         "launch_app",
         "open_url",
         "browse_to",
+        "browser_control",
         "open_web_browser",
         "open_in_editor",
         "open_folder",
@@ -561,6 +686,15 @@ def _summarize_tool_result(result: ToolResult) -> str:  # noqa: PLR0911, PLR0912
     """Build a useful spoken sentence from a structured tool result."""
     data = result.result if isinstance(result.result, dict) else {}
     if not data:
+        return ""
+    if result.tool_id == "get_current_datetime":
+        raw = str(data.get("local_iso") or data.get("utc_iso") or "").strip()
+        if raw:
+            try:
+                datetime.fromisoformat(raw)
+            except ValueError:
+                return ""
+            return format_spoken_datetime(raw)
         return ""
     raw_items = data.get("items")
     if not isinstance(raw_items, list):
@@ -805,6 +939,63 @@ _PC_CONTROL_REQUEST = re.compile(
     r")"
 )
 
+# Office and browser requests need the tool catalog too, even when the verb is
+# not one of the generic open/launch/close verbs. These patterns require both
+# an imperative action verb and an explicit office/browser object so ordinary
+# conversation stays chat; clarification questions are rejected separately.
+_ACTION_REQUEST_LEAD = (
+    r"^(?:(?:now|first|just|then|okay|ok|please|hey jarvis[, ]+)\s+)*"
+    r"(?:(?:can|could|would|will)\s+you\s+|go\s+ahead\s+and\s+"
+    r"|i\s+(?:want|need|would\s+like)\s+(?:you\s+)?to\s+)?"
+)
+_OFFICE_ACTION_WORDS = (
+    r"add|create|insert|make|format|clear|delete|remove|list|show|read|write|"
+    r"type|put|append|update|rename|fill|sort|select|choose|activate|switch|"
+    r"open|close|save|move|copy|merge|freeze|resize|apply|set|edit|find|search"
+)
+_OFFICE_CONTEXT_WORDS = (
+    r"excel|workbooks?|worksheets?|sheets?|spreadsheets?|ranges?|cells?|rows?|"
+    r"columns?|charts?|word\s+documents?|in\s+word"
+)
+_CELL_RANGE_PATTERN = r"[A-Za-z]{1,2}\d{1,3}:[A-Za-z]{1,2}\d{1,3}"
+_OFFICE_ACTION_REQUEST = re.compile(
+    rf"{_ACTION_REQUEST_LEAD}(?:{_OFFICE_ACTION_WORDS})\b[^.]{{0,80}}"
+    rf"\b(?:{_OFFICE_CONTEXT_WORDS})\b"
+    rf"|{_ACTION_REQUEST_LEAD}(?:format|clear|delete|remove|select|choose|activate|"
+    rf"write|put|set|read)\b[^.]{{0,40}}\b{_CELL_RANGE_PATTERN}\b",
+    re.IGNORECASE,
+)
+_BROWSER_ACTION_WORDS = (
+    r"read|open|close|switch|click|scroll|reload|refresh|go|navigate|browse|"
+    r"visit|search|find|list|select|choose|focus|reopen|follow|next|previous|"
+    r"prev|show"
+)
+_BROWSER_CONTEXT_WORDS = (
+    r"webpages?|web\s+pages?|pages?|browser|tabs?|links?|websites?|sites?|urls?|web"
+)
+_BROWSER_ACTION_REQUEST = re.compile(
+    rf"{_ACTION_REQUEST_LEAD}(?:{_BROWSER_ACTION_WORDS})\b[^.]{{0,80}}"
+    rf"\b(?:{_BROWSER_CONTEXT_WORDS})\b"
+    rf"|{_ACTION_REQUEST_LEAD}(?:next|previous|prev)\s+tab\b"
+    rf"|{_ACTION_REQUEST_LEAD}(?:reload|refresh)(?:\s+(?:the\s+)?(?:page|tab|browser))?\b"
+    rf"|{_ACTION_REQUEST_LEAD}(?:go\s+)?(?:back|forward)(?:\s+(?:one\s+)?(?:page|tab))?$",
+    re.IGNORECASE,
+)
+_CLARIFICATION_QUESTION_LEAD = re.compile(
+    r"^(?:what|how|why|when|where|who|which|is|are|do|does|did|"
+    r"(?:can|could|should|may|would)\s+(?:i|we)|explain|tell\s+me\s+about)\b",
+    re.IGNORECASE,
+)
+
+
+def _is_office_or_browser_action_request(text: str) -> bool:
+    """True for imperative office/browser actions, not clarifying questions."""
+    if _QUESTION_LEAD.match(text) or _CLARIFICATION_QUESTION_LEAD.match(text):
+        return False
+    return bool(
+        _OFFICE_ACTION_REQUEST.search(text) or _BROWSER_ACTION_REQUEST.search(text)
+    )
+
 
 # ── deterministic intent dispatch --------------------------------------------
 # High-frequency, unambiguous spoken requests are answered directly instead of
@@ -933,8 +1124,55 @@ _TOOL_GROUP_HINTS: dict[str, tuple[str, ...]] = {
     "documents": ("document", "pdf", "docx", "spreadsheet", "compare", "resume"),
     "vision": ("screenshot", "what do you see", "read the screen", "on my screen"),
     "system": ("volume", "sound", "brightness", "battery", "lock", "sleep", "shut down"),
-    "office": ("excel", "word", "sheet", "chart", "powerpoint", "workbook"),
-    "web": ("search", "browser", "website", "url", "news", "internet"),
+    "office": (
+        "excel",
+        "word",
+        "sheet",
+        "sheets",
+        "worksheet",
+        "worksheets",
+        "chart",
+        "charts",
+        "powerpoint",
+        "workbook",
+        "workbooks",
+        "spreadsheet",
+        "spreadsheets",
+        "range",
+        "ranges",
+        "cell",
+        "cells",
+        "row",
+        "rows",
+        "column",
+        "columns",
+    ),
+    "web": (
+        "search",
+        "browser",
+        "website",
+        "webpage",
+        "webpages",
+        "web page",
+        "web pages",
+        "url",
+        "news",
+        "internet",
+        "tab",
+        "tabs",
+        "scroll",
+        "reload",
+        "refresh",
+        "back",
+        "forward",
+        "link",
+        "page",
+        "youtube",
+        "video",
+        "social",
+        "play",
+        "web",
+    ),
 }
 # Desktop-control requests also advertise the key generic desktop tools even
 # when their group is not named in the sentence; act is always offered.
@@ -961,6 +1199,7 @@ _KEY_DESKTOP_TOOL_IDS = frozenset(
         "launch_app",
         "open_url",
         "browse_to",
+        "browser_control",
         "open_web_browser",
         "web_search",
         "focus_window",
@@ -1011,6 +1250,12 @@ _TOOL_CALL_JSON_GUIDANCE = (
     '"text":""}; '
     '{"tool_calls":[{"tool_id":"open_url","arguments":{"url":'
     '"https://www.google.com/search?q=weather"}}],"text":""}; '
+    '{"tool_calls":[{"tool_id":"browser_control","arguments":'
+    '{"action":"read_page"}}],"text":""}; '
+    '{"tool_calls":[{"tool_id":"browser_control","arguments":'
+    '{"action":"scroll","direction":"down","amount":3}}],"text":""}; '
+    '{"tool_calls":[{"tool_id":"browser_control","arguments":'
+    '{"action":"select_tab","query":"2"}}],"text":""}; '
     '{"tool_calls":[{"tool_id":"get_top_news","arguments":{"query":"India","limit":10}}],'
     '"text":""}. '
     "Desktop commands: open Excel, Word, VS Code, any installed app, a folder, "
@@ -1022,6 +1267,10 @@ _TOOL_CALL_JSON_GUIDANCE = (
     "https://www.google.com/search?q=<query>, Bing "
     "https://www.bing.com/search?q=<query>, YouTube "
     "https://www.youtube.com/results?search_query=<query>). "
+    "For browser interaction use browser_control with actions new_tab, "
+    "close_tab, next_tab, prev_tab, reopen_tab, back, forward, reload, "
+    "scroll, click_link, read_page, select_tab, search, open_url; keep "
+    "browse_to or open_url for opening a URL or website directly. "
     "For VS Code or another editor use editor_control with actions open_file, "
     "quick_open, find_text, switch_tab, save, new_file, close_tab, run_command "
     '(for example {"tool_calls":[{"tool_id":"editor_control","arguments":'
@@ -1030,6 +1279,93 @@ _TOOL_CALL_JSON_GUIDANCE = (
     "press ctrl+p, type the file path, press enter; press ctrl+f for find_text; "
     "press ctrl+tab to switch tabs."
 )
+
+# Natural, human-like conversational guidance shared by the system prompt and
+# the per-turn tool catalog message. Benign desktop actions execute directly;
+# only safety-gate/policy approval flows ask the user to confirm.
+_NATURAL_CONVERSATION_RULES = (
+    "Natural conversation rules: reply like a helpful human - concise, "
+    "warm, conversational, and in plain spoken language (one to three "
+    "sentences unless more detail is requested). Never sound robotic, never "
+    "repeat the user's request back verbatim, and never loop the same "
+    "sentence. For benign desktop, office (Excel/Word), browser, file, app, "
+    "volume or brightness actions, execute the tool directly instead of "
+    "asking 'Please confirm', 'Please confirm if this is correct', 'Would you "
+    "like me to', 'Shall I' or 'Do you want me to'. Only safety-gate or "
+    "policy approval flows may ask for confirmation. When the user says yes, "
+    "yeah, go ahead, do it, correct, confirmed, sure, proceed or similar to "
+    "your confirmation question, immediately perform the action instead of "
+    "asking again. Never write tool_calls, (tool_calls=...), "
+    "({'tool_calls': ...}) or any raw JSON/tool wrapper in the spoken reply."
+)
+
+_CONFIRMATION_EXECUTE_INSTRUCTION = (
+    "The user just confirmed your previous question. Do NOT ask for "
+    "confirmation again and never repeat 'Please confirm if this is "
+    "correct' or 'Would you like me to'. Execute the action the user asked "
+    "for now by emitting the tool call in this turn, then report the result "
+    "in one short natural sentence."
+)
+
+_CONFIRMATION_RETRY_INSTRUCTION = (
+    "The user already confirmed. Do not ask for confirmation again. Call the "
+    "tool that performs the action right now."
+)
+
+# Spoken only when a model keeps re-asking for confirmation after the user has
+# already said yes and still refuses to call the tool: honest, and not a loop.
+_CONFIRMATION_LOOP_FALLBACK = (
+    "I wasn't able to run that action yet. Please try again."
+)
+
+# Openings that could turn into a confirmation question while streaming during
+# a confirmation follow-up. Held only until the sentence ends so a repeated
+# question is never spoken token by token; ordinary answers stream immediately.
+_CONFIRMATION_HOLD_OPENERS: tuple[str, ...] = (
+    "please confirm",
+    "please verify",
+    "please approve",
+    "confirm if",
+    "confirm that",
+    "confirm?",
+    "would you like me to",
+    "do you want me to",
+    "want me to",
+    "shall i",
+    "should i",
+    "shall we",
+    "should we",
+    "is this correct",
+    "is that correct",
+    "is it correct",
+    "can i proceed",
+    "may i proceed",
+    "let me know if you want",
+    "kya main",
+    "thik hai",
+    "theek hai",
+    "sahi hai",
+)
+_CONFIRMATION_HOLD_MAX_CHARS = 160
+
+
+def _is_confirmation_candidate_text(text: str) -> bool:
+    """True while streamed text is (or may still become) a confirmation ask."""
+    low = re.sub(r"\s+", " ", text).strip().lower()
+    if not low:
+        return True
+    if is_confirmation_question(low):
+        return True
+    for opener in _CONFIRMATION_HOLD_OPENERS:
+        if opener.startswith(low):
+            return True
+        if (
+            low.startswith(opener)
+            and len(low) < _CONFIRMATION_HOLD_MAX_CHARS
+            and not _SENTENCE_END.search(text)
+        ):
+            return True
+    return False
 
 # Prior turns replayed into the model's context so follow-ups keep working.
 _HISTORY_MESSAGES = 8
@@ -1550,10 +1886,96 @@ _CLICK_FILLER = re.compile(r"^(?:on|the|a|an|that|this|it|please|now)\b[\s,]*", 
 _CLICK_BARE_TARGETS = frozenset({"all", "everything", "none", "it", "that", "this"})
 _MAX_CLICK_TARGET = 40
 
+_SELECTION_VERB = r"(?:select|choose|activate)"
+_SELECTION_PHRASE_RE = re.compile(
+    rf"\b{_SELECTION_VERB}\b[^.]{{0,40}}"
+    r"\b(?:sheets?|worksheets?|workbooks?|tabs?)\b",
+    re.IGNORECASE,
+)
+_SELECT_SHEET_RE = re.compile(
+    r"\b(?:select|choose|activate)\s+(?:the\s+)?(?:sheet|worksheet)\s+"
+    r"(?P<target>[^.;!?]+?)\s*$",
+    re.IGNORECASE,
+)
+_SELECT_WORKBOOK_RE = re.compile(
+    r"\b(?:select|choose|activate)\s+(?:the\s+)?workbook\s+"
+    r"(?P<target>[^.;!?]+?)\s*$",
+    re.IGNORECASE,
+)
+_SELECT_TAB_RE = re.compile(
+    r"\b(?:select|choose|activate)\s+(?:the\s+)?tab\s+"
+    r"(?P<target>[^.;!?]+?)\s*$",
+    re.IGNORECASE,
+)
+_SELECT_ORDINAL_TAB_RE = re.compile(
+    r"\b(?:select|choose|activate)\s+(?:the\s+)?"
+    r"(?P<ordinal>first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th"
+    r"|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th)\s+tab\b",
+    re.IGNORECASE,
+)
+_SELECTION_TARGET_TRAILER = re.compile(
+    r"\s+(?:in|from|on|inside)\s+(?:the\s+)?"
+    r"(?:excel|workbook|workbooks?|browser|chrome|edge|firefox|window)\b.*$",
+    re.IGNORECASE,
+)
 
-def _click_intent(text: str) -> DirectIntent | None:  # noqa: PLR0911
+
+def _clean_selection_target(raw: str) -> str:
+    target = raw.strip(" .,;:'\"-")
+    target = re.sub(r"^(?:named|called|the)\s+", "", target, flags=re.IGNORECASE)
+    target = _SELECTION_TARGET_TRAILER.sub("", target)
+    target = re.sub(r"\s+please$", "", target, flags=re.IGNORECASE)
+    target = re.sub(r"^(?:number|no\.?)\s*", "", target, flags=re.IGNORECASE)
+    return target.strip(" .,;:'\"-")
+
+
+def _selection_intent(user_input: str, text: str) -> DirectIntent | None:  # noqa: PLR0911
+    """Route select sheet/workbook/tab to office/browser tools, not clicks."""
+    if _EDITOR_NAME_RE.search(user_input or text):
+        return None
+    if not _SELECTION_PHRASE_RE.search(text):
+        return None
+    source = user_input or text
+    ordinal_tab = _SELECT_ORDINAL_TAB_RE.search(source)
+    if ordinal_tab:
+        index = _ORDINAL_VALUES.get(ordinal_tab.group("ordinal").lower())
+        if index is not None:
+            return DirectIntent(
+                "browser_control", {"action": "select_tab", "query": str(index)}
+            )
+    tab = _SELECT_TAB_RE.search(source)
+    if tab:
+        target = _clean_selection_target(tab.group("target"))
+        if target:
+            return DirectIntent(
+                "browser_control", {"action": "select_tab", "query": target}
+            )
+    workbook = _SELECT_WORKBOOK_RE.search(source)
+    if workbook:
+        target = _clean_selection_target(workbook.group("target"))
+        if target:
+            return DirectIntent(
+                "office_document",
+                {"app": "excel", "action": "select_workbook", "name": target},
+            )
+    sheet = _SELECT_SHEET_RE.search(source)
+    if sheet:
+        target = _clean_selection_target(sheet.group("target"))
+        if target:
+            return DirectIntent(
+                "office_document",
+                {"app": "excel", "action": "select_sheet", "sheet": target},
+            )
+    return None
+
+
+def _click_intent(text: str) -> DirectIntent | None:  # noqa: PLR0911, PLR0912
     """Click the item the user points at instead of running a fresh search."""
     if _QUESTION_LEAD.match(text):
+        return None
+    if _SELECTION_PHRASE_RE.search(text):
+        # Sheet/workbook/tab selection belongs to office/browser control,
+        # never to a generic UI click target.
         return None
     if _OTHER_SCREEN.search(text) or _ORDINAL_SCREEN.search(text):
         # A monitor phrase belongs to arrange_window, not to a page item.
@@ -1704,6 +2126,9 @@ def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
     window_intent = _window_intent(text)
     if window_intent:
         return window_intent
+    selection_intent = _selection_intent(user_input, text)
+    if selection_intent:
+        return selection_intent
     click_intent = _click_intent(text)
     if click_intent:
         return click_intent
@@ -1791,12 +2216,14 @@ def format_direct_result(  # noqa: PLR0911, PLR0912
 
     data = result.result or {}
     if intent.tool_id == "get_current_datetime":
-        raw = str(data.get("local_iso", ""))
+        raw = str(data.get("local_iso") or data.get("utc_iso") or "").strip()
+        if not raw:
+            return "I could not read the clock just now."
         try:
-            local = datetime.fromisoformat(raw)
+            datetime.fromisoformat(raw)
         except ValueError:
             return "I could not read the clock just now."
-        return f"It is {local:%A} {local.day} {local:%B %Y}, {local:%H:%M}."
+        return format_spoken_datetime(raw)
     if intent.tool_id == "get_network_status":
         if data.get("connected"):
             ssid = str(data.get("ssid") or "your network")
@@ -1868,6 +2295,7 @@ def format_direct_result(  # noqa: PLR0911, PLR0912
         "run_coding_agent",
         "open_url",
         "browse_to",
+        "browser_control",
         "click_element",
         "list_elements",
     ):
@@ -1901,6 +2329,40 @@ def _recent_history(conversation_id: str) -> list[dict[str, Any]]:
     return history
 
 
+def _last_assistant_message(history: list[dict[str, Any]]) -> str:
+    for message in reversed(history):
+        if message.get("role") == "assistant":
+            content = message.get("content")
+            return content if isinstance(content, str) else ""
+    return ""
+
+
+def _previous_request_for_confirmation(history: list[dict[str, Any]]) -> str:
+    """The user request that preceded the assistant's confirmation question."""
+    last_assistant_index = -1
+    for index in range(len(history) - 1, -1, -1):
+        if history[index].get("role") == "assistant":
+            last_assistant_index = index
+            break
+    for index in range(last_assistant_index - 1, -1, -1):
+        if history[index].get("role") == "user":
+            content = history[index].get("content")
+            return content if isinstance(content, str) else ""
+    return ""
+
+
+def _is_confirmation_followup(user_input: str, history: list[dict[str, Any]]) -> bool:
+    """True when the user is confirming a question the assistant just asked.
+
+    A bare "yes" is only treated as confirmation when the previous assistant
+    message actually asked for confirmation, so ordinary yes/no answers to
+    factual questions keep their normal flow.
+    """
+    if not is_confirmation_utterance(user_input):
+        return False
+    return is_confirmation_question(_last_assistant_message(history))
+
+
 @dataclass
 class ApprovalDecision:
     request_id: str
@@ -1922,7 +2384,9 @@ class TurnRecord:
     completed_at: str | None = None
 
 
-def _relevant_tools(tools: list[ToolDefinition], user_input: str) -> list[ToolDefinition]:
+def _relevant_tools(  # noqa: PLR0912, PLR0915 - explicit catalog selection
+    tools: list[ToolDefinition], user_input: str
+) -> list[ToolDefinition]:
     """Tools worth advertising for this sentence, core families first.
 
     `act` is always advertised, and desktop-control wording additionally pulls
@@ -1940,6 +2404,17 @@ def _relevant_tools(tools: list[ToolDefinition], user_input: str) -> list[ToolDe
     for group, hints in _TOOL_GROUP_HINTS.items():
         if any(_hint_matches(hint) for hint in hints):
             groups.add(group)
+    essential_ids: set[str] = set()
+    if "office" in groups:
+        essential_ids.add("office_document")
+    if "web" in groups:
+        essential_ids.update({"browser_control", "browse_to", "open_application"})
+    if "apps" in groups:
+        essential_ids.update({"open_application", "launch_app"})
+    if editor_request:
+        essential_ids.update({"editor_control", "open_application"})
+    if control_request:
+        essential_ids.update(_KEY_DESKTOP_TOOL_IDS)
     chosen = [tool for tool in tools if tool.group in groups]
     chosen_ids = {tool.id for tool in chosen}
     if control_request or editor_request:
@@ -1947,6 +2422,10 @@ def _relevant_tools(tools: list[ToolDefinition], user_input: str) -> list[ToolDe
             if tool.id in _KEY_DESKTOP_TOOL_IDS and tool.id not in chosen_ids:
                 chosen.append(tool)
                 chosen_ids.add(tool.id)
+    for tool in tools:
+        if tool.id in essential_ids and tool.id not in chosen_ids:
+            chosen.append(tool)
+            chosen_ids.add(tool.id)
     if "act" not in chosen_ids:
         for tool in tools:
             if tool.id == "act":
@@ -1960,12 +2439,14 @@ def _relevant_tools(tools: list[ToolDefinition], user_input: str) -> list[ToolDe
             # come first so they survive the cap ahead of unrelated core tools.
             if tool.id == "act":
                 rank = 0
-            elif tool.id in _KEY_DESKTOP_TOOL_IDS:
+            elif tool.id in _KEY_DESKTOP_TOOL_IDS or tool.id in essential_ids:
                 rank = 1
             elif tool.group == "core":
                 rank = 2
             else:
                 rank = 3
+        elif tool.id in essential_ids:
+            rank = 0
         elif tool.group == "core":
             rank = 0
         elif tool.id == "act":
@@ -1976,6 +2457,22 @@ def _relevant_tools(tools: list[ToolDefinition], user_input: str) -> list[ToolDe
 
     chosen.sort(key=_sort_key)
     capped = chosen[:_MAX_CATALOG_TOOLS]
+    for essential_id in sorted(essential_ids):
+        if essential_id not in chosen_ids or any(tool.id == essential_id for tool in capped):
+            continue
+        essential_tool = next(tool for tool in chosen if tool.id == essential_id)
+        replace_at = next(
+            (
+                index
+                for index in range(len(capped) - 1, -1, -1)
+                if capped[index].id not in essential_ids and capped[index].id != "act"
+            ),
+            None,
+        )
+        if replace_at is not None:
+            capped[replace_at] = essential_tool
+        elif not capped:
+            capped = [essential_tool]
     if "act" in chosen_ids and not any(tool.id == "act" for tool in capped):
         act_tool = next(tool for tool in chosen if tool.id == "act")
         if capped:
@@ -2104,7 +2601,15 @@ class Orchestrator:
                 return
 
             # ── Step 2: classify request ----------------------------------
+            conversation_history = _recent_history(conversation_id)
+            confirmation_followup = _is_confirmation_followup(
+                user_input, conversation_history
+            )
             category = self._classify(user_input)
+            if confirmation_followup and category == CATEGORY_CONVERSATION:
+                # "yes / go ahead / do it" after a confirmation question must
+                # enter the tool loop so the action actually runs.
+                category = CATEGORY_LOCAL_ACTION
             turn.category = category
 
             if category == CATEGORY_UNSUPPORTED:
@@ -2134,6 +2639,7 @@ class Orchestrator:
                     conversation_id=conversation_id,
                     turn=turn,
                     model=model,
+                    confirmation_followup=confirmation_followup,
                 ):
                     yield event
                 final_response = turn.final_response
@@ -2141,9 +2647,9 @@ class Orchestrator:
                 turn.final_response = direct_response
                 final_response = direct_response
 
-            # Never let raw tool-call JSON reach the transcript. Ordinary code
-            # fences in a conversational answer are preserved.
-            if _contains_tool_json(final_response):
+            # Never let raw tool-call JSON or model wrapper artifacts reach
+            # the transcript. Ordinary code fences are preserved.
+            if _contains_tool_json(final_response) or _has_model_artifacts(final_response):
                 sanitized_final = clean_spoken_text(final_response)
                 final_response = sanitized_final or _FALLBACK_APOLOGY
                 turn.final_response = final_response
@@ -2610,6 +3116,8 @@ class Orchestrator:
             return CATEGORY_LOCAL_ACTION
         if _DOCUMENT_REQUEST.search(text):
             return CATEGORY_DOCUMENT
+        if _is_office_or_browser_action_request(text):
+            return CATEGORY_LOCAL_ACTION
         if _ACTION_VERB_REQUEST.search(text):
             return CATEGORY_LOCAL_ACTION
         if _PC_CONTROL_REQUEST.search(text):
@@ -2654,7 +3162,7 @@ class Orchestrator:
 
     # ── core loop ----------------------------------------------------------
 
-    async def _run_loop(
+    async def _run_loop(  # noqa: PLR0912 - explicit turn loop
         self,
         user_input: str,
         category: str,
@@ -2663,15 +3171,31 @@ class Orchestrator:
         conversation_id: str,
         turn: TurnRecord,
         model: str | None = None,
+        *,
+        confirmation_followup: bool | None = None,
     ) -> AsyncIterator[AssistantEvent]:
         """Steps 4-10: at most `max_tool_iterations` tool rounds, then final answer.
 
         Yields events as they are produced (streaming) and always finishes with
         a non-empty ``turn.final_response`` when the model is reachable.
         """
+        history = _recent_history(conversation_id)
+        if confirmation_followup is None:
+            confirmation_followup = _is_confirmation_followup(user_input, history)
+        previous_request = (
+            _previous_request_for_confirmation(history) if confirmation_followup else ""
+        )
+        system_prompt = self._system_prompt(category, context)
+        if confirmation_followup:
+            instruction = _CONFIRMATION_EXECUTE_INSTRUCTION
+            if previous_request:
+                instruction += (
+                    f' The action the user already asked for is: "{previous_request[:300]}".'
+                )
+            system_prompt = f"{system_prompt}\n{instruction}"
         messages: list[dict[str, Any]] = [
-            {"role": "system", "content": self._system_prompt(category, context)},
-            *_recent_history(conversation_id),
+            {"role": "system", "content": system_prompt},
+            *history,
             {"role": "user", "content": user_input},
         ]
         turn.final_response = ""
@@ -2701,10 +3225,13 @@ class Orchestrator:
         )
 
         if category in tool_categories:
+            catalog_query = (
+                f"{previous_request} {user_input}" if previous_request else user_input
+            )
             catalog = "\n".join(
                 f"- {tool.id}: {tool.description} "
                 f"args={json.dumps(tool.input_schema.get('properties', {}))}"
-                for tool in _relevant_tools(self.registry.list_tools(), user_input)
+                for tool in _relevant_tools(self.registry.list_tools(), catalog_query)
             )
             messages.append(
                 {
@@ -2724,7 +3251,11 @@ class Orchestrator:
                         "user and never self-confirm. "
                         "Prefer the concrete tool that does the job: launch_app or "
                         "open_application to start anything installed, open_url or "
-                        "browse_to for websites, arrange_window or focus_window to "
+                        "browse_to for websites, browser_control for browser "
+                        "interaction (read_page, new_tab, close_tab, next_tab, "
+                        "prev_tab, reopen_tab, select_tab, scroll, click_link, "
+                        "search, back, forward, reload, open_url), "
+                        "arrange_window or focus_window to "
                         "move or snap a window, type_text, press_keys, click_at or "
                         "click_element to drive an app, office_document to change an "
                         "Excel or Word file, read_document/compare_documents for "
@@ -2744,7 +3275,10 @@ class Orchestrator:
                         "so plainly; failed = did not happen; ask = nothing done yet; "
                         "started = under way, do not claim completion. "
                         "Propose at most one tool call. If no tool is needed, answer "
-                        "the user directly in plain text. " + _TOOL_CALL_JSON_GUIDANCE
+                        "the user directly in plain text. "
+                        + _TOOL_CALL_JSON_GUIDANCE
+                        + " "
+                        + _NATURAL_CONVERSATION_RULES
                     ),
                 }
             )
@@ -2762,6 +3296,7 @@ class Orchestrator:
                 turn=turn,
                 events=events,
                 model=resolved_model,
+                confirmation_followup=confirmation_followup,
             )
             for event in events:
                 yield event
@@ -2785,18 +3320,19 @@ class Orchestrator:
             request_id,
             turn_id=request_id,
             model=resolved_model,
+            reject_confirmation_question=confirmation_followup,
         ):
             if isinstance(event, StreamChunkEvent):
                 chunks.append(event.delta)
             yield event
         raw_answer = "".join(chunks)
-        if _contains_tool_json(raw_answer):
+        if _contains_tool_json(raw_answer) or _has_model_artifacts(raw_answer):
             sanitized_answer = clean_spoken_text(raw_answer)
             turn.final_response = sanitized_answer or (_FALLBACK_APOLOGY if raw_answer else "")
         else:
             turn.final_response = raw_answer
 
-    async def _handle_tool_category(  # noqa: PLR0911, PLR0912, PLR0915 - explicit pipeline
+    async def _handle_tool_category(  # noqa: PLR0911, PLR0912, PLR0913, PLR0915 - explicit pipeline
         self,
         messages: list[dict[str, Any]],
         category: str,
@@ -2806,6 +3342,8 @@ class Orchestrator:
         turn: TurnRecord,
         events: list[AssistantEvent],
         model: str | None = None,
+        *,
+        confirmation_followup: bool = False,
     ) -> tuple[bool, str]:
         """Handle one tool-proposal iteration (Steps 4-9).
 
@@ -2832,6 +3370,15 @@ class Orchestrator:
             # or a bare verdict echo, so clean it and, when nothing usable
             # survives, return empty so the caller streams a real answer.
             final_response = clean_spoken_text(str(proposal.get("text", "")))
+            if confirmation_followup and (
+                not final_response or is_confirmation_question(final_response)
+            ):
+                # The user already said yes; a repeated confirmation question
+                # must not be spoken. Push the model to emit the tool call.
+                messages.append(
+                    {"role": "user", "content": _CONFIRMATION_RETRY_INSTRUCTION}
+                )
+                return False, ""
             if not final_response:
                 return True, ""
             events.append(
@@ -3254,10 +3801,18 @@ class Orchestrator:
             "names from the user's request or the saved user data above and use "
             "generic tools (for example launch_app for programs, open_url or "
             "web_search for the web, and press_keys or act for shortcuts). "
+            "For browser interaction use browser_control: read_page to read "
+            "the visible page, new_tab, close_tab, next_tab, prev_tab, "
+            "reopen_tab and select_tab for tabs, scroll, click_link, search, "
+            "back, forward, reload and open_url; use browse_to or open_url to "
+            "open a URL or website directly. "
             "Prefer concrete tools or 'act' over asking: supply a common URL or "
             "well-known URL from your own knowledge when the request clearly "
             "names one (for example Gmail is https://mail.google.com); "
-            "otherwise ask the user instead of guessing. " + _TOOL_CALL_JSON_GUIDANCE
+            "otherwise ask the user instead of guessing. "
+            + _TOOL_CALL_JSON_GUIDANCE
+            + " "
+            + _NATURAL_CONVERSATION_RULES
         )
         return (
             "You are JARVIS, a privacy-first local desktop assistant and "
@@ -3596,6 +4151,8 @@ class Orchestrator:
         request_id: str,
         turn_id: str | None = None,
         model: str | None = None,
+        *,
+        reject_confirmation_question: bool = False,
     ) -> AsyncIterator[StreamChunkEvent | AssistantErrorEvent]:
         """Step 10 (conversational branch): stream the assistant answer.
 
@@ -3606,6 +4163,7 @@ class Orchestrator:
         warm = await self._model_is_loaded(model)
         started = time.monotonic()
         first_token = True
+        confirmation_rejected = False
         # Hold the opening sentence so leaked planning text is never spoken.
         # The moment a real sentence completes, release it and stream the rest
         # through an incremental sanitizer so normal prose streams immediately
@@ -3661,6 +4219,16 @@ class Orchestrator:
                             details={"chars": len(emitted)},
                         )
                         break
+                    if reject_confirmation_question and is_confirmation_question(emitted):
+                        log_event(
+                            "jarvis.orchestration.orchestrator",
+                            "confirmation_loop_suppressed",
+                            level="warning",
+                            details={"chars": len(emitted)},
+                        )
+                        confirmation_rejected = True
+                        emitted = ""
+                        break
                     yielded += 1
                     yield StreamChunkEvent(delta=safe_delta, turn_id=turn_id)
                     continue
@@ -3669,10 +4237,21 @@ class Orchestrator:
                     continue
                 if _should_hold_stream_prefix(held):
                     continue
+                if reject_confirmation_question and _is_confirmation_candidate_text(held):
+                    continue
                 cleaned = clean_spoken_text(held)
                 held = ""
                 if not cleaned:
                     # Everything held so far was scratchpad; keep holding.
+                    continue
+                if reject_confirmation_question and is_confirmation_question(cleaned):
+                    log_event(
+                        "jarvis.orchestration.orchestrator",
+                        "confirmation_loop_suppressed",
+                        level="warning",
+                        details={"chars": len(cleaned)},
+                    )
+                    confirmation_rejected = True
                     continue
                 released = True
                 emitted += cleaned
@@ -3686,6 +4265,16 @@ class Orchestrator:
                     yield StreamChunkEvent(delta=trailing, turn_id=turn_id)
             if held:
                 cleaned = clean_spoken_text(held)
+                if reject_confirmation_question and is_confirmation_question(cleaned or held):
+                    log_event(
+                        "jarvis.orchestration.orchestrator",
+                        "confirmation_loop_suppressed",
+                        level="warning",
+                        details={"chars": len(held)},
+                    )
+                    confirmation_rejected = True
+                    held = ""
+                    cleaned = ""
                 if cleaned:
                     released = True
                     emitted += cleaned
@@ -3695,6 +4284,7 @@ class Orchestrator:
                     not _is_repetition_loop(held)
                     and not _contains_tool_json(held)
                     and not _contains_code_fence(held)
+                    and held
                 ):
                     # The guard may only ever trim scratchpad, never swallow a
                     # whole answer: the user asked a question and the model
@@ -3707,6 +4297,17 @@ class Orchestrator:
                 # plain-prompt chance, then apologise in plain language instead
                 # of the old technical "language model" wording.
                 retry = await self._retry_simple_answer(messages, model=model)
+                if reject_confirmation_question and is_confirmation_question(retry):
+                    log_event(
+                        "jarvis.orchestration.orchestrator",
+                        "confirmation_loop_suppressed",
+                        level="warning",
+                        details={"chars": len(retry)},
+                    )
+                    confirmation_rejected = True
+                    retry = ""
+                if confirmation_rejected and not retry:
+                    retry = _CONFIRMATION_LOOP_FALLBACK
                 yield StreamChunkEvent(
                     delta=retry or _FALLBACK_APOLOGY,
                     turn_id=turn_id,

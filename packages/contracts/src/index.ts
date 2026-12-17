@@ -29,6 +29,7 @@ export interface StateTransitionEvent {
   to_state: AssistantState;
   timestamp: string;
   request_id?: string;
+  conversation_id?: string;
 }
 
 export interface AssistantErrorEvent {
@@ -68,6 +69,7 @@ export interface ToolProposalEvent {
   reason: string;
   expected_effect: string;
   request_id: string;
+  conversation_id?: string;
 }
 
 export type ToolVerdict = "done" | "unverified" | "failed" | "ask" | "started";
@@ -80,6 +82,7 @@ export interface ToolResultEvent {
   error?: string;
   duration_ms: number;
   request_id: string;
+  conversation_id?: string;
   verdict?: ToolVerdict;
 }
 
@@ -87,6 +90,7 @@ export interface ApprovalEvent {
   type: "approval";
   request_id: string;
   decision: "approved_once" | "remembered" | "denied" | "cancelled";
+  conversation_id?: string;
 }
 
 export interface TranscriptEvent {

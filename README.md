@@ -7,6 +7,20 @@ No cloud, no telemetry, no paid APIs for core features.
 ## Features
 
 - **Typed chat** with a local Ollama model (model selectable in Settings).
+- **Natural, human-like replies**: concise conversational answers with
+  human-friendly dates and times (e.g. "It's Thursday, 17 December 2026,
+  9:34 PM."), no repeated "please confirm" loops after you say "yes" or
+  "go ahead", and no raw tool-call wrappers or tool-shaped JSON in chat,
+  transcript or speech.
+- **Excel continuity (`office_document`)**: editing actions stay on the active
+  workbook and sheet until you say otherwise; can create, list, select and
+  close workbooks, add/select/delete sheets, write `values` or `rows`, clear
+  ranges, delete rows and format ranges. Continuity actions never create a new
+  workbook implicitly.
+- **Browser and web control (`browser_control`)**: tab management, back/
+  forward/reload, scrolling, link clicks, page reading, search and URL opening
+  through generic keyboard/UI Automation input — enough for everyday web,
+  social and video sites without hardcoded site tables.
 - **Offline voice-to-text (push-to-talk)** via MediaRecorder → sidecar
   `/v1/transcribe` (faster-whisper). Works without internet.
 - **Voice-to-text converter mode** (Settings → Voice → Dictation mode):
@@ -81,7 +95,7 @@ services/assistant      Python FastAPI sidecar
                         annotations, companion backend), userdata (user
                         bookmarks/shortcuts/apps/notes), audio, memory,
                         scheduler, diagnostics, telemetry (six-clock log)
-  tests/                pytest (950+ passing)
+  tests/                pytest (2,248 passing)
 ```
 
 ## Prerequisites
@@ -197,6 +211,18 @@ module constants, typed values are passed as data rather than script text, and
 file paths and launch arguments are validated/resolved before anything is sent
 or opened.
 
+Browser and web control: the `browser_control` tool drives the active browser
+window generically via keyboard, UI Automation and existing browser helpers.
+It covers tabs (`new_tab`, `close_tab`, `next_tab`, `prev_tab`, `reopen_tab`,
+`select_tab`), navigation (`open_url`, `back`, `forward`, `reload`, `search`),
+scrolling (`scroll` with `direction` up/down and `amount`), `click_link` and
+`read_page`. It is auto-allowed input control (`input:control`) on Windows and
+returns honest errors (including `unsupported_platform` off Windows). Because
+it types, clicks, scrolls and reads the page like a person, the same generic
+actions work for ordinary browsing, web apps, social feeds and video sites
+without a built-in site list. The existing `browse_to` URL/search tool keeps its
+behavior and schema.
+
 Example voice workflow:
 
 1. Say or type: "Open Notepad and type a short note, then save it to my
@@ -231,6 +257,63 @@ While a confirmation is pending, **"confirm"** (also "yes", "approve",
 status queries are echoed to the UI through `act_state` events so the mode
 indicator, task list and pending pill stay in sync.
 
+## Natural, human-like replies
+
+JARVIS speaks and writes like a helpful person rather than a template:
+
+- **No confirmation loops**: benign desktop, office and browser actions run
+  directly. When a safety gate or policy approval really needs your answer, a
+  single clear question is asked; once you reply "yes", "yeah", "sure",
+  "go ahead", "do it" or "proceed", JARVIS performs the action immediately
+  instead of asking "please confirm" again.
+- **Human dates and times**: direct date/time questions and the
+  `get_current_datetime` tool respond in natural language such as "It's
+  Thursday, 17 December 2026, 9:34 PM." — never a raw ISO timestamp.
+- **Clean transcript and speech**: stray model wrappers such as
+  `(tool_calls=[],"text":"...")`, `tool_calls=[]` and tool-shaped JSON are
+  stripped before display, history, speech and TTS. If a wrapper carries
+  natural text, that inner text is shown instead; ordinary prose and non-JSON
+  code fences are preserved (JSON and tool-shaped fences are removed).
+- **Honest, concise summaries**: tool results report what actually happened
+  (for example the workbook and sheet an action touched) without inventing
+  success or reading raw JSON aloud.
+
+## Excel and Word documents (office_document)
+
+The `office_document` tool automates real Excel and Word documents through a
+fixed PowerShell/COM script (`office_control.ps1`). The model supplies data
+only — never script code — and calls pass a JSON payload on stdin. It is
+auto-allowed Level 2 document control on Windows.
+
+**Active-workbook continuity (Excel):** editing actions operate on the active
+workbook and either the named sheet or the active sheet until you tell JARVIS
+to switch. `new_workbook`, `list_workbooks`, `select_workbook` and
+`close_other_workbooks` intentionally work across workbooks, and `sample_chart`
+opens a new workbook when none is open. `add_sheet`, `write_cells`, `add_chart`,
+`format_range`, `clear_range`, `delete_rows` and `delete_sheet` never create a
+new workbook implicitly. If no workbook is open, those actions honestly report
+`no_workbook_open` instead of silently starting one. Results include the
+workbook and sheet names so summaries stay accurate.
+
+| Action | What it does |
+| --- | --- |
+| `new_workbook`, `new_document` | Create a new Excel workbook or Word document |
+| `list_workbooks` | List open workbooks with sheets and active sheet (never creates one) |
+| `select_workbook` | Activate an open workbook by full path, filename or title fragment |
+| `list_sheets`, `select_sheet` | List sheets in the active workbook or activate a named sheet |
+| `add_sheet` | Add a named sheet to the active workbook and activate it |
+| `write_cells` | Write `rows` or `values` (2D arrays) verbatim from `cell`/`range` (conventionally the first row is a header) |
+| `clear_range` | Clear contents and formats for a `range` or `cell` |
+| `delete_rows` | Delete `count` rows (default 1) starting at 1-based `row` |
+| `delete_sheet` | Delete a sheet from the active workbook (refuses to delete the last visible sheet) |
+| `format_range` | Apply `bold`, `number_format`, `fill_color` and/or `font_color` to a range |
+| `add_chart`, `sample_chart` | Insert a chart from a range on the active workbook/sheet; `sample_chart` remains a demo and creates a new workbook only when none is open |
+| `close_workbook`, `close_other_workbooks` | Close the named/active workbook, or close all others while keeping the active one (or `keep`/`name`); `save` defaults to false |
+| `write_text` | Write text into a Word document |
+
+Missing workbooks or sheets return honest `not_found` errors, and closing never
+touches the JARVIS process itself.
+
 ## Recommended Ollama models
 
 Tool selection and multi-step PC control depend heavily on model size. These
@@ -250,6 +333,19 @@ to a short plain-text JSON prompt when structured output fails. Larger models
 still reduce retries and latency.
 
 ## Latency tips
+
+Built-in latency improvements:
+
+- **Bounded waits**: speech-to-text and provider timeouts, retries and
+  fallbacks are bounded and logged with per-stage timing, helping prevent the
+  30–40 second stalls caused by unbounded calls.
+- **Fewer redundant calls**: warm provider connections/keep-alive, tighter
+  token limits and fewer extra tool/fallback rounds cut time to first useful
+  response while preserving correctness.
+- **Responsive voice UI**: interim listening/thinking status appears
+  immediately and speech/TTS handling avoids blocking or echo loops.
+
+Environment tips:
 
 - Prefer a model that fits fully in GPU VRAM (`qwen2.5:7b` on 8 GB, `14b` on
   12 GB+); partial CPU offload is the biggest source of slow turns.
@@ -315,6 +411,12 @@ Backend tests:
 ```bash
 cd services/assistant && python -m pytest -q
 ```
+
+Current suites after this wave: **backend 2,248 tests** (up from 950+),
+including new human-reply, Excel continuity, browser-control and latency
+regression coverage (all hermetic — no real UI, COM or network actions); and
+**frontend 242 tests** covering transcript/speech sanitization, voice pipeline
+and UI behavior.
 
 ## Package for release
 

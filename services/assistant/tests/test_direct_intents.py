@@ -13,6 +13,7 @@ from typing import Any
 import pytest
 
 import jarvis.orchestration.orchestrator as orchestrator_module
+from jarvis.orchestration.humanize import format_spoken_datetime
 from jarvis.orchestration.orchestrator import (
     DirectIntent,
     format_direct_result,
@@ -105,8 +106,16 @@ def test_news_requests_are_left_to_the_model_and_generic_news_tool(utterance: st
 
 def test_datetime_result_is_spoken_in_words() -> None:
     intent = DirectIntent("get_current_datetime")
-    spoken = format_direct_result(intent, _ok({"local_iso": "2026-12-09T18:33:01+05:30"}))
-    assert spoken == "It is Wednesday 9 December 2026, 18:33."
+    raw = "2026-12-09T18:33:01+05:30"
+    spoken = format_direct_result(intent, _ok({"local_iso": raw}))
+    assert spoken == format_spoken_datetime(raw)
+    assert "2026" in spoken
+    assert "December" in spoken
+    assert raw not in spoken
+    assert "T18:33" not in spoken
+    assert "+05:30" not in spoken
+    assert "2026-12-09" not in spoken
+    assert "18:33" not in spoken
 
 
 def test_network_result_reports_connection_and_signal() -> None:

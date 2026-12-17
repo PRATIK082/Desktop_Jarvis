@@ -104,6 +104,20 @@ describe("speech sanitization strips tool JSON before speaking", () => {
   it("keeps ordinary prose and non-tool fenced code", () => {
     expect(sanitizeSpeechText("Plain answer.")).toBe("Plain answer.");
   });
+
+  it("strips tool_calls wrappers and speaks only the inner text", () => {
+    expect(
+      sanitizeSpeechText('Sure. (tool_calls=[],"text":"Saved Book1.")'),
+    ).toBe("Sure. Saved Book1.");
+    expect(
+      sanitizeSpeechText(
+        "{'tool_calls': [], 'text': 'Opened the Finance sheet.'}",
+      ),
+    ).toBe("Opened the Finance sheet.");
+    expect(sanitizeSpeechText('{"tool_calls": [], "text": "All set."}')).toBe(
+      "All set.",
+    );
+  });
 });
 
 describe("streaming speech holds incomplete tool JSON", () => {
@@ -133,6 +147,32 @@ describe("streaming speech holds incomplete tool JSON", () => {
         'Opening Excel.\n~~~\n{"action":"open_application","args":{"application":"Excel"}}\n~~~',
       ),
     ).toBe("Opening Excel.");
+  });
+
+  it("holds incomplete parenthesized and Python dict artifacts", () => {
+    expect(stableSpeechPrefix('Opening Excel. (tool_calls=[],"text":"Do')).toBe(
+      "Opening Excel.",
+    );
+    expect(
+      stableSpeechPrefix('Opening Excel. (tool_calls=[],"text":"Done.")'),
+    ).toBe("Opening Excel. Done.");
+    expect(
+      stableSpeechPrefix('Opening Excel. (tool_calls=[],"text":"Done."'),
+    ).toBe("Opening Excel. Done.");
+    expect(
+      stableSpeechPrefix(
+        'Opening Excel. (tool_calls=[{"name":"write_text","arguments":{"text":"hello"}}',
+      ),
+    ).toBe("Opening Excel.");
+    expect(
+      stableSpeechPrefix("Opening Excel. {'tool_calls': [], 'text': 'Do"),
+    ).toBe("Opening Excel.");
+    expect(
+      stableSpeechPrefix("Opening Excel. {'tool_calls': [], 'text': 'Done.'}"),
+    ).toBe("Opening Excel. Done.");
+    expect(stableSpeechPrefix('Opening Excel. [{"action":"x","args":{}}')).toBe(
+      "Opening Excel.",
+    );
   });
 
   it("holds partial and unterminated tilde fences during streaming", () => {

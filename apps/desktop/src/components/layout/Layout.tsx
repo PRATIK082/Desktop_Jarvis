@@ -25,6 +25,12 @@ import { useActStore } from "../../stores/act";
 import { MODE_META } from "../enhance/format";
 import { ModeSwitcher } from "../enhance/ModeSwitcher";
 import { VoiceOrb } from "../voice/VoiceOrb";
+import {
+  VOICE_STATUS_TTL_MS,
+  interimVoiceFeedback,
+  shouldPublishRepeatedStatus,
+  type PublishedVoiceStatus,
+} from "../voice/voiceFeedback";
 
 // Minimal Web Speech API shapes (not in this project's TS DOM lib).
 interface SpeechRecognitionInstance {
@@ -136,7 +142,7 @@ export const isSttNoise = isIgnorableTranscript;
 /** Cooldown after speech fully settles before hands-free may listen again.
  * Kept short: the reply-similarity guard (isEchoOfReply) already blocks real
  * echo, so a long wait only delayed the next command. */
-export const SPEECH_SETTLE_COOLDOWN_MS = 450;
+export const SPEECH_SETTLE_COOLDOWN_MS = 300;
 /**
  * Chrome/WebView2 can leave `speechSynthesis.speaking` stuck true after a
  * cancel or pause, and `speechSettledAt` is 0 while speech is considered live.
@@ -144,9 +150,13 @@ export const SPEECH_SETTLE_COOLDOWN_MS = 450;
  * parked the hands-free loop for minutes (observed: 186s with no retry).
  * After this long of continuous "busy" with no settle evidence, treat the flag
  * as stuck and let the mic reopen; the reply-similarity guard still drops any
- * echo that slips through.
+ * echo that slips through. Kept short enough that a stuck flag costs seconds,
+ * not half a minute.
  */
-export const ECHO_STUCK_BUSY_MS = 25000;
+export const ECHO_STUCK_BUSY_MS = 8000;
+/** A stale "settled" timestamp plus a still-busy synth is treated as stuck
+ * after this long, so the mic is not blocked for a full reply length. */
+export const ECHO_STUCK_SETTLED_MS = 2500;
 /** Consecutive parks allowed before the restart loop force-kicks the mic. */
 export const HANDS_FREE_MAX_PARK_RETRIES = 12;
 /** Barge-in needs sustained loud speech, not ambient TV noise. */
@@ -171,11 +181,13 @@ export const HANDS_FREE_VOICED_RMS = 0.004;
  * rejects noise decodes, so a low floor here costs nothing. */
 export const HANDS_FREE_MIN_VOICED_MS = 350;
 /** Silence that ends a clip. Must exceed a natural mid-sentence pause:
- * at 1200ms the loop cut users off mid-question and answered half of it. */
-export const HANDS_FREE_SILENCE_STOP_MS = 2200;
+ * at 1200ms the loop cut users off mid-question and answered half of it, but
+ * 2.2s added noticeable lag after the user finished speaking. 1.6s tolerates
+ * normal pauses while submitting faster. */
+export const HANDS_FREE_SILENCE_STOP_MS = 1600;
 /** Hard bound for a clip that never reached the voiced minimum: keep waiting
  * for the user to finish, but do not stall the loop forever on a blip. */
-export const HANDS_FREE_ABANDON_MS = 6000;
+export const HANDS_FREE_ABANDON_MS = 4000;
 export const HANDS_FREE_NO_SPEECH_MS = 6000;
 export const HANDS_FREE_QUIET_PEAK_RMS = 0.004;
 
@@ -220,7 +232,8 @@ export function isEchoUnsafe(nowMs: number = Date.now()): boolean {
   // Chrome leaves speechSynthesis.speaking stuck true after cancel(). Once
   // speech has been settled for longer than the cooldown, treat the synth as
   // stuck and unblock the mic instead of waiting forever.
-  const stuckSettled = speechSettledAt > 0 && nowMs - speechSettledAt > 5000;
+  const stuckSettled =
+    speechSettledAt > 0 && nowMs - speechSettledAt > ECHO_STUCK_SETTLED_MS;
   if (stuckSettled || stuckBusy) return false;
   // A busy synth is unsafe unless a cancel has already settled it. A fresh
   // speech start resets the settle timestamp to 0, so it re-blocks even when
@@ -889,6 +902,34 @@ export function BottomDock({
   const [isListeningSTT, setIsListeningSTT] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
 
+  // Advisory status lines are debounced in the store and expire via the
+  // watchdog; remember the last one so a repeated hands-free rejection does
+  // not flash the same message again right after it expires.
+  const lastVoiceStatusRef = useRef<PublishedVoiceStatus | null>(null);
+  const publishVoiceStatus = (message: string | null) => {
+    if (message === null) {
+      lastVoiceStatusRef.current = null;
+      setVoiceStatus(null);
+      return;
+    }
+    const before = useAssistantStore.getState().voiceStatus;
+    if (before === message) return;
+    const now = Date.now();
+    if (
+      !shouldPublishRepeatedStatus(lastVoiceStatusRef.current, message, now)
+    ) {
+      return;
+    }
+    setVoiceStatus(message);
+    if (useAssistantStore.getState().voiceStatus === message) {
+      lastVoiceStatusRef.current = { text: message, at: now };
+    }
+  };
+  const clearVoiceStatus = () => {
+    lastVoiceStatusRef.current = null;
+    setVoiceStatus(null);
+  };
+
   // Latest flags for timer/event callbacks (avoids stale closures).
   const continuousListeningRef = useRef(continuousListening);
   continuousListeningRef.current = continuousListening;
@@ -929,6 +970,8 @@ export function BottomDock({
       // this): the echo gate must open again after a cancel even if Chrome
       // leaves speechSynthesis.speaking stuck true.
       useAssistantStore.getState().setSpeechSettledAt(Date.now());
+      // A stopped/muted reply must not leave a stale listening advisory up.
+      useAssistantStore.getState().setVoiceStatus(null);
     } catch {
       // ignore
     }
@@ -981,6 +1024,9 @@ export function BottomDock({
   ) => {
     const text = rawText.trim();
     if (!text) return;
+    // A usable transcript clears any prior "still listening" advisory so it
+    // cannot linger into the new turn.
+    clearVoiceStatus();
     voiceTrace(
       "submit_target",
       `target=${target} handsFree=${ctx.handsFree} bargeIn=${ctx.bargeIn} chars=${text.length}`,
@@ -1030,6 +1076,7 @@ export function BottomDock({
       recognitionRef.current = null;
     }
     // Barge-in: the user takes the floor - stop any ongoing speech first.
+    clearVoiceStatus();
     setVoiceState("arming", "capture");
     stopSpeechOutput();
     // Open the selected mic for the audio-level meter + permission.
@@ -1111,7 +1158,11 @@ export function BottomDock({
       rec.onend = () => {
         recognitionRef.current = null;
         setIsListeningSTT(false);
-        setVoiceState("off", "capture");
+        // A submitted push-to-talk turn has already moved the voice UI to
+        // "thinking"; its recognition end must not overwrite that with off.
+        if (useAssistantStore.getState().voiceState !== "thinking") {
+          setVoiceState("off", "capture");
+        }
       };
       rec.start();
       setVoiceState("listening", "capture");
@@ -1231,7 +1282,7 @@ export function BottomDock({
   // guard), so only an already-running clip defers the restart. The post-speech
   // settle cooldown is still honoured as a cheap guard against capturing the
   // tail of an utterance.
-  const scheduleHandsFreeRestart = (delayMs = 600) => {
+  const scheduleHandsFreeRestart = (delayMs = 300) => {
     if (!continuousListeningRef.current || mutedRef.current) return;
     if (handsFreeRestartTimerRef.current) {
       clearTimeout(handsFreeRestartTimerRef.current);
@@ -1243,13 +1294,13 @@ export function BottomDock({
         handsFreeRecordingRef.current ||
         mediaRecorderRef.current?.state === "recording"
       ) {
-        scheduleHandsFreeRestart(400);
+        scheduleHandsFreeRestart(200);
         return;
       }
       const speechJustSettled = isEchoUnsafe() && !isSpeakingRef.current;
       if (speechJustSettled) {
-        // ~700ms cooldown after speech settles (or the synth is still
-        // pending) — restart shortly instead of opening over the tail.
+        // Short post-speech settle cooldown — restart promptly instead of
+        // opening the mic over the tail while keeping the next command snappy.
         handsFreeParkRetriesRef.current += 1;
         if (handsFreeShouldForceKick(handsFreeParkRetriesRef.current)) {
           // The gate has blocked long enough that it may be stuck; kick
@@ -1264,7 +1315,7 @@ export function BottomDock({
           handsFreeStartRef.current?.();
           return;
         }
-        scheduleHandsFreeRestart(250);
+        scheduleHandsFreeRestart(150);
         return;
       }
       handsFreeParkRetriesRef.current = 0;
@@ -1276,7 +1327,7 @@ export function BottomDock({
   const startRecording = async (handsFree = false) => {
     if (mediaRecorderRef.current?.state === "recording") return;
     if (!sidecarUrl || !authToken) {
-      if (handsFree) scheduleHandsFreeRestart(2000);
+      if (handsFree) scheduleHandsFreeRestart(1000);
       else {
         setLastError({
           code: "sidecar_disconnected",
@@ -1289,6 +1340,7 @@ export function BottomDock({
       }
       return;
     }
+    if (!handsFree) clearVoiceStatus();
     if (handsFree) {
       // Full duplex: recording during TTS is allowed (hardware AEC + the
       // reply-similarity guard keep our own voice out of the turn). Only a
@@ -1298,7 +1350,7 @@ export function BottomDock({
       } else if (isEchoUnsafe()) {
         // Post-speech settle cooldown: too soon after our own voice.
         voiceTrace("hf_gate_blocked", `echoUnsafe=true state=${state}`);
-        scheduleHandsFreeRestart(300);
+        scheduleHandsFreeRestart(150);
         return;
       }
     }
@@ -1364,12 +1416,12 @@ export function BottomDock({
                 4,
               )}`,
             );
-            setVoiceStatus(
+            publishVoiceStatus(
               "Heard only a blip — still listening. Speak a full sentence.",
             );
             handsFreeDiscardRef.current = false;
             setVoiceState("listening", "capture");
-            scheduleHandsFreeRestart(150);
+            scheduleHandsFreeRestart(100);
             return;
           }
         }
@@ -1390,10 +1442,12 @@ export function BottomDock({
               `reason=too_small bytes=${blob.size}`,
             );
           }
-          setVoiceStatus("Microphone clip was too short — still listening.");
+          publishVoiceStatus(
+            "Microphone clip was too short — still listening.",
+          );
           if (handsFree) {
             setVoiceState("listening", "capture");
-            scheduleHandsFreeRestart(100);
+            scheduleHandsFreeRestart(80);
             return;
           }
           setLastError({
@@ -1428,10 +1482,10 @@ export function BottomDock({
             if (handsFree) {
               voiceTrace("hf_clip_rejected", "reason=ignorable");
             }
-            setVoiceStatus("Ignored background noise — still listening.");
+            publishVoiceStatus("Ignored background noise — still listening.");
             handsFreeBargeInRef.current = false;
             setVoiceState(handsFree ? "listening" : "off", "capture");
-            if (handsFree) scheduleHandsFreeRestart(300);
+            if (handsFree) scheduleHandsFreeRestart(120);
             return;
           }
           if (
@@ -1449,23 +1503,30 @@ export function BottomDock({
             if (handsFree) {
               voiceTrace("hf_clip_rejected", "reason=echo");
             }
-            setVoiceStatus("Ignored my own reply — go ahead.");
+            publishVoiceStatus("Ignored my own reply — go ahead.");
             handsFreeBargeInRef.current = false;
             setVoiceState(handsFree ? "listening" : "off", "capture");
-            if (handsFree) scheduleHandsFreeRestart(150);
+            if (handsFree) scheduleHandsFreeRestart(120);
             return;
           }
           if (text) {
             handsFreeBargeInRef.current = false;
+            // Release the capture-owned "transcribing" state before submitting
+            // so the new turn can immediately take the voice UI as "thinking".
+            setVoiceState(handsFree ? "listening" : "off", "capture");
             submitTranscript(
               text,
               selectCaptureTarget({ handsFree, bargeIn, dictationMode }),
               { handsFree, bargeIn },
             );
-            setVoiceState(handsFree ? "listening" : "off", "capture");
+            // If the send handler did not enter "thinking" (e.g. validation
+            // or custom handler), keep the capture state truthful instead.
+            if (useAssistantStore.getState().voiceState !== "thinking") {
+              setVoiceState(handsFree ? "listening" : "off", "capture");
+            }
             // Re-arm fast: the echo gate parks this again the moment the
             // reply starts, so a long delay only dropped back-to-back commands.
-            if (handsFree) scheduleHandsFreeRestart(250);
+            if (handsFree) scheduleHandsFreeRestart(120);
           } else {
             voiceTrace("stt_empty", `error=${String(data.error ?? "none")}`);
             if (handsFree) {
@@ -1477,7 +1538,7 @@ export function BottomDock({
                 ? "No speech detected. Try again or use typed input."
                 : rawError ||
                   "No speech detected. Try again or use typed input.";
-            setVoiceStatus(friendly);
+            publishVoiceStatus(friendly);
             handsFreeBargeInRef.current = false;
             setVoiceState(handsFree ? "listening" : "off", "capture");
             if (!handsFree) {
@@ -1490,7 +1551,7 @@ export function BottomDock({
                 useAssistantStore.getState().clearLastError();
               }, 3000);
             }
-            if (handsFree) scheduleHandsFreeRestart(300);
+            if (handsFree) scheduleHandsFreeRestart(150);
           }
         } catch (err) {
           setLastError({
@@ -1498,9 +1559,9 @@ export function BottomDock({
             message: `Transcription failed: ${err}`,
             recoverable: true,
           });
-          setVoiceStatus("Transcription failed — still listening.");
+          publishVoiceStatus("Transcription failed — still listening.");
           setVoiceState(handsFree ? "listening" : "off", "capture");
-          if (handsFree) scheduleHandsFreeRestart(1500);
+          if (handsFree) scheduleHandsFreeRestart(700);
         }
       };
       mr.start();
@@ -1606,7 +1667,7 @@ export function BottomDock({
           handsFreeBlindClipRef.current += 1;
           handsFreeDiscardRef.current = true;
           if (handsFreeBlindClipRef.current >= 2) {
-            setVoiceStatus(
+            publishVoiceStatus(
               "Microphone audio is not reaching the analyser — check the input device.",
             );
             setLastError({
@@ -1637,8 +1698,8 @@ export function BottomDock({
         message: `Could not access microphone: ${err}`,
         recoverable: true,
       });
-      setVoiceStatus("Microphone unavailable — check the input device.");
-      if (handsFree) scheduleHandsFreeRestart(3000);
+      publishVoiceStatus("Microphone unavailable — check the input device.");
+      if (handsFree) scheduleHandsFreeRestart(1500);
     }
   };
 
@@ -1656,7 +1717,7 @@ export function BottomDock({
         "hf_kick_blocked",
         `recording=${handsFreeRecordingRef.current}`,
       );
-      scheduleHandsFreeRestart(500);
+      scheduleHandsFreeRestart(250);
       return;
     }
     if (action === "barge_in_monitor") {
@@ -1665,7 +1726,7 @@ export function BottomDock({
       // record the user's actual interruption.
       voiceTrace("hf_kick", "while speaking -> barge-in monitor");
       startBargeInMonitor();
-      scheduleHandsFreeRestart(700);
+      scheduleHandsFreeRestart(350);
       return;
     }
     voiceTrace("hf_kick");
@@ -1690,7 +1751,10 @@ export function BottomDock({
     const watchdog = setInterval(() => {
       const store = useAssistantStore.getState();
       const now = Date.now();
-      if (store.voiceStatus !== null && now - store.voiceStatusAt > 8000) {
+      if (
+        store.voiceStatus !== null &&
+        now - store.voiceStatusAt > VOICE_STATUS_TTL_MS
+      ) {
         store.setVoiceStatus(null);
       }
       if (store.voiceStateEnteredAt === 0) return;
@@ -1819,7 +1883,7 @@ export function BottomDock({
           if (finalChunk.trim()) {
             continuousRetryDelayRef.current = 250;
             accumulatedRef.current += finalChunk;
-            // Reset silence timer: send after 1.2s of no new finals.
+            // Reset silence timer: send after a short pause in finals.
             if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
             silenceTimerRef.current = setTimeout(() => {
               const text = accumulatedRef.current.trim();
@@ -1832,7 +1896,9 @@ export function BottomDock({
                   "hf_clip_rejected",
                   "reason=ignorable source=browser",
                 );
-                setVoiceStatus("Ignored background noise — still listening.");
+                publishVoiceStatus(
+                  "Ignored background noise — still listening.",
+                );
                 return;
               }
               // Self-talk guard: drop our own reply instead of muting the mic.
@@ -1847,7 +1913,7 @@ export function BottomDock({
                   `chars=${text.length} source=browser`,
                 );
                 voiceTrace("hf_clip_rejected", "reason=echo source=browser");
-                setVoiceStatus("Ignored my own reply — go ahead.");
+                publishVoiceStatus("Ignored my own reply — go ahead.");
                 return;
               }
               // Voice commands.
@@ -1875,7 +1941,7 @@ export function BottomDock({
                 handsFree: true,
                 bargeIn: false,
               });
-            }, 1200);
+            }, 800);
           }
         };
         rec.onerror = (ev: { error?: string }) => {
@@ -2037,17 +2103,48 @@ export function BottomDock({
     // The browser STT loop runs continuously; the sidecar loop restarts per
     // clip, so it is kicked explicitly. Neither is stopped during TTS any
     // more (full duplex), only barge-in is armed as a fallback.
+    if (
+      isSpeakingRef.current ||
+      state === "thinking" ||
+      state === "proposing_action" ||
+      state === "executing"
+    ) {
+      // The assistant turn now owns the feedback; drop stale listening
+      // advisories immediately instead of waiting for the status TTL.
+      lastVoiceStatusRef.current = null;
+      useAssistantStore.getState().setVoiceStatus(null);
+    }
     if (continuousListening && isSpeakingRef.current) {
       startBargeInMonitor();
     } else if (continuousListening) {
-      scheduleHandsFreeRestart(400);
+      scheduleHandsFreeRestart(200);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state, continuousListening, isSpeaking, browserSttEnabled]);
 
+  useEffect(() => {
+    if (!muted) return;
+    lastVoiceStatusRef.current = null;
+    useAssistantStore.getState().setVoiceStatus(null);
+  }, [muted]);
+
+  useEffect(() => {
+    if (continuousListening) return;
+    lastVoiceStatusRef.current = null;
+    useAssistantStore.getState().setVoiceStatus(null);
+  }, [continuousListening]);
+
   // Speak reply only if not muted.
   // (handled in handleSend's speak block — but handleSend is in App.
   //  We'll gate speaking via a global. For now, store.muted is read in App.)
+
+  const liveVoiceFeedback = interimVoiceFeedback({
+    voiceState,
+    state,
+    isSpeaking,
+    muted,
+  });
+  const statusLine = voiceStatus ?? liveVoiceFeedback;
 
   const requestMicPermission = async () => {
     try {
@@ -2103,14 +2200,14 @@ export function BottomDock({
             voiceState,
           })}
         />
-        {voiceStatus ? (
+        {statusLine ? (
           <span
             className="max-w-[16rem] truncate text-xs text-status-idle"
             role="status"
             aria-live="polite"
-            title={voiceStatus}
+            title={statusLine}
           >
-            {voiceStatus}
+            {statusLine}
           </span>
         ) : null}
       </div>

@@ -7,6 +7,7 @@ import json
 import httpx
 import pytest
 
+import jarvis.providers.openai_compatible as openai_module
 from jarvis.providers.base import LLMProvider
 from jarvis.providers.openai_compatible import (
     OpenAICompatibleError,
@@ -145,3 +146,83 @@ async def test_rejects_non_object_structured_output() -> None:
             model="model-a",
         )
     await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_read_timeout_is_not_retried_and_maps_to_provider_timeout() -> None:
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        msg = "slow cloud"
+        raise httpx.ReadTimeout(msg, request=request)
+
+    client = _client(httpx.MockTransport(handler))
+    provider = OpenAICompatibleProvider("test-secret", client=client, max_retries=2)
+    try:
+        with pytest.raises(OpenAICompatibleError) as error:
+            await provider.list_models()
+        assert error.value.error_code == "provider_timeout"
+        assert attempts == 1
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_connection_errors_retry_within_configured_limit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        msg = "refused"
+        raise httpx.ConnectError(msg, request=request)
+
+    monkeypatch.setattr(openai_module, "RETRY_BACKOFF_BASE_S", 0.0)
+    client = _client(httpx.MockTransport(handler))
+    provider = OpenAICompatibleProvider("test-secret", client=client, max_retries=2)
+    try:
+        with pytest.raises(OpenAICompatibleError) as error:
+            await provider.list_models()
+        assert error.value.error_code == "provider_connection_error"
+        assert attempts == 3  # noqa: PLR2004 — 1 initial + 2 configured retries
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_health_check_fails_fast_without_retrying_connection_error() -> None:
+    attempts = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal attempts
+        attempts += 1
+        msg = "refused"
+        raise httpx.ConnectError(msg, request=request)
+
+    client = _client(httpx.MockTransport(handler))
+    provider = OpenAICompatibleProvider("test-secret", client=client, max_retries=2)
+    try:
+        assert await provider.health_check() is False
+        assert attempts == 1
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_http_timeouts_bound_connect_and_preserve_read_timeout() -> None:
+    provider = OpenAICompatibleProvider("test-secret", timeout_s=45.0)
+    try:
+        timeout = provider._request_timeout()  # noqa: SLF001
+        assert timeout.connect == openai_module.CONNECT_TIMEOUT_S
+        assert timeout.read == 45.0  # noqa: PLR2004 — configured timeout preserved
+        assert timeout.write == openai_module.WRITE_TIMEOUT_S
+        assert timeout.pool == openai_module.POOL_TIMEOUT_S
+        short = provider._request_timeout(3.0)  # noqa: SLF001
+        assert short.read == 3.0  # noqa: PLR2004
+        assert short.connect <= 3.0  # noqa: PLR2004
+    finally:
+        await provider.close()

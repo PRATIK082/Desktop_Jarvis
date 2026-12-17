@@ -5,7 +5,10 @@
 // 60-second news reply gives the stall watchdog no progress to observe and
 // looks identical to a hung queue. Splitting into sentences keeps every chunk
 // short and gives the watchdog a heartbeat.
-import { stripAssistantToolBlocks } from "./stores/assistant";
+import {
+  findUnclosedAssistantArtifactStart,
+  stripAssistantToolBlocks,
+} from "./stores/assistant";
 
 export const SPEECH_MAX_CHUNK_CHARS = 220;
 
@@ -177,8 +180,9 @@ function findUnclosedJsonTailStart(text: string): number {
     const next = text.slice(i + 1).trimStart()[0] ?? "";
     const jsonish =
       ch === "{"
-        ? next === '"' || next === "}"
+        ? next === '"' || next === "'" || next === "}"
         : next === '"' ||
+          next === "'" ||
           next === "{" ||
           next === "[" ||
           next === "]" ||
@@ -192,23 +196,23 @@ function findUnclosedJsonTailStart(text: string): number {
       continue;
     }
     let depth = 0;
-    let inString = false;
+    let quote: string | null = null;
     let escaped = false;
     let end = -1;
     for (let j = i; j < text.length; j += 1) {
       const c = text[j];
-      if (inString) {
+      if (quote) {
         if (escaped) {
           escaped = false;
         } else if (c === "\\") {
           escaped = true;
-        } else if (c === '"') {
-          inString = false;
+        } else if (c === quote) {
+          quote = null;
         }
         continue;
       }
-      if (c === '"') {
-        inString = true;
+      if (c === '"' || c === "'") {
+        quote = c;
       } else if (c === "{" || c === "[") {
         depth += 1;
       } else if (c === "}" || c === "]") {
@@ -270,7 +274,10 @@ export function stableSpeechPrefix(raw: string): string {
   if (!clean) return "";
   const fenceHold = findUnclosedFenceStart(clean);
   const partialFenceHold = findPartialFenceTailStart(clean);
-  const fenceHolds = [fenceHold, partialFenceHold].filter((hold) => hold >= 0);
+  const artifactHold = findUnclosedAssistantArtifactStart(clean);
+  const fenceHolds = [fenceHold, partialFenceHold, artifactHold].filter(
+    (hold) => hold >= 0,
+  );
   if (fenceHolds.length > 0) {
     return clean.slice(0, Math.min(...fenceHolds)).trimEnd();
   }

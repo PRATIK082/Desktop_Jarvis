@@ -120,6 +120,24 @@ def test_sanitize_spoken_text_strips_fenced_block_keeps_plain_prose() -> None:
     assert _sanitize_spoken_text('{"action": "get_top_news"}') == ""
 
 
+def test_sanitize_spoken_text_strips_model_wrappers() -> None:
+    assert (
+        _sanitize_spoken_text('(tool_calls=[],"text":"I\'ve opened Excel.")')
+        == "I've opened Excel."
+    )
+    assert (
+        _sanitize_spoken_text("{'tool_calls': [], 'text': 'Workbook saved.'}")
+        == "Workbook saved."
+    )
+    assert (
+        _sanitize_spoken_text(
+            '(tool_calls=[{"tool_id": "office_document"}],"text":"Done.")'
+        )
+        == "Done."
+    )
+    assert _sanitize_spoken_text('{"tool_calls": [], "text": "All done."}') == "All done."
+
+
 @pytest.mark.asyncio
 async def test_pipeline_stream_chunks_and_final_transcript_speak_once() -> None:
     tts = _RecordingTTS()

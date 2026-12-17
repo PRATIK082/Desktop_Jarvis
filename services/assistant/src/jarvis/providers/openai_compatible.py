@@ -11,6 +11,7 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
+import time
 from collections.abc import AsyncIterator
 from typing import Any
 from urllib.parse import quote, urlsplit
@@ -19,6 +20,7 @@ import httpx
 
 from jarvis.providers.safety import LLMProviderError
 from jarvis.providers.structured_parse import extract_json_object
+from jarvis.telemetry.logger import log_event
 
 DEFAULT_TIMEOUT_S = 45.0
 MAX_RETRIES = 2
@@ -34,6 +36,23 @@ HTTP_UNAUTHORIZED = 401
 HTTP_FORBIDDEN = 403
 HTTP_TOO_MANY_REQUESTS = 429
 HTTP_SERVER_ERROR = 500
+# Bounded connect/pool/write phases; read timeout stays user-configured so
+# long cloud generations still work while an unreachable host fails fast.
+CONNECT_TIMEOUT_S = 5.0
+POOL_TIMEOUT_S = 5.0
+WRITE_TIMEOUT_S = 10.0
+DISCOVERY_TIMEOUT_S = 10.0
+RETRY_BACKOFF_BASE_S = 0.25
+
+
+def _http_timeout(read_s: float) -> httpx.Timeout:
+    read = max(0.001, float(read_s))
+    return httpx.Timeout(
+        connect=min(CONNECT_TIMEOUT_S, read),
+        read=read,
+        write=min(WRITE_TIMEOUT_S, read),
+        pool=min(POOL_TIMEOUT_S, read),
+    )
 
 
 class OpenAICompatibleError(LLMProviderError):
@@ -185,29 +204,72 @@ class OpenAICompatibleProvider:
         self._owns_client = client is None
         self._client = client or httpx.AsyncClient(
             base_url=self.base_url,
-            timeout=httpx.Timeout(timeout_s),
+            timeout=_http_timeout(timeout_s),
             headers={
                 "Authorization": f"Bearer {self._api_key}",
                 "Content-Type": "application/json",
             },
             follow_redirects=False,
+            limits=httpx.Limits(
+                max_connections=16,
+                max_keepalive_connections=16,
+                keepalive_expiry=60.0,
+            ),
         )
         self._active_stream_task: asyncio.Task[object] | None = None
 
-    async def _request(self, method: str, path: str, **kwargs: Any) -> httpx.Response:
-        """Retry only connection/timeouts; never retry provider HTTP errors."""
-        for attempt in range(self.max_retries + 1):
+    def _request_timeout(self, timeout_s: float | None = None) -> httpx.Timeout:
+        read_s = self.timeout_s if timeout_s is None else min(self.timeout_s, timeout_s)
+        return _http_timeout(read_s)
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        timeout_s: float | None = None,
+        retries: int | None = None,
+        **kwargs: Any,
+    ) -> httpx.Response:
+        """Retry only connection establishment; never retry timeouts or HTTP errors.
+
+        A read/write timeout means the request already reached the provider and
+        may still be generating; retrying it would multiply the wait.
+        """
+        max_retries = (
+            self.max_retries if retries is None else max(0, min(retries, self.max_retries))
+        )
+        timeout = self._request_timeout(timeout_s)
+        for attempt in range(max_retries + 1):
             try:
                 response = await self._client.request(
                     method,
                     path,
-                    timeout=self.timeout_s,
+                    timeout=timeout,
                     **kwargs,
                 )
-            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout) as exc:
-                if attempt >= self.max_retries:
-                    raise _provider_error("provider_connection_error") from exc
-                await asyncio.sleep(0.25 * (2**attempt))
+            except (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+                if attempt >= max_retries:
+                    code = (
+                        "provider_timeout"
+                        if isinstance(exc, httpx.TimeoutException)
+                        else "provider_connection_error"
+                    )
+                    raise _provider_error(code) from exc
+                delay = RETRY_BACKOFF_BASE_S * (2**attempt)
+                log_event(
+                    "jarvis.providers.openai_compatible",
+                    "cloud_request_retry",
+                    level="warning",
+                    details={
+                        "attempt": attempt + 1,
+                        "delay_s": delay,
+                        "error": type(exc).__name__,
+                    },
+                )
+                await asyncio.sleep(delay)
+            except httpx.TimeoutException as exc:
+                raise _provider_error("provider_timeout") from exc
             except httpx.RequestError as exc:
                 raise _provider_error("provider_connection_error") from exc
             else:
@@ -228,7 +290,12 @@ class OpenAICompatibleProvider:
 
     async def health_check(self) -> bool:
         try:
-            await self._request("GET", "/models")
+            await self._request(
+                "GET",
+                "/models",
+                timeout_s=DISCOVERY_TIMEOUT_S,
+                retries=0,
+            )
         except (OpenAICompatibleError, httpx.HTTPError):
             return False
         else:
@@ -272,16 +339,20 @@ class OpenAICompatibleProvider:
         }
         task = asyncio.current_task()
         self._active_stream_task = task
+        started = time.monotonic()
+        first_chunk_ms: float | None = None
         try:
             async with self._client.stream(
                 "POST",
                 "/chat/completions",
                 json=payload,
-                timeout=httpx.Timeout(self.timeout_s),
+                timeout=self._request_timeout(),
             ) as response:
                 if response.status_code >= HTTP_BAD_REQUEST:
                     raise _error_for_status(response.status_code)
                 async for content in _sse_deltas(response):
+                    if first_chunk_ms is None:
+                        first_chunk_ms = round((time.monotonic() - started) * 1000.0, 1)
                     yield content
         except asyncio.CancelledError:
             raise
@@ -292,6 +363,12 @@ class OpenAICompatibleProvider:
         finally:
             if self._active_stream_task is task:
                 self._active_stream_task = None
+            log_event(
+                "jarvis.providers.openai_compatible",
+                "cloud_chat_stream_complete",
+                duration_ms=round((time.monotonic() - started) * 1000.0, 1),
+                details={"model": model, "first_token_ms": first_chunk_ms},
+            )
 
     async def chat_structured(
         self,
@@ -315,17 +392,38 @@ class OpenAICompatibleProvider:
                 ),
             },
         ]
-        response = await self._request(
-            "POST",
-            "/chat/completions",
-            json={
-                "model": model,
-                "messages": structured_messages,
-                "temperature": temperature,
-                "stream": False,
-                "response_format": {"type": "json_object"},
-            },
+        started = time.monotonic()
+        try:
+            response = await self._request(
+                "POST",
+                "/chat/completions",
+                json={
+                    "model": model,
+                    "messages": structured_messages,
+                    "temperature": temperature,
+                    "stream": False,
+                    "response_format": {"type": "json_object"},
+                },
+            )
+            result = self._structured_object(response)
+        except Exception as exc:  # noqa: BLE001 — re-raised after timing log
+            log_event(
+                "jarvis.providers.openai_compatible",
+                "cloud_chat_structured_failed",
+                level="warning",
+                duration_ms=round((time.monotonic() - started) * 1000.0, 1),
+                details={"model": model, "error": type(exc).__name__},
+            )
+            raise
+        log_event(
+            "jarvis.providers.openai_compatible",
+            "cloud_chat_structured_complete",
+            duration_ms=round((time.monotonic() - started) * 1000.0, 1),
+            details={"model": model},
         )
+        return result
+
+    def _structured_object(self, response: httpx.Response) -> dict[str, object]:
         payload = self._json_object(response)
         choices = payload.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
@@ -353,8 +451,7 @@ class OpenAICompatibleProvider:
             raise _provider_error("provider_malformed_response")
         embedding = data[0].get("embedding")
         if not isinstance(embedding, list) or not all(
-            isinstance(value, (int, float)) and not isinstance(value, bool)
-            for value in embedding
+            isinstance(value, (int, float)) and not isinstance(value, bool) for value in embedding
         ):
             raise _provider_error("provider_malformed_response")
         return [float(value) for value in embedding]

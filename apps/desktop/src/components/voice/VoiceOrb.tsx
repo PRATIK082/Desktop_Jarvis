@@ -4,6 +4,7 @@ import {
   voiceStateShowsListening,
 } from "../../stores/assistant";
 import { Badge } from "../common/Badge";
+import { interimVoiceFeedback } from "./voiceFeedback";
 
 interface VoiceOrbProps {
   className?: string;
@@ -26,10 +27,15 @@ export function VoiceOrb({ className = "" }: VoiceOrbProps) {
     legacyState === "wake_word_listening" ||
     legacyState === "transcribing";
   const isSpeaking = voiceState === "speaking" || legacyState === "speaking";
+  // Follow the assistant turn machine too: in hands-free full duplex the
+  // capture pipeline keeps voiceState in a listening/capturing state while
+  // the model is working, and the user still needs immediate thinking feedback.
   const isThinking =
     voiceState === "thinking" ||
-    legacyState === "thinking" ||
-    legacyState === "proposing_action";
+    state === "thinking" ||
+    state === "proposing_action" ||
+    state === "executing";
+  const liveFeedback = interimVoiceFeedback({ voiceState, state });
   const isError = state === "error";
   const label = isError
     ? "error"
@@ -146,6 +152,14 @@ export function VoiceOrb({ className = "" }: VoiceOrbProps) {
           aria-live="polite"
         >
           {voiceStatus}
+        </p>
+      ) : !isThinking && liveFeedback ? (
+        <p
+          className="max-w-[20rem] text-center text-xs text-status-idle"
+          role="status"
+          aria-live="polite"
+        >
+          {liveFeedback}
         </p>
       ) : null}
       {isThinking && (
