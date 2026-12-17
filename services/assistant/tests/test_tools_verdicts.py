@@ -98,6 +98,7 @@ def test_clipboard_read_is_real_or_unsupported() -> None:
 def test_open_application_rejects_unknown_app(monkeypatch: Any) -> None:
     registry = build_default_registry()
     # Hermetic: no user data alias, no catalog scan, no PATH lookup.
+    monkeypatch.setattr(registry_module, "_IS_WINDOWS", True)
     monkeypatch.setattr(registry_module, "_resolve_user_app", lambda name: None)
     monkeypatch.setattr(registry_module, "_match_installed_app", lambda name: None)
     monkeypatch.setattr(registry_module, "_resolve_executable", lambda name: None)
