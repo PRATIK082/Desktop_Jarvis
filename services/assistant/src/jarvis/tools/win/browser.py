@@ -26,7 +26,7 @@ import subprocess
 import time
 from collections.abc import Sequence
 from typing import Any, Literal
-from urllib.parse import urlsplit
+from urllib.parse import quote, unquote_plus, urlsplit
 
 from jarvis.policy.engine import RiskLevel
 from jarvis.tools.registry import Tool, ToolDefinition, ToolRegistry, ToolResult
@@ -49,8 +49,10 @@ _BROWSER_NAMES = ("chrome", "edge", "firefox", "brave", "opera", "vivaldi")
 # A URL query can repeat a word forever; a handful of tokens is plenty.
 _MAX_QUERY_TOKENS = 8
 
-# Shorter fragments match too much ("co", "uk") to prove anything about a page.
-_MIN_TOKEN_LENGTH = 3
+# Query words shorter than this ("in", "to") prove too little; host labels such
+# as "x" in x.com are kept but must match a whole word.
+_MIN_QUERY_TOKEN_LENGTH = 2
+_SHORT_TOKEN_LENGTH = 2
 
 # The script's own words for "there was no browser window to navigate".
 _DETAIL_NO_WINDOW = "no_browser_window"
@@ -213,17 +215,48 @@ $newTab = [bool]$payload.new_tab
 $browserNeedles = @('chrome', 'edge', 'firefox', 'brave', 'opera', 'vivaldi')
 $browserProcesses = @('chrome', 'msedge', 'firefox', 'brave', 'opera', 'vivaldi')
 
-# The host without "www." and without its TLD: a window title shows "YouTube",
-# not "youtube.com", so the short form is what can actually be matched.
-$hostLabel = $hostNeedle
-if ($hostLabel.StartsWith('www.')) { $hostLabel = $hostLabel.Substring(4) }
-$dot = $hostLabel.IndexOf('.')
-if ($dot -gt 0) { $hostLabel = $hostLabel.Substring(0, $dot) }
+# A page title rarely shows the full host ("Inbox - Gmail" for a mail host),
+# so match against the host, its un-prefixed form and its meaningful labels.
+$hostNeedles = @()
+$hostPatterns = @()
+if ($hostNeedle.Length -gt 0) {
+    $hostNeedles += $hostNeedle
+    $displayHost = $hostNeedle
+    if ($displayHost.StartsWith('www.')) { $displayHost = $displayHost.Substring(4) }
+    if ($displayHost.Length -gt 0 -and ($hostNeedles -notcontains $displayHost)) {
+        $hostNeedles += $displayHost
+    }
+    $labels = $displayHost.Split('.')
+    if ($labels.Length -gt 1) {
+        for ($i = 0; $i -lt ($labels.Length - 1); $i++) {
+            $label = $labels[$i]
+            if ($label.Length -eq 0) { continue }
+            if ($label.Length -ge 3) {
+                if ($hostNeedles -notcontains $label) { $hostNeedles += $label }
+            } else {
+                $pattern = '(^|[^a-z0-9])' + [regex]::Escape($label) + '([^a-z0-9]|$)'
+                if ($hostPatterns -notcontains $pattern) { $hostPatterns += $pattern }
+            }
+        }
+    }
+}
+
+function Test-HostMatch([string]$text) {
+    $lower = $text.ToLowerInvariant()
+    foreach ($needle in $hostNeedles) {
+        if ($lower.Contains($needle)) { return $true }
+    }
+    foreach ($pattern in $hostPatterns) {
+        if ($lower -match $pattern) { return $true }
+    }
+    return $false
+}
 
 function Get-BrowserName([string]$text) {
     $lower = $text.ToLowerInvariant()
     foreach ($needle in $browserNeedles) {
-        if ($lower.Contains($needle)) { return $needle }
+        $pattern = '(^|[^a-z0-9])' + [regex]::Escape($needle) + '([^a-z0-9]|$)'
+        if ($lower -match $pattern) { return $needle }
     }
     return ''
 }
@@ -272,12 +305,7 @@ if ($candidates.Count -eq 0) {
 # topmost candidate wins.
 $picked = $null
 foreach ($candidate in $candidates) {
-    $lower = $candidate.title.ToLowerInvariant()
-    if ($hostNeedle.Length -gt 0 -and $lower.Contains($hostNeedle)) {
-        $picked = $candidate
-        break
-    }
-    if ($hostLabel.Length -gt 0 -and $lower.Contains($hostLabel)) {
+    if (Test-HostMatch ([string]$candidate.title)) {
         $picked = $candidate
         break
     }
@@ -448,6 +476,9 @@ _MIN_DOMAIN_LABELS = 2
 _WRAPPER_LENGTH = 2
 _CONTROL_LIMIT = 0x20
 _DELETE_CODE = 0x7F
+# Characters that are already valid inside a URL; anything else (spaces,
+# non-ASCII, quotes) is percent-encoded so the browser receives one address.
+_URL_SAFE_CHARS = "%:/?#[]@!$&'()*+,;=-._~"
 
 
 def _looks_like_host(host: str) -> bool:
@@ -487,10 +518,8 @@ def _bare_url_candidate(value: str) -> str:
         host_head, _, port_tail = value.partition(":")
         if not host_head or not port_tail[:1].isdigit():
             raise _InvalidUrl
-    if "@" in value:
-        raise _InvalidUrl
     authority = re.split(r"[/?#]", value, maxsplit=1)[0]
-    if not authority:
+    if not authority or "@" in authority:
         raise _InvalidUrl
     host_part = authority
     if ":" in authority:
@@ -505,20 +534,40 @@ def _bare_url_candidate(value: str) -> str:
     return "https://" + value
 
 
+def _encode_url_tail(candidate: str) -> str:
+    """Percent-encode only the path/query/fragment, refusing spaces in the authority."""
+    marker = candidate.find("://")
+    if marker < 0:
+        raise _InvalidUrl
+    prefix = candidate[: marker + 3]
+    rest = candidate[marker + 3 :]
+    cut = len(rest)
+    for separator in "/?#":
+        index = rest.find(separator)
+        if 0 <= index < cut:
+            cut = index
+    authority = rest[:cut]
+    tail = rest[cut:]
+    if not authority or any(ch.isspace() for ch in authority):
+        raise _InvalidUrl
+    return prefix + authority + quote(tail, safe=_URL_SAFE_CHARS)
+
+
 def _normalize_url(raw: str) -> tuple[str, str]:
     """Return ``(absolute_url, host)`` for a web address, or raise ``ValueError``.
 
     Bare domains such as ``gmail.com`` or ``mail.google.com/mail/u/0/#inbox``
-    get an ``https://`` scheme; query strings and fragments stay byte-for-byte
-    intact. Non-web schemes (``javascript:``, ``file://``, ``chrome://`` and
-    friends) are refused instead of being guessed at.
+    get an ``https://`` scheme. Query strings and fragments are kept intact,
+    with spaces or other unsafe characters in the path/query/fragment
+    percent-encoded so search URLs such as ``google.com/search?q=best tech``
+    reach the browser as one valid address. Non-web schemes (``javascript:``,
+    ``file://``, ``chrome://``, ``mailto:`` and friends) are refused instead of
+    being guessed at.
     """
     value = _strip_url_wrappers(raw.strip())
     if not value or len(value) > _MAX_URL_LENGTH:
         raise _InvalidUrl
-    if any(
-        ch.isspace() or ord(ch) < _CONTROL_LIMIT or ord(ch) == _DELETE_CODE for ch in value
-    ):
+    if any(ord(ch) < _CONTROL_LIMIT or ord(ch) == _DELETE_CODE for ch in value):
         raise _InvalidUrl
 
     if _SCHEME_PREFIX.match(value):
@@ -530,6 +579,7 @@ def _normalize_url(raw: str) -> tuple[str, str]:
         candidate = "https:" + value
     else:
         candidate = _bare_url_candidate(value)
+    candidate = _encode_url_tail(candidate)
 
     try:
         parts = urlsplit(candidate)
@@ -554,31 +604,45 @@ def _host_of(url: str) -> str:
 
 
 def _display_host(host: str) -> str:
-    """"www.youtube.com" -> "youtube.com": what a person would say."""
+    """ "www.youtube.com" -> "youtube.com": what a person would say."""
     return host.removeprefix("www.")
 
 
 def _host_tokens(url: str) -> list[str]:
     """The memorable part of the host: "www.youtube.com" -> ["youtube"]."""
-    labels = [label for label in _host_of(url).split(".") if label and label != "www"]
+    host = _host_of(url)
+    if not host or _IPV4_RE.match(host):
+        return []
+    labels = [label for label in host.split(".") if label and label != "www"]
     if len(labels) > 1:
         labels = labels[:-1]  # the TLD says nothing about the page
-    return [label for label in labels if len(label) >= _MIN_TOKEN_LENGTH]
+    return labels
 
 
 def _query_tokens(url: str) -> list[str]:
-    """Words from the query string, the fallback proof that the page loaded."""
+    """Words from the query string, proof that the search page loaded."""
     try:
         query = urlsplit(url).query
     except ValueError:
         return []
+    if not query:
+        return []
     tokens: list[str] = []
-    for chunk in re.split(r"[&=+?#/]", query):
+    for chunk in re.split(r"[&=+?#/\s]+", unquote_plus(query)):
         for part in re.split(r"[^0-9a-z]+", chunk.lower()):
-            if len(part) >= _MIN_TOKEN_LENGTH and part not in tokens:
+            if len(part) >= _MIN_QUERY_TOKEN_LENGTH and part not in tokens:
                 tokens.append(part)
                 if len(tokens) >= _MAX_QUERY_TOKENS:
                     return tokens
+    return tokens
+
+
+def _verification_tokens(url: str) -> list[str]:
+    """Host labels plus query words: either can prove a page is the right one."""
+    tokens = _host_tokens(url)
+    for token in _query_tokens(url):
+        if token not in tokens:
+            tokens.append(token)
     return tokens
 
 
@@ -596,7 +660,17 @@ def _page_title(title: str) -> str:
 
 def _title_matches(title: str, tokens: Sequence[str]) -> bool:
     lower = title.lower()
-    return any(token in lower for token in tokens)
+    for token in tokens:
+        needle = token.lower()
+        if not needle:
+            continue
+        if len(needle) <= _SHORT_TOKEN_LENGTH:
+            pattern = rf"(?<![0-9a-z]){re.escape(needle)}(?![0-9a-z])"
+            if re.search(pattern, lower):
+                return True
+        elif needle in lower:
+            return True
+    return False
 
 
 # ── PowerShell bridges (each one is a fixed script) ─────────────────────
@@ -631,7 +705,7 @@ def _await_title(url: str, *, before_title: str = "") -> str | None:
     Google page can contain the word "google" while a mail.google.com address
     is still loading, so the title has to change as well as match.
     """
-    tokens = _host_tokens(url) or _query_tokens(url)
+    tokens = _verification_tokens(url)
     if not tokens:
         return None
     baseline = _page_title(before_title).strip().lower()
@@ -816,9 +890,7 @@ class BrowseTo(Tool):
                 ok=True,
                 verdict="unverified",
                 error_code="navigation_unverified",
-                message=(
-                    f"I sent the address to {label} but could not confirm the page loaded."
-                ),
+                message=(f"I sent the address to {label} but could not confirm the page loaded."),
                 result=result,
             )
         where = "in a new tab" if result["new_tab"] else "in the window you already had open"
@@ -839,10 +911,10 @@ def register(registry: ToolRegistry) -> None:
             ToolDefinition(
                 id="browse_to",
                 description=(
-                    "Open a web address in the browser window the user already has "
-                    "open, in the same tab, instead of spawning another tab or window. "
-                    "The foreground window title is checked afterwards to confirm the "
-                    "page loaded."
+                    "Open a web address or search URL in the browser window the user "
+                    "already has open, in the same tab unless new_tab is true, instead "
+                    "of spawning another window. The foreground window title is checked "
+                    "afterwards to confirm the page loaded."
                 ),
                 input_schema={
                     "type": "object",
@@ -850,8 +922,11 @@ def register(registry: ToolRegistry) -> None:
                         "url": {
                             "type": "string",
                             "description": (
-                                "Absolute http or https address, including any search "
-                                "query the user asked for."
+                                "Web address, including any search query the user asked "
+                                "for. An http or https scheme is optional: both "
+                                "https://www.google.com/search?q=cats and "
+                                "google.com/search?q=cats are accepted; query strings "
+                                "and fragments are preserved."
                             ),
                         },
                         "title": {

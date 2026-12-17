@@ -337,3 +337,165 @@ async def test_structured_empty_text_triggers_fallback_and_recovers() -> None:
     assert proposal["tool_calls"] == [
         {"tool_id": "demo", "arguments": {"text": "recovered"}}
     ]
+
+
+@pytest.mark.asyncio
+async def test_fallback_prompt_contains_compact_json_example() -> None:
+    llm = _ErrorThenStreamProvider("Just a plain answer.")
+    orch = _orchestrator(llm)
+
+    await orch._request_tool_proposal([], "r1", model="m")  # noqa: SLF001
+
+    assert llm.stream_messages is not None
+    instruction = str(llm.stream_messages[-1]["content"])
+    assert '{"tool_calls":[{"tool_id":"...","arguments":{...}}],"text":""}' in instruction
+    assert "no markdown fences" in instruction
+    assert '{"tool_calls":[],"text":"<one short spoken sentence>"}' in instruction
+
+
+@pytest.mark.asyncio
+async def test_structured_text_action_json_recovers_without_fallback_call() -> None:
+    llm = _StructuredThenWouldStream(
+        {
+            "tool_calls": [],
+            "text": '```json\n{"action": "demo", "args": {"text": "from text"}}\n```',
+        }
+    )
+    orch = _orchestrator(llm)
+
+    proposal = await orch._request_tool_proposal([], "r1", model="m")  # noqa: SLF001
+
+    assert proposal == {
+        "tool_calls": [{"tool_id": "demo", "arguments": {"text": "from text"}}],
+        "text": "",
+    }
+    assert llm.stream_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_fallback_recovers_fenced_action_json_tool_call() -> None:
+    llm = _ErrorThenStreamProvider(
+        '```json\n{"action": "demo", "args": {"text": "fallback action"}}\n```'
+    )
+    orch = _orchestrator(llm)
+
+    proposal = await orch._request_tool_proposal([], "r1", model="m")  # noqa: SLF001
+
+    assert proposal == {
+        "tool_calls": [{"tool_id": "demo", "arguments": {"text": "fallback action"}}],
+        "text": "",
+    }
+    assert llm.stream_calls == 1
+
+
+@pytest.mark.asyncio
+async def test_handle_tool_category_recovers_action_json_from_proposal_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    llm = _StructuredThenWouldStream({})
+    orch = _orchestrator(llm)
+
+    async def _text_only(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        del args, kwargs
+        return {
+            "tool_calls": [],
+            "text": '```json\n{"action": "demo", "args": {"text": "late"}}\n```',
+        }
+
+    monkeypatch.setattr(orch, "_request_tool_proposal", _text_only)
+    turn = TurnRecord(
+        request_id="r1",
+        conversation_id="c1",
+        user_input="echo late",
+        category="local_action",
+    )
+    events: list[AssistantEvent] = []
+
+    should_stop, response = await orch._handle_tool_category(  # noqa: SLF001
+        messages=[],
+        category="local_action",
+        context={},
+        request_id="r1",
+        conversation_id="c1",
+        turn=turn,
+        events=events,
+        model="m",
+    )
+
+    assert should_stop is True
+    assert response == "Echoed late."
+    assert turn.tool_results[0]["tool_id"] == "demo"
+    assert "{" not in response
+    assert llm.stream_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_fenced_action_json_for_open_application_executes_with_spoken_result() -> None:
+    received: list[dict[str, Any]] = []
+
+    class _OpenTool(Tool):
+        def execute(self, args: dict[str, Any]) -> ToolResult:
+            received.append(dict(args))
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=True,
+                result={"name": args.get("name", ""), "launched": True},
+                verdict="done",
+                message=None,
+            )
+
+    registry = ToolRegistry()
+    registry.register(
+        _OpenTool(
+            ToolDefinition(
+                id="open_application",
+                description="launch an application",
+                input_schema={
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}},
+                    "required": ["name"],
+                    "additionalProperties": False,
+                },
+                result_schema={"type": "object"},
+                risk_level=RiskLevel.LEVEL_1,
+                permission_category="apps:launch",
+                timeout_s=5.0,
+            )
+        )
+    )
+    llm = _StructuredThenWouldStream(
+        {
+            "tool_calls": [],
+            "text": (
+                '```json\n{"action": "open_application", '
+                '"args": {"application": "Excel", "mode": "new_window"}}\n```'
+            ),
+        }
+    )
+    orch = _orchestrator(llm, registry=registry)
+    turn = TurnRecord(
+        request_id="r1",
+        conversation_id="c1",
+        user_input="open Excel",
+        category="local_action",
+    )
+    events: list[AssistantEvent] = []
+
+    should_stop, response = await orch._handle_tool_category(  # noqa: SLF001
+        messages=[],
+        category="local_action",
+        context={},
+        request_id="r1",
+        conversation_id="c1",
+        turn=turn,
+        events=events,
+        model="m",
+    )
+
+    assert should_stop is True
+    assert response == "Opened Excel."
+    assert received == [{"name": "Excel"}]
+    assert turn.tool_results[0]["args"] == {"name": "Excel"}
+    assert llm.stream_calls == 0
+    transcripts = [event for event in events if isinstance(event, TranscriptEvent)]
+    assert transcripts and "{" not in transcripts[0].text

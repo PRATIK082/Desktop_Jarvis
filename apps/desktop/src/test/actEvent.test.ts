@@ -87,7 +87,7 @@ describe("assistant store tool_result routing", () => {
     const messages = useAssistantStore.getState().messages;
     expect(messages).toHaveLength(1);
     expect(messages[0].role).toBe("system");
-    expect(messages[0].text).toBe("Tool act: completed");
+    expect(messages[0].text).toBe("Tool act: completed — 1 action");
   });
 
   it("updates act pending confirmation from the act tool_result", () => {
@@ -132,7 +132,11 @@ describe("assistant store tool_result routing", () => {
       type: "tool_result",
       tool_id: "open_application",
       success: true,
-      result: ACT_RESULT,
+      result: {
+        application: "Excel",
+        path: "C:\\Program Files\\Microsoft Office\\EXCEL.EXE",
+        launched: true,
+      },
       duration_ms: 4,
       request_id: "req-3",
       verdict: "done",
@@ -148,7 +152,9 @@ describe("assistant store tool_result routing", () => {
 
     const messages = useAssistantStore.getState().messages;
     expect(messages).toHaveLength(1);
-    expect(messages[0].text).toBe("Tool open_application: completed");
+    expect(messages[0].text).toBe(
+      "Tool open_application: completed — launched Excel (C:\\Program Files\\Microsoft Office\\EXCEL.EXE)",
+    );
   });
 
   it("ignores malformed act results without losing existing state", () => {

@@ -18,7 +18,10 @@ import {
 } from "lucide-react";
 import type { ClockEntry } from "../../../../../packages/contracts/src/index.ts";
 import { useActStore } from "../../stores/act";
-import { useAssistantStore } from "../../stores/assistant";
+import {
+  useAssistantStore,
+  stripAssistantToolBlocks,
+} from "../../stores/assistant";
 import { TaskSteps } from "./TaskSteps";
 import { ModeSwitcher } from "./ModeSwitcher";
 import { MODE_META, formatDuration } from "./format";
@@ -263,6 +266,7 @@ export function CommandRail({ className = "" }: { className?: string }) {
     latencyMetrics,
     setActiveScreen,
   } = assistant;
+  const visibleStreaming = stripAssistantToolBlocks(streamingText);
   const {
     mode,
     pending,
@@ -317,7 +321,7 @@ export function CommandRail({ className = "" }: { className?: string }) {
     voiceState === "thinking" ||
     voiceState === "speaking" ||
     isSpeaking ||
-    streamingText.trim().length > 0 ||
+    visibleStreaming.trim().length > 0 ||
     state === "thinking" ||
     state === "speaking" ||
     state === "transcribing"
@@ -360,8 +364,8 @@ export function CommandRail({ className = "" }: { className?: string }) {
       voiceState === "arming" ? "Opening microphone…" : "Listening…";
   } else if (companionState === "thinking") {
     companionDetail = snippet(
-      streamingText.trim()
-        ? streamingText
+      visibleStreaming.trim()
+        ? visibleStreaming
         : isSpeaking || voiceState === "speaking"
           ? "Speaking…"
           : "Thinking…",

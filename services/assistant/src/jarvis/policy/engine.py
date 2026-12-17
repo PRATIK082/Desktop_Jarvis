@@ -67,6 +67,9 @@ _AUTO_ALLOW_LEVEL2: dict[str, str] = {
     "lock_workstation": "system:control",
     "press_keys": "input:control",
     "type_text": "input:control",
+    # Editor/IDE control (open/quick-open/find/switch tab/save) is the same
+    # reversible desktop-input class as typing or pressing keys.
+    "editor_control": "input:control",
     # Clicking at explicit coordinates or an item the user pointed at ("open
     # the second result", "click Save As") is the same class of reversible
     # action as pressing a key.

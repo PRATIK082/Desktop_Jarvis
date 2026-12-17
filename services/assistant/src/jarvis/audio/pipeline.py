@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import re
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -56,6 +57,31 @@ from jarvis.state import (
     WAKE_WORD_LISTENING,
     StateMachine,
 )
+
+# Fenced blocks and tool-shaped JSON must never be read aloud by TTS. This
+# mirrors the orchestrator's speech guard without depending on its internals.
+_FENCED_BLOCK = re.compile(r"(?:```.*?(?:```|$)|~~~.*?(?:~~~|$))", re.DOTALL)
+_PSEUDO_TOOL_JSON = re.compile(
+    r"\{\s*[\"'](?:verdict|tool_calls?|tool_call|tool_id|tool|args|arguments"
+    r"|action|name|script|parameters)[\"']\s*:",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_spoken_text(text: str) -> str:
+    """Strip fenced blocks and pseudo tool JSON before text reaches TTS."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    if _PSEUDO_TOOL_JSON.search(cleaned):
+        return ""
+    if "```" not in cleaned and "~~~" not in cleaned:
+        return cleaned
+    cleaned = _FENCED_BLOCK.sub(" ", cleaned)
+    cleaned = " ".join(cleaned.split())
+    if not cleaned or _PSEUDO_TOOL_JSON.search(cleaned):
+        return ""
+    return cleaned
 
 
 class VoicePipeline:
@@ -400,15 +426,34 @@ class VoicePipeline:
         _ = event
 
     def _extract_final_answer(self, events: list[Any]) -> str:
-        """Extract the final assistant text from orchestration events."""
-        parts: list[str] = []
+        """Extract one sanitized assistant answer for TTS.
+
+        The final assistant transcript wins when present; streamed deltas are
+        only used as a fallback so the same reply is never spoken twice. User
+        transcripts and tool JSON/code fences are never spoken.
+        """
+        final_texts: list[str] = []
+        stream_parts: list[str] = []
         for event in events:
             etype = getattr(event, "type", "")
             if etype == "stream_chunk":
-                parts.append(getattr(event, "delta", ""))
+                delta = getattr(event, "delta", "")
+                if isinstance(delta, str):
+                    stream_parts.append(delta)
             elif etype == "transcript" and getattr(event, "is_final", False):
-                parts.append(getattr(event, "text", ""))
-        return "".join(parts).strip()
+                role = getattr(event, "role", None)
+                if role is not None and role != "assistant":
+                    continue
+                text = getattr(event, "text", "")
+                if isinstance(text, str):
+                    final_texts.append(text)
+        for text in reversed(final_texts):
+            cleaned = _sanitize_spoken_text(text)
+            if cleaned:
+                return cleaned
+        if stream_parts:
+            return _sanitize_spoken_text("".join(stream_parts))
+        return ""
 
     @property
     def latency_metrics(self) -> dict[str, float]:

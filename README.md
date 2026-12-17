@@ -189,6 +189,14 @@ scripts. Benign desktop steps are auto-allowed. Level 3 destructive tools
 (such as `close_application`) require an approval card; and the safety gate
 pauses risky steps for an explicit on-screen countdown confirmation.
 
+Editor/IDE control: the `editor_control` tool runs `open_file`, `quick_open`,
+`find_text`, `switch_tab`, `save`, `new_file`, `close_tab` and `run_command`
+actions against the active editor window (VS Code by default). It is
+auto-allowed input control (`input:control`): every shortcut comes from fixed
+module constants, typed values are passed as data rather than script text, and
+file paths and launch arguments are validated/resolved before anything is sent
+or opened.
+
 Example voice workflow:
 
 1. Say or type: "Open Notepad and type a short note, then save it to my

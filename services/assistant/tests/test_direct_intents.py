@@ -150,6 +150,19 @@ def test_offline_failure_says_what_is_needed() -> None:
     assert "internet connection" in format_direct_result(intent, failure)
 
 
+def test_direct_launch_without_message_uses_structured_result_detail() -> None:
+    intent = DirectIntent("launch_app", {"name": "Excel"})
+    result = ToolResult(
+        tool_id="launch_app",
+        ok=True,
+        verdict="done",
+        result={"name": "Excel", "launched": True},
+    )
+    spoken = format_direct_result(intent, result)
+    assert "Excel" in spoken
+    assert spoken != "Done."
+
+
 def test_a_named_sheet_is_planned_without_the_model() -> None:
     # "create a new sheet named Pratik" used to reach the model, which replied
     # with a planning trace instead of creating anything.

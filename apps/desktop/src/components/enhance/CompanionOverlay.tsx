@@ -13,7 +13,10 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import { useActStore } from "../../stores/act";
-import { useAssistantStore } from "../../stores/assistant";
+import {
+  useAssistantStore,
+  stripAssistantToolBlocks,
+} from "../../stores/assistant";
 import { MODE_META } from "./format";
 
 type CompanionState =
@@ -71,6 +74,7 @@ export function CompanionOverlay({ className = "" }: CompanionOverlayProps) {
   const assistantState = useAssistantStore((state) => state.state);
   const isSpeaking = useAssistantStore((state) => state.isSpeaking);
   const streamingText = useAssistantStore((state) => state.streamingText);
+  const visibleStreaming = stripAssistantToolBlocks(streamingText);
   const setIsSpeaking = useAssistantStore((state) => state.setIsSpeaking);
 
   const mode = useActStore((state) => state.mode);
@@ -114,7 +118,7 @@ export function CompanionOverlay({ className = "" }: CompanionOverlayProps) {
     voiceState === "thinking" ||
     voiceState === "speaking" ||
     isSpeaking ||
-    streamingText.trim().length > 0 ||
+    visibleStreaming.trim().length > 0 ||
     assistantState === "thinking" ||
     assistantState === "speaking" ||
     assistantState === "transcribing";
@@ -190,8 +194,8 @@ export function CompanionOverlay({ className = "" }: CompanionOverlayProps) {
     );
   } else if (state === "thinking") {
     detail = snippet(
-      streamingText.trim()
-        ? streamingText
+      visibleStreaming.trim()
+        ? visibleStreaming
         : speakingNow
           ? "Speaking…"
           : "Thinking…",

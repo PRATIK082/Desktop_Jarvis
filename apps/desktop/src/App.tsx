@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useAssistantStore, buildUserInputPayload } from "./stores/assistant";
+import {
+  useAssistantStore,
+  buildUserInputPayload,
+  stripAssistantToolBlocks,
+} from "./stores/assistant";
 import type { TurnMode } from "./stores/assistant";
 import {
   LeftNav,
@@ -29,7 +33,11 @@ import type { AssistantEvent } from "../../../packages/contracts/src/index.ts";
 import { useAudioLevel } from "./hooks/useAudioLevel";
 import { useLayoutPrefs } from "./hooks/useLayoutPrefs";
 import { isChatCapableModel } from "./models";
-import { splitForSpeech } from "./speech";
+import {
+  sanitizeSpeechText,
+  splitForSpeech,
+  stableSpeechPrefix,
+} from "./speech";
 import {
   ACCENT_PRESETS,
   applyAccent,
@@ -177,6 +185,11 @@ export default function App() {
   // hands-free echo gate in Layout never opens the mic over our own TTS.
   const ttsBufferRef = useRef("");
   const ttsStreamedRef = useRef(false);
+  // Raw stream deltas accumulated and the sanitized offset already forwarded
+  // to ttsBufferRef. Sanitizing the cumulative stream keeps a tool-call block
+  // split across chunks from leaking into speech.
+  const ttsRawStreamRef = useRef("");
+  const ttsRawSpokenLenRef = useRef(0);
   const speechSafetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
@@ -205,6 +218,8 @@ export default function App() {
       ttsLastActivityRef.current = 0;
       ttsBufferRef.current = "";
       ttsStreamedRef.current = false;
+      ttsRawStreamRef.current = "";
+      ttsRawSpokenLenRef.current = 0;
       setIsSpeaking(false);
       setSpeechSettledAt(Date.now());
       setSpeechCancelled(cancelled);
@@ -258,10 +273,7 @@ export default function App() {
 
   const enqueueSpeech = useCallback(
     (text: string) => {
-      const clean = text
-        .replace(/<think>[\s\S]*?<\/think>/gi, "")
-        .replace(/<\/?think>/gi, "")
-        .trim();
+      const clean = sanitizeSpeechText(text);
       if (!clean || !speechEnabled || muted || !("speechSynthesis" in window))
         return;
       setIsSpeaking(true);
@@ -325,12 +337,15 @@ export default function App() {
   // Feed streamed answer deltas: every completed sentence is spoken at once.
   const feedSpeechStream = useCallback(
     (delta: string) => {
-      const cleanDelta = delta
-        .replace(/<think>[\s\S]*?<\/think>/gi, "")
-        .replace(/<\/?think>/gi, "");
-      if (!cleanDelta) return;
+      if (!delta) return;
+      const raw = ttsRawStreamRef.current + delta;
+      ttsRawStreamRef.current = raw;
+      const cleanStream = stableSpeechPrefix(raw);
+      const fresh = cleanStream.slice(ttsRawSpokenLenRef.current);
+      if (!fresh) return;
+      ttsRawSpokenLenRef.current = cleanStream.length;
       ttsStreamedRef.current = true;
-      ttsBufferRef.current += cleanDelta;
+      ttsBufferRef.current += fresh;
       const buf = ttsBufferRef.current;
       const boundary = /[.!?](?=\s|$)|\n/g;
       let lastEnd = -1;
@@ -357,9 +372,9 @@ export default function App() {
       ttsStreamedRef.current = false;
       const tail = ttsBufferRef.current;
       ttsBufferRef.current = "";
-      const cleanFull = fullText
-        .replace(/<think>[\s\S]*?<\/think>/gi, "")
-        .replace(/<\/?think>/gi, "");
+      ttsRawStreamRef.current = "";
+      ttsRawSpokenLenRef.current = 0;
+      const cleanFull = sanitizeSpeechText(fullText);
       // The whole reply is the reference text for the echo guard, not just
       // the last streamed sentence.
       if (cleanFull.trim()) setLastSpokenReply(cleanFull);
@@ -1027,7 +1042,8 @@ function relativeTime(iso: string): string {
 
 function ConversationsScreen() {
   const messages = useAssistantStore((s) => s.messages);
-  const streamingText = useAssistantStore((s) => s.streamingText);
+  const rawStreamingText = useAssistantStore((s) => s.streamingText);
+  const streamingText = stripAssistantToolBlocks(rawStreamingText);
   const liveTranscript = useAssistantStore((s) => s.liveTranscript);
   const activeConversationId = useAssistantStore((s) => s.activeConversationId);
   const conversationSessions = useAssistantStore((s) => s.conversationSessions);

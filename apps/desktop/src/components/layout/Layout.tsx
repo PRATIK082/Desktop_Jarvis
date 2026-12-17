@@ -18,6 +18,7 @@ import {
   useAssistantStore,
   voiceStateShowsListening,
   voiceStateTimeout,
+  stripAssistantToolBlocks,
 } from "../../stores/assistant";
 import type { TurnMode, VoiceState } from "../../stores/assistant";
 import { useActStore } from "../../stores/act";
@@ -2447,6 +2448,7 @@ export function HomeDashboard({
   const micReady = micPermissionGranted && micEnabled;
   const activeState = (state ?? "idle").replace(/_/g, " ");
   const recentMessages = messages.slice(-5);
+  const visibleStreaming = stripAssistantToolBlocks(streamingText);
   const stateTone =
     state === "error"
       ? "error"
@@ -2619,7 +2621,7 @@ export function HomeDashboard({
           aria-live="polite"
           aria-label="Recent conversation"
         >
-          {recentMessages.length === 0 && !streamingText ? (
+          {recentMessages.length === 0 && !visibleStreaming ? (
             <div className="hud-empty">
               <MessageSquare className="h-5 w-5" aria-hidden="true" />
               <p className="text-sm font-medium text-slate-300">
@@ -2640,11 +2642,11 @@ export function HomeDashboard({
                   <p className="command-stream-text">{message.text}</p>
                 </li>
               ))}
-              {streamingText ? (
+              {visibleStreaming ? (
                 <li className="command-stream-row command-stream-row-assistant">
                   <span className="command-stream-role">assistant</span>
                   <p className="command-stream-text">
-                    {streamingText}
+                    {visibleStreaming}
                     <span className="typing-cursor" aria-hidden="true" />
                   </p>
                 </li>

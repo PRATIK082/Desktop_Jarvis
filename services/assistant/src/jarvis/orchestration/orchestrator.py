@@ -152,14 +152,213 @@ _BARE_VERDICTS = frozenset({"done", "unverified", "failed", "ask", "started"})
 # Three identical sentences means the model is looping, not answering.
 _MAX_SENTENCE_REPEATS = 3
 # A model that cannot reach a tool sometimes writes the call out as text
-# instead ("```json { "verdict": "started" } ```"), and the speaker read that
+# instead ("```json { "verdict": "started" } ```" or
+# '{"action": "get_top_news", "args": {...}}'), and the speaker read that
 # JSON aloud. Any object shaped like a tool call means the whole message is a
 # failed attempt rather than an answer.
 _PSEUDO_TOOL_JSON = re.compile(
-    r"\{\s*\"(?:verdict|tool_calls?|tool_id|tool|args|name)\"\s*:",
+    r"\{\s*[\"'](?:verdict|tool_calls?|tool_call|tool_id|tool|args|arguments"
+    r"|action|script|parameters)[\"']\s*:"
+    r"|\{\s*[\"']name[\"']\s*:\s*[\"']"
+    r"(?:act|demo|open|launch|close|read|write|list|get|set|create|delete|move"
+    r"|copy|find|search|click|type|press|run|play|focus|arrange|toggle"
+    r"|editor|office|user_data|web|browse|grant|lock|sleep|battery)"
+    r"[a-z0-9_]*[\"']\s*\}",
     re.IGNORECASE,
 )
-_FENCED_BLOCK = re.compile(r"```.*?(?:```|$)", re.DOTALL)
+_FENCED_BLOCK = re.compile(
+    r"(?:```.*?(?:```|$)|~~~.*?(?:~~~|$))",
+    re.DOTALL,
+)
+_FALLBACK_APOLOGY = "Sorry, I didn't catch that. Could you say it again?"
+_JSON_STREAM_HOLD_MAX_CHARS = 4000
+_FENCE_LEN = 3
+
+
+def _contains_tool_json(text: str) -> bool:
+    """True when text contains a raw JSON object shaped like a tool call."""
+    return bool(_PSEUDO_TOOL_JSON.search(text or ""))
+
+
+def _contains_code_fence(text: str) -> bool:
+    """True when text contains a markdown code fence."""
+    value = text or ""
+    return "```" in value or "~~~" in value
+
+
+def _json_prefix_end(text: str) -> int:
+    """Return the index after a balanced leading JSON object/array, else -1."""
+    if not text or text[0] not in "{[":
+        return -1
+    stack: list[str] = []
+    in_string = False
+    escaped = False
+    quote = ""
+    for index, char in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                in_string = False
+            continue
+        if char in "\"'":
+            in_string = True
+            quote = char
+        elif char == "{":
+            stack.append("}")
+        elif char == "[":
+            stack.append("]")
+        elif char in "}]":
+            if not stack or stack[-1] != char:
+                return -1
+            stack.pop()
+            if not stack:
+                return index + 1
+    return -1
+
+
+def _json_prefix_complete(text: str) -> bool:
+    """True once a leading JSON object/array has balanced delimiters."""
+    return _json_prefix_end(text) > 0
+
+
+def _should_hold_stream_prefix(text: str) -> bool:
+    """Hold a streamed opening that may be a JSON tool call or code fence."""
+    stripped = text.lstrip()
+    if not stripped:
+        return True
+    if stripped.startswith(("```", "~~~")):
+        fence = stripped[:3]
+        if stripped.find(fence, 3) >= 0:
+            return False
+        return len(stripped) < _JSON_STREAM_HOLD_MAX_CHARS
+    if stripped.startswith(("{", "[")):
+        if _json_prefix_complete(stripped):
+            return False
+        return len(stripped) < _JSON_STREAM_HOLD_MAX_CHARS
+    return False
+
+
+def _next_stream_block(  # noqa: PLR0911, PLR0912 - small stream scanner
+    text: str, *, final: bool
+) -> tuple[int, str] | None:
+    """Find the next fence or potential JSON object in streamed text."""
+    length = len(text)
+    for index, char in enumerate(text):
+        if text.startswith("```", index) or text.startswith("~~~", index):
+            return index, "fence"
+        if char not in "{[":
+            continue
+        if index == length - 1:
+            if not final:
+                return index, "hold"
+            continue
+        probe = index + 1
+        while probe < length and text[probe].isspace():
+            probe += 1
+        if probe >= length:
+            if not final:
+                return index, "hold"
+            continue
+        if text[probe] in "\"'":
+            return index, "json"
+        if text[probe] in "{[":
+            return index, "json"
+    if not final:
+        run_start = length
+        while run_start > 0 and text[run_start - 1] in "`~":
+            run_start -= 1
+        if 0 < length - run_start < _FENCE_LEN:
+            return run_start, "hold"
+    return None
+
+
+class _StreamingSpeechSanitizer:  # noqa: PLR0912 - incremental block state machine
+    """Incrementally drop tool JSON and tool-shaped fences from a live stream.
+
+    Normal prose is released as soon as it is safe. Fence markers and JSON
+    object/array prefixes are held until the block resolves; ordinary code
+    fences are preserved, while tool-shaped JSON blocks are suppressed.
+    """
+
+    def __init__(self) -> None:
+        self._pending = ""
+        self._mode = "text"
+        self._fence_char = ""
+        self._max_hold = _JSON_STREAM_HOLD_MAX_CHARS
+
+    def feed(self, delta: str) -> str:
+        if not delta:
+            return ""
+        self._pending += delta
+        return self._drain(final=False)
+
+    def flush(self) -> str:
+        return self._drain(final=True)
+
+    def _drain(self, *, final: bool) -> str:  # noqa: PLR0912, PLR0915
+        out: list[str] = []
+        while True:
+            if self._mode == "fence":
+                marker = self._fence_char * 3
+                close = self._pending.find(marker, 3)
+                if close >= 0:
+                    end = close + 3
+                    block = self._pending[:end]
+                    self._pending = self._pending[end:]
+                    self._mode = "text"
+                    if not _contains_tool_json(block):
+                        out.append(block)
+                    continue
+                if final or len(self._pending) >= self._max_hold:
+                    block = self._pending
+                    self._pending = ""
+                    self._mode = "text"
+                    if not _contains_tool_json(block):
+                        out.append(block)
+                    continue
+                break
+            if self._mode == "json":
+                end = _json_prefix_end(self._pending)
+                if end > 0:
+                    block = self._pending[:end]
+                    self._pending = self._pending[end:]
+                    self._mode = "text"
+                    if not _contains_tool_json(block):
+                        out.append(block)
+                    continue
+                if final or len(self._pending) >= self._max_hold:
+                    block = self._pending
+                    self._pending = ""
+                    self._mode = "text"
+                    if not _contains_tool_json(block):
+                        out.append(block)
+                    continue
+                break
+            if not self._pending:
+                break
+            found = _next_stream_block(self._pending, final=final)
+            if found is None:
+                out.append(self._pending)
+                self._pending = ""
+                break
+            index, kind = found
+            if index > 0:
+                out.append(self._pending[:index])
+                self._pending = self._pending[index:]
+            if kind == "hold":
+                if final:
+                    out.append(self._pending)
+                    self._pending = ""
+                break
+            if kind == "fence":
+                self._fence_char = self._pending[0]
+                self._mode = "fence"
+                continue
+            self._mode = "json"
+        return "".join(out)
 
 
 def _sentence_fingerprints(sentences: list[str]) -> list[str]:
@@ -205,7 +404,7 @@ def _plain_retry_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]
     ]
 
 
-def clean_spoken_text(text: str) -> str:  # noqa: PLR0911 - early exits are the policy
+def clean_spoken_text(text: str) -> str:  # noqa: PLR0911, PLR0912 - early exits are the policy
     """Strip leaked model planning/repetition from a user-facing answer.
 
     Returns an empty string when nothing legitimate survives, so the caller
@@ -214,12 +413,22 @@ def clean_spoken_text(text: str) -> str:  # noqa: PLR0911 - early exits are the 
     cleaned = (text or "").strip()
     if not cleaned:
         return ""
-    if _PSEUDO_TOOL_JSON.search(cleaned):
+    if _contains_tool_json(cleaned):
         # The model described a tool call instead of making one; the sentence
         # around it is narration, so nothing here may be spoken.
         return ""
-    cleaned = _FENCED_BLOCK.sub(" ", cleaned).strip()
+    # Preserve ordinary code fences verbatim while cleaning the prose around
+    # them. Only tool-shaped JSON blocks are rejected above.
+    fences: list[str] = []
+
+    def _mask_fence(match: re.Match[str]) -> str:
+        fences.append(match.group(0))
+        return f"\x00JARVIS_CODE_{len(fences) - 1}\x00"
+
+    cleaned = _FENCED_BLOCK.sub(_mask_fence, cleaned).strip()
     if not cleaned:
+        return ""
+    if _contains_tool_json(cleaned):
         return ""
     if cleaned.strip(" .!\"'").lower() in _BARE_VERDICTS:
         return ""
@@ -247,6 +456,12 @@ def clean_spoken_text(text: str) -> str:  # noqa: PLR0911 - early exits are the 
         seen.add(fingerprint)
         kept.append(stripped)
     result = " ".join(kept).strip()
+    if fences:
+        result = re.sub(
+            r"\x00JARVIS_CODE_(\d+)\x00",
+            lambda match: fences[int(match.group(1))],
+            result,
+        )
     if result.strip(" .!\"'").lower() in _BARE_VERDICTS:
         return ""
     return result
@@ -270,7 +485,172 @@ def honest_tool_reply(tool_id: str, verdict: str, message: str | None) -> str:
     return f"{base}: {detail}" if detail else f"{base}."
 
 
-def spoken_tool_success(message: str | None) -> str:
+_GENERIC_SUCCESS_MESSAGES = frozenset(
+    {
+        "",
+        "done",
+        "all done",
+        "ok",
+        "okay",
+        "success",
+        "successful",
+        "completed",
+        "complete",
+        "finished",
+        "operation completed",
+        "task completed",
+        "action completed",
+        "completed successfully",
+        "successfully completed",
+    }
+)
+
+
+def _is_generic_success_message(message: str | None) -> bool:
+    """True when a tool message carries no useful detail of its own."""
+    if message is None:
+        return True
+    stripped = re.sub(r"[\s.!]+$", "", str(message).strip().lower())
+    return stripped in _GENERIC_SUCCESS_MESSAGES
+
+
+def _first_result_text(data: dict[str, Any], keys: tuple[str, ...]) -> str:
+    for key in keys:
+        value = data.get(key)
+        if isinstance(value, str):
+            cleaned = " ".join(value.split())
+            if cleaned:
+                return cleaned
+    return ""
+
+
+def _result_titles(items: list[Any]) -> list[str]:
+    titles: list[str] = []
+    seen: set[str] = set()
+    for item in items:
+        title = ""
+        if isinstance(item, str):
+            title = " ".join(item.split())
+        elif isinstance(item, dict):
+            for key in ("title", "headline", "name", "text"):
+                value = item.get(key)
+                if isinstance(value, str) and value.strip():
+                    title = " ".join(value.split())
+                    break
+        if title and title not in seen:
+            seen.add(title)
+            titles.append(title)
+    return titles
+
+
+_OPENING_TOOL_IDS = frozenset(
+    {
+        "open_application",
+        "launch_app",
+        "open_url",
+        "browse_to",
+        "open_web_browser",
+        "open_in_editor",
+        "open_folder",
+        "editor_control",
+    }
+)
+
+
+def _summarize_tool_result(result: ToolResult) -> str:  # noqa: PLR0911, PLR0912, PLR0915
+    """Build a useful spoken sentence from a structured tool result."""
+    data = result.result if isinstance(result.result, dict) else {}
+    if not data:
+        return ""
+    raw_items = data.get("items")
+    if not isinstance(raw_items, list):
+        raw_items = data.get("results") if isinstance(data.get("results"), list) else None
+    if raw_items is not None:
+        titles = _result_titles(raw_items)
+        if titles:
+            raw_count = data.get("count")
+            count = raw_count if isinstance(raw_count, int) and raw_count > 0 else len(titles)
+            query = _first_result_text(data, ("query", "topic"))
+            if result.tool_id == "get_top_news":
+                lead = f"Here are the top {count} headlines"
+                lead += f" about {query}" if query else ""
+            else:
+                lead = f"I found {count} results"
+                lead += f" for {query}" if query else ""
+            shown = titles[:5]
+            body = "; ".join(shown)
+            hidden = count - len(shown)
+            if hidden > 0:
+                body += f"; and {hidden} more"
+            return f"{lead}: {body}."
+        if result.tool_id == "get_top_news":
+            query = _first_result_text(data, ("query", "topic"))
+            if query:
+                return f"I could not find any headlines about {query}."
+            return "I could not find any headlines."
+        return "I found no results."
+    annotations = data.get("annotations")
+    if isinstance(annotations, list) and annotations:
+        labels: list[str] = []
+        for annotation in annotations:
+            if isinstance(annotation, str):
+                label = " ".join(annotation.split())
+            elif isinstance(annotation, dict):
+                label = _first_result_text(annotation, ("text", "label", "kind"))
+            else:
+                label = ""
+            if label and label not in labels:
+                labels.append(label)
+        count = len(annotations)
+        noun = "annotation" if count == 1 else "annotations"
+        if labels:
+            return f"Added {count} {noun}: " + "; ".join(labels[:5]) + "."
+        return f"Added {count} {noun} on screen."
+    outcomes = data.get("outcomes")
+    if isinstance(outcomes, list):
+        for outcome in reversed(outcomes):
+            if not isinstance(outcome, dict) or outcome.get("status") != "done":
+                continue
+            message = _first_result_text(outcome, ("message",))
+            if message:
+                return message
+    done_text = _first_result_text(data, ("done", "spoken", "summary", "note", "message", "text"))
+    if done_text:
+        return done_text
+    label = _first_result_text(
+        data,
+        (
+            "name",
+            "application",
+            "app",
+            "label",
+            "title",
+            "target",
+            "path",
+            "url",
+            "hostname",
+        ),
+    )
+    if label:
+        path = _first_result_text(data, ("path", "target", "executable"))
+        opens = bool(data.get("launched") or data.get("opened") or data.get("accepted"))
+        opens = opens or result.tool_id in _OPENING_TOOL_IDS
+        if opens:
+            if path and path.lower() not in label.lower():
+                return f"Opened {label} at {path}."
+            return f"Opened {label}."
+        if label.endswith((".", "!", "?")):
+            return label
+        return label[0].upper() + label[1:] + "."
+    count_value = data.get("count")
+    if isinstance(count_value, int):
+        if count_value <= 0:
+            return "I found no results."
+        return f"Found {count_value} items."
+    return ""
+
+
+def spoken_tool_success(message: str | None, result: ToolResult | None = None) -> str:
     """Deterministic confirmation for a tool that verified success.
 
     Asking a 3B model to phrase an action it just completed made it propose
@@ -278,12 +658,18 @@ def spoken_tool_success(message: str | None) -> str:
     so a launch that demonstrably worked was followed by "I did not get a
     reply from the language model". A verified result needs no model round.
     """
-    detail = _humanize_tool_message(message)
+    if result is not None and _is_generic_success_message(message):
+        summary = _summarize_tool_result(result)
+        detail = _humanize_tool_message(summary or message)
+    else:
+        detail = _humanize_tool_message(message)
     if not detail:
         return "Done."
     if detail[0].islower():
         detail = detail[0].upper() + detail[1:]
-    return detail if detail.endswith((".", "!", "?")) else f"{detail}."
+    if detail.endswith((".", "!", "?", "…")):
+        return detail
+    return f"{detail}."
 
 
 # A model with no tool behind it still narrates success: "I have already
@@ -328,7 +714,8 @@ def _guard_completion_claim(
 # A tool message is a human sentence, not a traceback: cut exception tails and
 # keep it short so the spoken reply stays listenable.
 _TOOL_MESSAGE_CUT_MIN_CHARS = 30
-_TOOL_MESSAGE_MAX_CHARS = 200
+# Long enough to speak a few news headlines, short enough for one reply.
+_TOOL_MESSAGE_MAX_CHARS = 700
 
 
 def _humanize_tool_message(message: str | None) -> str:
@@ -447,6 +834,35 @@ _SYSTEM_STATUS_INTENT = re.compile(
     r"|\bsystem (?:information|info|status)\b",
     re.IGNORECASE,
 )
+# Editor/IDE requests: find/quick-open/switch-tab/save/run-command inside VS
+# Code or an IntelliJ-like editor. Generic linguistic routing hints only.
+_EDITOR_NAME_PATTERN = (
+    r"(?:vs ?code|visual studio code|editor|ide|intellij|pycharm|webstorm"
+    r"|phpstorm|rider|clion|goland|android studio|sublime(?: text)?|atom"
+    r"|neovim|vim)"
+)
+_EDITOR_ACTION_PATTERN = (
+    r"(?:find|search|quick[- ]?open|jump(?:\s+to)?|go\s+to|"
+    r"switch(?:\s+(?:the\s+)?)?(?:tabs?|files?)"
+    r"|change(?:\s+(?:the\s+)?)?(?:tabs?|files?)|"
+    r"next\s+tab|prev(?:ious)?\s+tab|close\s+tab|save|new\s+file|"
+    r"run\s+(?:a\s+)?command|command\s+palette|"
+    r"open\s+(?:the\s+)?(?:file|in\s+editor|[\w./\\-]+\.[A-Za-z0-9]{1,8})"
+    r"|focus\s+(?:the\s+)?editor)"
+)
+_EDITOR_NAME_RE = re.compile(rf"\b{_EDITOR_NAME_PATTERN}\b", re.IGNORECASE)
+_EDITOR_REQUEST = re.compile(
+    rf"(?=.*\b{_EDITOR_NAME_PATTERN}\b)(?=.*\b{_EDITOR_ACTION_PATTERN}\b)",
+    re.IGNORECASE,
+)
+_EDITOR_COMMAND_LEAD = re.compile(
+    r"^(?:(?:can|could|would) you |please |now |just |hey jarvis[, ]+)*"
+    r"(?:quick[- ]?open|jump\s+to\s+(?:the\s+)?file|go\s+to\s+file"
+    r"|switch\s+(?:the\s+)?tabs?|run\s+(?:a\s+)?command|"
+    r"find\s+\S+\s+in\s+(?:the\s+)?(?:editor|ide|file))\b",
+    re.IGNORECASE,
+)
+
 # Which tool families are worth advertising for a sentence. The catalog used
 # to list every registered tool with its full argument schema; a 3B model
 # handed sixty tools picks the wrong one, so only the families the sentence
@@ -461,6 +877,18 @@ _TOOL_GROUP_HINTS: dict[str, tuple[str, ...]] = {
         "application",
         "program",
         "software",
+        "editor",
+        "vs code",
+        "visual studio code",
+        "intellij",
+        "pycharm",
+        "ide",
+        "tab",
+        "tabs",
+        "find",
+        "quick open",
+        "quick-open",
+        "save",
     ),
     "windows": (
         "window",
@@ -549,6 +977,8 @@ _KEY_DESKTOP_TOOL_IDS = frozenset(
         "capture_screen",
         "read_screen_text",
         "get_screen_layout",
+        "editor_control",
+        "open_in_editor",
     }
 )
 # A prompt longer than this stops being a routing aid and starts being noise.
@@ -558,10 +988,47 @@ _MAX_CATALOG_TOOLS = 22
 # structured proposal call is empty or fails. The reply is recovered by
 # `recover_proposal`, so plain JSON or pseudo tool text both work.
 _PROPOSAL_FALLBACK_INSTRUCTION = (
-    "Reply with ONLY a JSON object, no markdown: "
-    '{"tool_calls": [{"tool_id": "<exact tool id>", "arguments": {...}}], "text": ""}. '
-    "Use at most one tool call from the available tools. "
-    'If no tool is needed, reply {"tool_calls": [], "text": "<one short spoken sentence>"}.'
+    "Reply with ONLY one compact JSON object, no markdown fences and no prose "
+    'around it: {"tool_calls":[{"tool_id":"...","arguments":{...}}],"text":""}. '
+    "Replace ... with the exact tool id and its arguments from the available "
+    "tools. Use at most one tool call. If no tool is needed, reply "
+    '{"tool_calls":[],"text":"<one short spoken sentence>"}.'
+)
+
+# Shared shape + desktop-command guidance for small local models. Examples
+# use generic tool ids and well-known URL patterns; there is no site/app table.
+_TOOL_CALL_JSON_GUIDANCE = (
+    "Tool call JSON shape: output only "
+    '{"tool_calls":[{"tool_id":"<exact tool id>","arguments":{...}}],"text":""}. '
+    'Never write {"action":"...","args":{...}} and never put tool JSON in the '
+    "spoken text field. Examples: "
+    '{"tool_calls":[{"tool_id":"open_application","arguments":{"name":"Excel"}}],'
+    '"text":""}; '
+    '{"tool_calls":[{"tool_id":"launch_app","arguments":{"name":"Visual Studio Code"}}],'
+    '"text":""}; '
+    '{"tool_calls":[{"tool_id":"browse_to","arguments":{"url":'
+    '"https://www.youtube.com/results?search_query=python+tutorial","new_tab":true}}],'
+    '"text":""}; '
+    '{"tool_calls":[{"tool_id":"open_url","arguments":{"url":'
+    '"https://www.google.com/search?q=weather"}}],"text":""}; '
+    '{"tool_calls":[{"tool_id":"get_top_news","arguments":{"query":"India","limit":10}}],'
+    '"text":""}. '
+    "Desktop commands: open Excel, Word, VS Code, any installed app, a folder, "
+    "a file, or a web URL with open_application or launch_app using "
+    '{"name":"..."} (for example Excel, Visual Studio Code, '
+    r'"C:\Users\me\notes.md"'
+    "); open a browser page or search with browse_to or open_url using "
+    '{"url":"https://..."} (search examples: Google '
+    "https://www.google.com/search?q=<query>, Bing "
+    "https://www.bing.com/search?q=<query>, YouTube "
+    "https://www.youtube.com/results?search_query=<query>). "
+    "For VS Code or another editor use editor_control with actions open_file, "
+    "quick_open, find_text, switch_tab, save, new_file, close_tab, run_command "
+    '(for example {"tool_calls":[{"tool_id":"editor_control","arguments":'
+    '{"action":"quick_open","path":"src/app.py"}}]}). If '
+    "editor_control is not available, use an act script: focus the editor, "
+    "press ctrl+p, type the file path, press enter; press ctrl+f for find_text; "
+    "press ctrl+tab to switch tabs."
 )
 
 # Prior turns replayed into the model's context so follow-ups keep working.
@@ -716,7 +1183,7 @@ _WRITE_TO_WORD_REQUEST = re.compile(
 # A dictated body shorter than this is a misheard fragment, not content.
 _MIN_DICTATED_CHARS = 3
 _WINDOWS_PATH = re.compile(r"\b([A-Za-z]:\\[^\s,;\"']+)")
-_EDITOR_HINT = re.compile(r"\b(?:vs ?code|visual studio code|editor|ide)\b", re.IGNORECASE)
+_EDITOR_HINT = _EDITOR_NAME_RE
 _ACCESS_HINT = re.compile(
     r"\b(?:access|allowed|permission|grant|work|read|modify|code)\b", re.IGNORECASE
 )
@@ -751,6 +1218,14 @@ _QUESTION_LEAD = re.compile(
     r"^(?:what|how|why|when|where|who|which|is|are|do|does|did|explain|tell me about)\b",
     re.IGNORECASE,
 )
+
+
+def _is_editor_request(text: str) -> bool:
+    """True for an editor/IDE command (find, tab switch, quick-open, save)."""
+    value = (text or "").strip()
+    if not value or _QUESTION_LEAD.match(value):
+        return False
+    return bool(_EDITOR_REQUEST.search(value) or _EDITOR_COMMAND_LEAD.search(value))
 _VOLUME_SET = re.compile(
     r"\bvolume\s+(?:to|at)\s+(\d{1,3})\b|\bvolume\s+(\d{1,3})\b", re.IGNORECASE
 )
@@ -1243,6 +1718,10 @@ def plan_direct_intent(user_input: str) -> DirectIntent | None:  # noqa: PLR0911
     office = _office_intent(user_input, text)
     if office:
         return office
+    if _is_editor_request(user_input):
+        # Editor commands need the model's action/path choice; do not steal
+        # "run command in VS Code" as a bare app launch.
+        return None
     # A sentence that also asks to search is a multi-step flow for the model;
     # reducing it to a bare launch would silently drop the search.
     if not _SEARCH_VERB.search(text):
@@ -1393,7 +1872,9 @@ def format_direct_result(  # noqa: PLR0911, PLR0912
         "list_elements",
     ):
         detail = _humanize_tool_message(result.message)
-        return f"{detail}." if detail else "Done."
+        if detail:
+            return f"{detail}."
+        return spoken_tool_success(None, result=result)
     if intent.tool_id == "open_web_browser":
         return "Opening your browser."
     return ""
@@ -1454,13 +1935,14 @@ def _relevant_tools(tools: list[ToolDefinition], user_input: str) -> list[ToolDe
         return re.search(rf"(?<![a-z0-9]){re.escape(hint)}(?![a-z0-9])", text) is not None
 
     control_request = _DESKTOP_CONTROL_HINT_RE.search(text) is not None
+    editor_request = _is_editor_request(text)
     groups = {"core"}
     for group, hints in _TOOL_GROUP_HINTS.items():
         if any(_hint_matches(hint) for hint in hints):
             groups.add(group)
     chosen = [tool for tool in tools if tool.group in groups]
     chosen_ids = {tool.id for tool in chosen}
-    if control_request:
+    if control_request or editor_request:
         for tool in tools:
             if tool.id in _KEY_DESKTOP_TOOL_IDS and tool.id not in chosen_ids:
                 chosen.append(tool)
@@ -1473,9 +1955,9 @@ def _relevant_tools(tools: list[ToolDefinition], user_input: str) -> list[ToolDe
                 break
 
     def _sort_key(tool: ToolDefinition) -> tuple[int, str]:
-        if control_request:
-            # For control requests the concrete desktop tools (and act) come
-            # first so they survive the cap ahead of unrelated core tools.
+        if control_request or editor_request:
+            # For control/editor requests the concrete desktop tools (and act)
+            # come first so they survive the cap ahead of unrelated core tools.
             if tool.id == "act":
                 rank = 0
             elif tool.id in _KEY_DESKTOP_TOOL_IDS:
@@ -1658,6 +2140,13 @@ class Orchestrator:
             else:
                 turn.final_response = direct_response
                 final_response = direct_response
+
+            # Never let raw tool-call JSON reach the transcript. Ordinary code
+            # fences in a conversational answer are preserved.
+            if _contains_tool_json(final_response):
+                sanitized_final = clean_spoken_text(final_response)
+                final_response = sanitized_final or _FALLBACK_APOLOGY
+                turn.final_response = final_response
 
             # Nothing may claim an action that never ran.
             final_response = _guard_completion_claim(turn, final_response, request_id)
@@ -2117,6 +2606,8 @@ class Orchestrator:
             return CATEGORY_MEMORY
         if _SCHEDULED_REQUEST.search(text):
             return CATEGORY_SCHEDULED
+        if _is_editor_request(user_input):
+            return CATEGORY_LOCAL_ACTION
         if _DOCUMENT_REQUEST.search(text):
             return CATEGORY_DOCUMENT
         if _ACTION_VERB_REQUEST.search(text):
@@ -2248,8 +2739,12 @@ class Orchestrator:
                         "mode, guide mode, background mode, or dry run, and can "
                         "confirm or cancel pending actions by voice. "
                         "Use windows_agent only when no concrete tool fits. "
+                        "Speak verdicts honestly: done = checked and true, say it "
+                        "succeeded; unverified = request sent but not confirmed, say "
+                        "so plainly; failed = did not happen; ask = nothing done yet; "
+                        "started = under way, do not claim completion. "
                         "Propose at most one tool call. If no tool is needed, answer "
-                        "the user directly in plain text."
+                        "the user directly in plain text. " + _TOOL_CALL_JSON_GUIDANCE
                     ),
                 }
             )
@@ -2294,7 +2789,12 @@ class Orchestrator:
             if isinstance(event, StreamChunkEvent):
                 chunks.append(event.delta)
             yield event
-        turn.final_response = "".join(chunks)
+        raw_answer = "".join(chunks)
+        if _contains_tool_json(raw_answer):
+            sanitized_answer = clean_spoken_text(raw_answer)
+            turn.final_response = sanitized_answer or (_FALLBACK_APOLOGY if raw_answer else "")
+        else:
+            turn.final_response = raw_answer
 
     async def _handle_tool_category(  # noqa: PLR0911, PLR0912, PLR0915 - explicit pipeline
         self,
@@ -2315,6 +2815,14 @@ class Orchestrator:
         """
         # ── Step 4: request a structured tool proposal ----------------------
         proposal = await self._request_tool_proposal(messages, request_id, model)
+        if not proposal.get("tool_calls"):
+            # A model that put a tool call in `text` instead of `tool_calls`
+            # still gets its action executed before anything is spoken.
+            recovered = self._recover_proposal_from_text(
+                str(proposal.get("text", "") or ""), source="proposal_text"
+            )
+            if recovered is not None:
+                proposal = recovered
         turn.tool_calls.append(proposal)
 
         tool_calls = proposal.get("tool_calls", [])
@@ -2345,6 +2853,7 @@ class Orchestrator:
         # Unwrap common {"args": {...}} wrapper produced by some models.
         if len(args) == 1 and "args" in args and isinstance(args["args"], dict):
             args = args["args"]
+        args = self._normalize_tool_arguments(tool_id, args)
 
         # ── Step 5: validate proposal --------------------------------------
         validation = self._validate_proposal(tool_id, args)
@@ -2562,7 +3071,7 @@ class Orchestrator:
             # it re-proposed the same call, loop prevention rejected it, and
             # the turn ended on the canned "I did not get a reply" line even
             # though the action had already succeeded.
-            final_response = spoken_tool_success(result.message)
+            final_response = spoken_tool_success(result.message, result=result)
             events.append(
                 TranscriptEvent(
                     role="assistant",
@@ -2748,7 +3257,7 @@ class Orchestrator:
             "Prefer concrete tools or 'act' over asking: supply a common URL or "
             "well-known URL from your own knowledge when the request clearly "
             "names one (for example Gmail is https://mail.google.com); "
-            "otherwise ask the user instead of guessing."
+            "otherwise ask the user instead of guessing. " + _TOOL_CALL_JSON_GUIDANCE
         )
         return (
             "You are JARVIS, a privacy-first local desktop assistant and "
@@ -2822,7 +3331,7 @@ class Orchestrator:
             details={"source": source, "tool_ids": tool_ids},
         )
 
-    def _normalize_proposal(
+    def _normalize_proposal(  # noqa: PLR0912 - tolerant proposal shapes
         self,
         proposal: Any,
         tool_ids: set[str],
@@ -2863,17 +3372,23 @@ class Orchestrator:
 
         # Missing/empty/malformed tool_calls: let the recovery helper salvage
         # a tool call from a single-call object, pseudo text, or fenced JSON.
+        # Try the model's `text` field first because small models often put
+        # fenced {"action": ..., "args": {...}} JSON there.
         candidates: list[str] = []
-        wrapper_keys = set(proposal) - {"tool_calls", "text"}
+        if text.strip():
+            candidates.append(text)
+        fallback_text = proposal.get("fallback_text")
+        if isinstance(fallback_text, str) and fallback_text.strip():
+            if fallback_text not in candidates:
+                candidates.append(fallback_text)
+        wrapper_keys = set(proposal) - {"tool_calls", "text", "fallback_text"}
         if wrapper_keys or "tool_calls" in proposal:
             try:
                 dumped = json.dumps(proposal)
             except (TypeError, ValueError):
                 dumped = ""
-            if dumped:
+            if dumped and dumped not in candidates:
                 candidates.append(dumped)
-        if text.strip():
-            candidates.append(text)
         for candidate in candidates:
             recovered = self._try_recover_proposal(
                 candidate, tool_ids, required_args, source="structured"
@@ -2907,6 +3422,11 @@ class Orchestrator:
             return None
         self._log_proposal_recovered(recovered, source)
         return recovered
+
+    def _recover_proposal_from_text(self, text: str, *, source: str) -> dict[str, Any] | None:
+        """Recover a tool call from model prose/fenced JSON using the registry."""
+        tool_ids, required_args = self._proposal_recovery_context()
+        return self._try_recover_proposal(text, tool_ids, required_args, source=source)
 
     async def _fallback_plain_proposal(
         self, messages: list[dict[str, Any]], model: str | None = None
@@ -3009,6 +3529,16 @@ class Orchestrator:
             proposal = {"tool_calls": [], "text": ""}
         if proposal.get("tool_calls"):
             return proposal
+        # Recover a tool call embedded in the structured proposal's text
+        # before spending an extra model round on the plain fallback.
+        structured_recovered = self._try_recover_proposal(
+            str(proposal.get("text", "") or ""),
+            tool_ids,
+            required_args,
+            source="structured_text",
+        )
+        if structured_recovered is not None and structured_recovered.get("tool_calls"):
+            return structured_recovered
 
         fallback_text = await self._fallback_plain_proposal(messages, model=model)
         recovered = self._try_recover_proposal(
@@ -3078,9 +3608,11 @@ class Orchestrator:
         first_token = True
         # Hold the opening sentence so leaked planning text is never spoken.
         # The moment a real sentence completes, release it and stream the rest
-        # unfiltered, so normal answers keep their streaming feel.
+        # through an incremental sanitizer so normal prose streams immediately
+        # while a late tool-JSON fence is held and suppressed.
         held = ""
         released = False
+        post_sanitizer = _StreamingSpeechSanitizer()
         # Everything actually spoken this turn, so a loop that starts after the
         # opening sentence is cut instead of repeating to the token limit.
         emitted = ""
@@ -3117,7 +3649,10 @@ class Orchestrator:
                         details=details,
                     )
                 if released:
-                    emitted += delta
+                    safe_delta = post_sanitizer.feed(delta)
+                    if not safe_delta:
+                        continue
+                    emitted += safe_delta
                     if _is_repetition_loop(emitted):
                         log_event(
                             "jarvis.orchestration.orchestrator",
@@ -3127,10 +3662,12 @@ class Orchestrator:
                         )
                         break
                     yielded += 1
-                    yield StreamChunkEvent(delta=delta, turn_id=turn_id)
+                    yield StreamChunkEvent(delta=safe_delta, turn_id=turn_id)
                     continue
                 held += delta
                 if _should_hold_opening(held):
+                    continue
+                if _should_hold_stream_prefix(held):
                     continue
                 cleaned = clean_spoken_text(held)
                 held = ""
@@ -3141,6 +3678,12 @@ class Orchestrator:
                 emitted += cleaned
                 yielded += 1
                 yield StreamChunkEvent(delta=cleaned, turn_id=turn_id)
+            if released:
+                trailing = post_sanitizer.flush()
+                if trailing:
+                    emitted += trailing
+                    yielded += 1
+                    yield StreamChunkEvent(delta=trailing, turn_id=turn_id)
             if held:
                 cleaned = clean_spoken_text(held)
                 if cleaned:
@@ -3148,7 +3691,11 @@ class Orchestrator:
                     emitted += cleaned
                     yielded += 1
                     yield StreamChunkEvent(delta=cleaned, turn_id=turn_id)
-                elif not _is_repetition_loop(held):
+                elif (
+                    not _is_repetition_loop(held)
+                    and not _contains_tool_json(held)
+                    and not _contains_code_fence(held)
+                ):
                     # The guard may only ever trim scratchpad, never swallow a
                     # whole answer: the user asked a question and the model
                     # replied with something, so speak it rather than apologise.
@@ -3161,7 +3708,7 @@ class Orchestrator:
                 # of the old technical "language model" wording.
                 retry = await self._retry_simple_answer(messages, model=model)
                 yield StreamChunkEvent(
-                    delta=retry or "Sorry, I didn't catch that. Could you say it again?",
+                    delta=retry or _FALLBACK_APOLOGY,
                     turn_id=turn_id,
                 )
         except TimeoutError:
@@ -3207,6 +3754,31 @@ class Orchestrator:
             await self.llm.cancel_generation()
         except Exception:  # noqa: BLE001 — cancellation is fire-and-forget
             logger.warning("generation_cancel_failed")
+
+    def _normalize_tool_arguments(self, tool_id: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Accept common model-shaped argument aliases before schema checks."""
+        normalized = dict(args)
+        tool = self.registry.get(tool_id)
+        properties = tool.definition.input_schema.get("properties", {}) if tool else {}
+        allowed = set(properties) if isinstance(properties, dict) else set()
+        if tool_id in {"open_application", "launch_app", "close_application"}:
+            for alias in ("application", "app", "app_name", "program", "target"):
+                if alias not in normalized:
+                    continue
+                value = normalized.get(alias)
+                name = normalized.get("name")
+                if (
+                    isinstance(value, str)
+                    and value.strip()
+                    and (not isinstance(name, str) or not name.strip())
+                ):
+                    normalized["name"] = value.strip()
+                if alias not in allowed:
+                    normalized.pop(alias, None)
+            # Models add "mode":"new_window"; app launch tools have no such arg.
+            if "mode" in normalized and "mode" not in allowed:
+                normalized.pop("mode", None)
+        return normalized
 
     def _validate_proposal(self, tool_id: str, args: dict[str, Any]) -> _Validation:
         """Step 5: validate a tool proposal against the registry schema."""

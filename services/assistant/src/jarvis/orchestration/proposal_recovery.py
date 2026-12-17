@@ -1,8 +1,9 @@
 """Recover tool proposals from tolerant JSON or pseudo-tool text.
 
 Small local models sometimes fail to honour the structured tool-plan schema:
-they emit fenced JSON, OpenAI-style ``name``/``arguments`` objects, or plain
-pseudo-text lines such as ``act "open gmail" "click #1"``.  The helpers here
+they emit fenced JSON, ``action``/``args`` objects, OpenAI-style
+``name``/``arguments`` objects, or plain pseudo-text lines such as
+``act "open gmail" "click #1"``.  The helpers here
 normalize those shapes into the orchestrator's canonical proposal shape:
 
     {"tool_calls": [{"tool_id": str, "arguments": dict}], "text": ""}
@@ -55,7 +56,50 @@ _ACT_VERBS: frozenset[str] = frozenset(
 )
 
 _ARGUMENT_KEYS = ("arguments", "args", "parameters", "input")
-_TOOL_ID_KEYS = ("tool_id", "tool", "name", "tool_name")
+# ``action`` is last so an explicit tool id still wins when both appear (for
+# example inline ``{"tool_id": "editor_control", "action": "open_file"}``).
+_TOOL_ID_KEYS = ("tool_id", "tool", "name", "tool_name", "action")
+# Launch tools relax `required: ["name"]` to accept aliases, so recovery keeps
+# a positional/inline app target instead of returning empty arguments.
+_APP_LAUNCH_TOOL_IDS = frozenset({"open_application", "launch_app"})
+_APP_LAUNCH_ARG_KEYS = ("name", "application", "app", "target")
+# Tools whose schema has no required fields still accept a single positional
+# or string value; map it to their primary argument key.
+_PRIMARY_ARG_FALLBACKS: dict[str, str] = {
+    "get_top_news": "query",
+    "editor_control": "action",
+}
+# Optional schema fields recovery cannot infer from required_args alone.
+_OPTIONAL_ARG_KEYS: dict[str, frozenset[str]] = {
+    "get_top_news": frozenset({"query", "topic", "limit"}),
+    "editor_control": frozenset({"action", "path", "query", "text", "title"}),
+    "type_text": frozenset({"text"}),
+}
+# Second positional argument key for editor_control actions that take a target.
+_EDITOR_POSITIONAL_TARGET_KEYS: dict[str, str] = {
+    "open_file": "path",
+    "quick_open": "path",
+    "switch_tab": "path",
+    "find_text": "query",
+    "run_command": "query",
+}
+_EDITOR_POSITIONAL_MIN_TOKENS = 2
+# Wrapper metadata fields that must not leak into inline tool arguments.
+# Keys such as ``content``, ``index`` and ``role`` are real tool arguments for
+# some production tools and are deliberately left alone.
+_INLINE_METADATA_KEYS = frozenset(
+    {
+        "type",
+        "id",
+        "function",
+        "function_call",
+        "tool_calls",
+        "tool_call",
+        "thought",
+        "reasoning",
+        "explanation",
+    }
+)
 
 _IDENTIFIER = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*)\s*")
 _KEY_VALUE_HEAD = re.compile(r"([A-Za-z_][A-Za-z0-9_-]*)\s*([:=])")
@@ -105,12 +149,33 @@ def _iter_json_objects(text: str) -> Iterator[dict[str, Any]]:
 
 def _load_json_dict(candidate: str) -> dict[str, Any] | None:
     try:
-        parsed: Any = json.loads(candidate)
+        parsed: Any = json.loads(candidate, object_pairs_hook=_merge_json_pairs)
     except Exception:  # noqa: BLE001 - malformed candidate; keep scanning
         return None
     if isinstance(parsed, dict):
         return cast("dict[str, Any]", parsed)
     return None
+
+
+def _merge_json_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Build a JSON object while salvaging duplicate tool-id-style keys.
+
+    Models occasionally emit ``{"action": "editor_control", "action":
+    "open_file", ...}`` where the first duplicate names the tool and the
+    second is its argument.  Keep the first string under ``tool_id`` when a
+    duplicate tool-id key is encountered.
+    """
+    merged: dict[str, Any] = {}
+    seen: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in seen and key in _TOOL_ID_KEYS and key != "tool_id":
+            first = seen[key]
+            if isinstance(first, str) and first.strip() and "tool_id" not in merged:
+                merged["tool_id"] = first
+        merged[key] = value
+        if key not in seen:
+            seen[key] = value
+    return merged
 
 
 def _balanced_braces(text: str, start: int) -> str | None:
@@ -261,19 +326,14 @@ def _normalize_call_item(  # noqa: PLR0912
         return None
     function = item.get("function")
     function_dict = cast("dict[str, Any]", function) if isinstance(function, dict) else None
-    candidate: Any = None
-    for key in _TOOL_ID_KEYS:
-        if isinstance(item.get(key), str):
-            candidate = item[key]
-            break
-    if candidate is None and function_dict is not None:
-        for key in (*_TOOL_ID_KEYS, "tool_id"):
-            if isinstance(function_dict.get(key), str):
-                candidate = function_dict[key]
-                break
-    if candidate is None and isinstance(function, str):
-        candidate = function
-    tool_id = _canonical_tool_id(candidate, tool_ids)
+    # Pick the first key whose value actually resolves to a known tool id so
+    # an inline argument (for example ``"name": "Excel"`` next to an
+    # ``"action": "open_application"``) cannot shadow the tool id.
+    tool_id = _canonical_from_keys(item, _TOOL_ID_KEYS, tool_ids)
+    if tool_id is None:
+        tool_id = _canonical_from_keys(function_dict, _TOOL_ID_KEYS, tool_ids)
+    if tool_id is None and isinstance(function, str):
+        tool_id = _canonical_tool_id(function, tool_ids)
     if tool_id is None:
         return None
 
@@ -298,6 +358,27 @@ def _normalize_call_item(  # noqa: PLR0912
     return {"tool_id": tool_id, "arguments": arguments}
 
 
+def _canonical_from_keys(
+    source: dict[str, Any] | None,
+    keys: tuple[str, ...],
+    tool_ids: set[str],
+) -> str | None:
+    if source is None:
+        return None
+    for key in keys:
+        value = source.get(key)
+        if not isinstance(value, str):
+            continue
+        tool_id = _canonical_tool_id(value, tool_ids)
+        if tool_id is not None:
+            return tool_id
+    return None
+
+
+def _matches_tool_id(value: Any, tool_id: str) -> bool:
+    return isinstance(value, str) and value.strip().lower() == tool_id.lower()
+
+
 def _inline_arguments(
     item: dict[str, Any],
     function_dict: dict[str, Any] | None,
@@ -312,8 +393,45 @@ def _inline_arguments(
         script = merged.get("script")
         if isinstance(script, str):
             return {"script": script}
+    required_names = set(required_args.get(tool_id, []))
+    candidates: list[tuple[str, Any]] = []
+    for key, value in merged.items():
+        if key in _ARGUMENT_KEYS or key in _INLINE_METADATA_KEYS:
+            continue
+        # Exclude only the key(s) that actually named the tool; ``action`` and
+        # ``name`` remain valid argument keys for other tools.
+        if key in _TOOL_ID_KEYS and _matches_tool_id(value, tool_id):
+            continue
+        candidates.append((str(key), value))
+    arguments: dict[str, Any] = {key: value for key, value in candidates if key != "text"}
+    for key, value in candidates:
+        if key != "text":
+            continue
+        optional = _OPTIONAL_ARG_KEYS.get(tool_id)
+        if (
+            "text" in required_names
+            or (optional is not None and "text" in optional)
+            or (
+                optional is None
+                and (
+                    not arguments
+                    or any(
+                        other_key == "action" and not _matches_tool_id(other_value, tool_id)
+                        for other_key, other_value in candidates
+                    )
+                )
+            )
+        ):
+            arguments["text"] = value
+    return arguments
+
+
+def _argument_names(tool_id: str, required_args: dict[str, list[str]]) -> list[str]:
     names = required_args.get(tool_id, [])
-    return {name: merged[name] for name in names if name in merged}
+    if names:
+        return names
+    fallback = _PRIMARY_ARG_FALLBACKS.get(tool_id)
+    return [fallback] if fallback is not None else []
 
 
 def _normalize_arguments(  # noqa: PLR0911, PLR0912
@@ -349,9 +467,11 @@ def _normalize_arguments(  # noqa: PLR0911, PLR0912
         if isinstance(parsed, str):
             if tool_id == "act":
                 return {"script": parsed}
-            names = required_args.get(tool_id, [])
+            names = _argument_names(tool_id, required_args)
             if len(names) == 1:
                 return {names[0]: parsed}
+            if tool_id in _APP_LAUNCH_TOOL_IDS:
+                return {"name": parsed}
             return None
         if tool_id == "act":
             return {"script": raw}
@@ -360,9 +480,11 @@ def _normalize_arguments(  # noqa: PLR0911, PLR0912
         )
         if from_text is not None:
             return from_text
-        names = required_args.get(tool_id, [])
+        names = _argument_names(tool_id, required_args)
         if len(names) == 1:
             return {names[0]: stripped}
+        if tool_id in _APP_LAUNCH_TOOL_IDS:
+            return {"name": stripped}
         return None
     return None
 
@@ -505,7 +627,7 @@ def _quote_script_piece(piece: str) -> str:
     return f'"{escaped}"'
 
 
-def _arguments_from_tokens(
+def _arguments_from_tokens(  # noqa: PLR0911
     tokens: list[_ArgToken],
     tool_id: str,
     required_args: dict[str, list[str]],
@@ -521,12 +643,20 @@ def _arguments_from_tokens(
         if allow_empty and not required_args.get(tool_id):
             return {}
         return None
+    if tool_id == "editor_control":
+        quoted = [token.text.strip() for token in unkeyed if token.quoted and token.text.strip()]
+        if len(quoted) >= _EDITOR_POSITIONAL_MIN_TOKENS:
+            target_key = _EDITOR_POSITIONAL_TARGET_KEYS.get(quoted[0].lower())
+            if target_key is not None:
+                return {"action": quoted[0], target_key: quoted[1]}
     positional = _positional_value(unkeyed)
     if positional is None:
         return None
-    names = required_args.get(tool_id, [])
+    names = _argument_names(tool_id, required_args)
     if len(names) == 1:
         return {names[0]: positional}
+    if tool_id in _APP_LAUNCH_TOOL_IDS:
+        return {"name": positional}
     return None
 
 

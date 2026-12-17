@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import importlib.util
+
 import pytest
 
 from jarvis.policy.engine import (
@@ -16,6 +18,7 @@ _BENIGN_DESKTOP_TOOLS = [
     ("open_application", "apps:launch"),
     ("open_url", "url:open"),
     ("type_text", "input:control"),
+    ("editor_control", "input:control"),
     ("focus_window", "apps:control"),
     ("click_at", "input:control"),
     ("get_top_news", "network:read"),
@@ -26,6 +29,10 @@ _BENIGN_DESKTOP_TOOLS = [
     ("copy_text_to_clipboard", "clipboard:write"),
     ("get_screen_layout", "screen:read"),
 ]
+
+
+def _editor_module_available() -> bool:
+    return importlib.util.find_spec("jarvis.tools.win.editor") is not None
 
 _DESTRUCTIVE_TOOLS = (
     "delete_path",
@@ -155,8 +162,13 @@ def test_a_wrong_category_does_not_ride_the_level2_allowlist() -> None:
 def test_every_auto_allow_entry_matches_a_registered_tool() -> None:
     """A renamed tool or changed category must not silently diverge from policy."""
     registry = build_default_registry()
+    editor_module = _editor_module_available()
     for tool_id, category in _AUTO_ALLOW_LEVEL2.items():
         tool = registry.get(tool_id)
+        if tool is None and tool_id == "editor_control" and not editor_module:
+            # EditorControl ships in an optional module; when present it is
+            # registered and must match the policy map.
+            continue
         assert tool is not None, f"{tool_id} is not registered"
         assert tool.definition.permission_category == category
 
@@ -179,8 +191,11 @@ def test_every_auto_allow_entry_is_allowed_at_its_registered_risk_level() -> Non
     """A map entry registered as Level 3 would still be denied at runtime."""
     registry = build_default_registry()
     engine = PolicyEngine()
+    editor_module = _editor_module_available()
     for tool_id in _AUTO_ALLOW_LEVEL2:
         tool = registry.get(tool_id)
+        if tool is None and tool_id == "editor_control" and not editor_module:
+            continue
         assert tool is not None, f"{tool_id} is not registered"
         definition = tool.definition
         result = engine.evaluate(

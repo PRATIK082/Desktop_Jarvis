@@ -15,6 +15,7 @@ import math
 import os
 import re
 import tempfile
+import unicodedata
 import wave
 from array import array
 from collections.abc import AsyncIterator
@@ -88,6 +89,9 @@ _REPEAT_PHRASE_MAX_WORDS = 6
 _HTTP_OK = 200
 # Ollama rejects audio it cannot process (typically sub-second clips).
 _HTTP_BAD_REQUEST = 400
+# 5xx responses from the local OpenWhispr bridge can be transient.
+_HTTP_SERVER_ERROR = 500
+_HTTP_SERVER_ERROR_LIMIT = 600
 
 # Boilerplate Whisper invents on silence/noise. Rejected on the lenient
 # fallback pass and on short clips, where real speech cannot be that terse.
@@ -140,7 +144,18 @@ _HALLUCINATION_PHRASES = frozenset(
 
 
 def _normalize_transcript(text: str) -> str:
-    return re.sub(r"[^a-z0-9 ]+", "", text.lower()).strip()
+    """Casefold and strip punctuation while keeping Unicode letters/digits.
+
+    Non-Latin transcripts (for example Hindi or CJK) must not normalize to an
+    empty string, or they would be rejected as silence/hallucination.
+    """
+    folded = text.casefold()
+    cleaned = "".join(
+        ch
+        for ch in folded
+        if ch.isalnum() or ch.isspace() or unicodedata.category(ch).startswith("M")
+    )
+    return " ".join(cleaned.split())
 
 
 def _is_hallucinated(text: str) -> bool:
@@ -313,12 +328,20 @@ class FasterWhisperSTT:
                 return ""
             duration_s = len(samples) / 16000.0
             text = self._transcribe_samples(samples)
-            log_event(
-                "jarvis.audio.providers",
-                "faster_whisper_transcribed",
-                level="info",
-                details={"chars": len(text), "duration_s": round(duration_s, 2)},
-            )
+            if text:
+                log_event(
+                    "jarvis.audio.providers",
+                    "faster_whisper_transcribed",
+                    level="info",
+                    details={"chars": len(text), "duration_s": round(duration_s, 2)},
+                )
+            else:
+                log_event(
+                    "jarvis.audio.providers",
+                    "faster_whisper_empty_transcript",
+                    level="info",
+                    details={"duration_s": round(duration_s, 2)},
+                )
             return text  # noqa: TRY300
         except Exception as exc:  # noqa: BLE001 — transcription failure is non-fatal
             log_event(
@@ -488,16 +511,52 @@ def _rms(samples: Any) -> float | None:
 
 
 def _looks_degenerate(text: str) -> bool:
-    """True for a single character repeated many times (a tone, not speech)."""
+    """True for a non-empty single character repeated many times (a tone, not speech)."""
     norm = _normalize_transcript(text)
     if not norm:
-        return True
+        return False
     words = norm.split()
     return (
         len(words) == 1
         and len(words[0]) > _GIBBERISH_MIN_CHARS
         and len(set(words[0])) <= _GIBBERISH_MAX_DISTINCT_CHARS
     )
+
+
+def _classify_transcript(text: str) -> str:
+    """Classify provider output as ``empty``, ``degenerate`` or ``ok``.
+
+    Empty output is kept distinct from repeated-character gibberish so logs
+    and status handling no longer report a 0-char silence as degenerate.
+    """
+    if not _normalize_transcript(text):
+        return "empty"
+    if _looks_degenerate(text):
+        return "degenerate"
+    return "ok"
+
+
+def _parse_error_body(body: str) -> tuple[str, str]:
+    """Extract ``(error_code, error_message)`` from a provider error body."""
+    snippet = " ".join(body.split()).strip()
+    if not snippet:
+        return "", ""
+    try:
+        payload = json.loads(snippet)
+    except ValueError:
+        return "", snippet[:200]
+    if not isinstance(payload, dict):
+        return "", snippet[:200]
+    error = payload.get("error")
+    if isinstance(error, dict):
+        code = error.get("code") or error.get("type") or ""
+        message = error.get("message") or ""
+        return str(code)[:80], str(message)[:200]
+    if isinstance(error, str):
+        return "", error[:200]
+    code = payload.get("code") or ""
+    message = payload.get("message") or payload.get("detail") or ""
+    return str(code)[:80], str(message)[:200]
 
 
 class OllamaAudioSTT:
@@ -573,7 +632,9 @@ class OllamaAudioSTT:
         if text.strip():
             yield text
 
-    async def transcribe_audio(self, audio: bytes, suffix: str = ".webm") -> str:
+    async def transcribe_audio(  # noqa: PLR0911
+        self, audio: bytes, suffix: str = ".webm"
+    ) -> str:
         """Transcribe a complete audio blob through Ollama.
 
         Returns an empty string on any failure so the caller can fall back
@@ -607,25 +668,46 @@ class OllamaAudioSTT:
                     details={"status": resp.status_code, "bytes": len(audio)},
                 )
             else:
+                code, message = _parse_error_body(resp.text)
+                details: dict[str, object] = {"status": resp.status_code}
+                if code:
+                    details["error_code"] = code
+                if message:
+                    details["error_message"] = message
                 log_event(
                     "jarvis.audio.providers",
                     "ollama_audio_http_error",
                     level="warning",
-                    details={"status": resp.status_code},
+                    details=details,
                 )
             return ""
         try:
             payload = resp.json()
         except Exception:  # noqa: BLE001 — malformed body is non-fatal
+            log_event(
+                "jarvis.audio.providers",
+                "ollama_audio_invalid_response",
+                level="warning",
+                details={"model": self.model_name},
+            )
             return ""
         text = payload.get("text") if isinstance(payload, dict) else None
         text = str(text or "").strip()
-        if _looks_degenerate(text):
+        reason = _classify_transcript(text)
+        if reason == "empty":
+            log_event(
+                "jarvis.audio.providers",
+                "ollama_audio_empty_transcript",
+                level="info",
+                details={"chars": len(text), "model": self.model_name},
+            )
+            return ""
+        if reason == "degenerate":
             log_event(
                 "jarvis.audio.providers",
                 "ollama_audio_degenerate",
                 level="info",
-                details={"chars": len(text)},
+                details={"chars": len(text), "model": self.model_name},
             )
             return ""
         log_event(
@@ -647,6 +729,11 @@ def _unlink_quietly(path: str) -> None:
         os.unlink(path)
     except OSError:
         pass
+
+
+def _is_transient_status(status: int) -> bool:
+    """True for an HTTP 5xx bridge error worth one immediate retry."""
+    return _HTTP_SERVER_ERROR <= status < _HTTP_SERVER_ERROR_LIMIT
 
 
 class OpenWhisprSTT:
@@ -709,6 +796,8 @@ class OpenWhisprSTT:
             self._bridge_stamp = None
             return None
         if port <= 0 or not token:
+            self._bridge = None
+            self._bridge_stamp = None
             return None
         self._bridge = (f"http://127.0.0.1:{port}", token)
         self._bridge_stamp = stamp
@@ -838,7 +927,9 @@ class OpenWhisprSTT:
         if text.strip():
             yield text
 
-    async def transcribe_audio(self, audio: bytes, suffix: str = ".webm") -> str:
+    async def transcribe_audio(  # noqa: PLR0911, PLR0912
+        self, audio: bytes, suffix: str = ".webm"
+    ) -> str:
         """Transcribe a complete audio blob through the OpenWhispr bridge.
 
         Returns an empty string on any failure so the caller can fall back
@@ -851,24 +942,68 @@ class OpenWhisprSTT:
             with os.fdopen(handle, "wb") as sink:
                 sink.write(audio)
             status, model, body = await self._run_bridge(path)
+            attempts = 1
+            # The local bridge occasionally answers a transient 500
+            # ("invalid_response") on a clip it can immediately handle. One
+            # immediate loopback retry recovers that turn without backoff
+            # latency; persistent 5xx errors fall through to the next provider.
+            if _is_transient_status(status):
+                attempts = 2
+                error_code, _ = _parse_error_body(body)
+                log_event(
+                    "jarvis.audio.providers",
+                    "openwhispr_retrying",
+                    level="info",
+                    details={"status": status, "error_code": error_code, "attempt": attempts},
+                )
+                status, model, body = await self._run_bridge(path)
         finally:
             _unlink_quietly(path)
+        if status == 0:
+            # _run_bridge already logged the specific bridge/request failure.
+            return ""
         if status != _HTTP_OK:
             # A 400 "not downloaded" means the cached choice is stale; drop it
             # so the next turn re-discovers whatever the app actually has.
             stale = status != 0 and "not downloaded" in body.lower()
-            log_event(
-                "jarvis.audio.providers",
-                "openwhispr_model_not_downloaded" if stale else "openwhispr_http_error",
-                level="warning",
-                details={"status": status, "message": body[:200]},
-            )
+            error_code, error_message = _parse_error_body(body)
+            details: dict[str, object] = {"status": status, "attempts": attempts}
+            if error_code:
+                details["error_code"] = error_code
+            if error_message:
+                details["error_message"] = error_message
             if stale:
+                log_event(
+                    "jarvis.audio.providers",
+                    "openwhispr_model_not_downloaded",
+                    level="warning",
+                    details=details,
+                )
                 self.model_name = ""
+            elif status == _HTTP_BAD_REQUEST:
+                log_event(
+                    "jarvis.audio.providers",
+                    "openwhispr_clip_rejected",
+                    level="info",
+                    details=details,
+                )
+            else:
+                log_event(
+                    "jarvis.audio.providers",
+                    "openwhispr_http_error",
+                    level="warning",
+                    details=details,
+                )
             return ""
         try:
             payload = json.loads(body)
         except ValueError:  # malformed body is non-fatal
+            log_event(
+                "jarvis.audio.providers",
+                "openwhispr_invalid_response",
+                level="warning",
+                details={"model": model},
+            )
             return ""
         text = ""
         if isinstance(payload, dict):
@@ -878,12 +1013,21 @@ class OpenWhisprSTT:
             if not text:
                 text = str(payload.get("text") or "")
         text = " ".join(text.split()).strip()
-        if _looks_degenerate(text):
+        reason = _classify_transcript(text)
+        if reason == "empty":
+            log_event(
+                "jarvis.audio.providers",
+                "openwhispr_empty_transcript",
+                level="info",
+                details={"chars": len(text), "model": model},
+            )
+            return ""
+        if reason == "degenerate":
             log_event(
                 "jarvis.audio.providers",
                 "openwhispr_degenerate",
                 level="info",
-                details={"chars": len(text)},
+                details={"chars": len(text), "model": model},
             )
             return ""
         log_event(
@@ -939,14 +1083,30 @@ class ResilientSTT:
             yield text
 
     async def transcribe_audio(self, audio: bytes, suffix: str = ".webm") -> str:
-        for provider in self._providers:
+        for index, provider in enumerate(self._providers):
             try:
                 # Providers expose an async ``transcribe_audio``.
                 text = await provider.transcribe_audio(audio, suffix=suffix)
-            except Exception:  # noqa: BLE001, S112 — fall through to the next provider
+            except Exception as exc:  # noqa: BLE001 — fall through to the next provider
+                log_event(
+                    "jarvis.audio.providers",
+                    "stt_provider_failed",
+                    level="warning",
+                    details={"provider": type(provider).__name__, "error": str(exc)},
+                )
                 continue
-            if text and str(text).strip():
-                return str(text)
+            cleaned = str(text).strip() if text is not None else ""
+            if cleaned:
+                # First valid transcript wins: a later provider is never
+                # consulted, so it cannot overwrite a good transcript.
+                if index > 0:
+                    log_event(
+                        "jarvis.audio.providers",
+                        "stt_fallback_used",
+                        level="info",
+                        details={"provider": type(provider).__name__, "index": index},
+                    )
+                return cleaned
         return ""
 
 

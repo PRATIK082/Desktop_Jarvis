@@ -133,6 +133,46 @@ def test_prompt_authorizes_desktop_control_and_documents_voice_commands(
     assert "destructive ones (delete, move, rename, clicking, sleep, coding agents)" not in prompt
 
 
+def test_prompt_guides_tool_json_shape_and_desktop_commands(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_store(monkeypatch, _FakeStore())
+
+    prompt = _orchestrator()._system_prompt("conversation", {})
+
+    for phrase in (
+        "Tool call JSON shape",
+        '{"tool_calls":[{"tool_id":"<exact tool id>","arguments":{...}}],"text":""}',
+        'Never write {"action":"...","args":{...}}',
+        "open_application",
+        "launch_app",
+        "open Excel",
+        "Visual Studio Code",
+        "notes.md",
+        "browse_to",
+        "open_url",
+        "https://www.youtube.com/results?search_query=",
+        "https://www.google.com/search?q=",
+        "https://www.bing.com/search?q=",
+        "editor_control",
+        "quick_open",
+        "find_text",
+        "switch_tab",
+        "ctrl+p",
+        "ctrl+f",
+        "ctrl+tab",
+        '{"tool_calls":[{"tool_id":"editor_control","arguments":'
+        '{"action":"quick_open","path":"src/app.py"}}]}',
+        "'done' means checked and true",
+        "'unverified' means the request went out but stayed unconfirmed",
+        "'failed' means it did not happen",
+        "'ask' means nothing was done",
+        "'started' means it is under way",
+    ):
+        assert phrase in prompt, phrase
+    assert '(for example {"action":"quick_open"' not in prompt
+
+
 def test_prompt_includes_current_act_mode(monkeypatch: pytest.MonkeyPatch) -> None:
     _install_store(monkeypatch, _FakeStore())
     fake_service = types.SimpleNamespace(
@@ -230,5 +270,18 @@ async def test_tool_catalog_prompt_guides_desktop_control_and_act(
         "drive mode by default",
         "take control",
         "confirm or cancel",
+        "Tool call JSON shape",
+        '{"tool_calls":[{"tool_id":"<exact tool id>","arguments":{...}}],"text":""}',
+        "open_application",
+        "Visual Studio Code",
+        "browse_to",
+        "https://www.youtube.com/results?search_query=",
+        "https://www.google.com/search?q=",
+        "https://www.bing.com/search?q=",
+        "editor_control",
+        "quick_open",
+        "find_text",
+        "switch_tab",
+        "Speak verdicts honestly",
     ):
         assert phrase in catalog_message, phrase

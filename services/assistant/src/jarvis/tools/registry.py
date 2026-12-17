@@ -21,6 +21,7 @@ filesystem access, or security-control modification.
 
 from __future__ import annotations
 
+import copy
 import html as html_lib
 import json
 import os
@@ -81,6 +82,8 @@ MAX_NEWS_ITEMS = 8
 # many actually exist, so this is an upper bound, not a guarantee.
 MAX_NEWS_ITEMS_REQUEST = 10
 NEWS_FETCH_TIMEOUT_S = 5.0
+# Spoken summaries must stay short enough to hear in one breath.
+MAX_NEWS_MESSAGE_CHARS = 1200
 
 
 ToolVerdict = Literal["done", "unverified", "failed", "ask", "started"]
@@ -807,6 +810,11 @@ _APP_POLL_S = 0.25
 _CLOSE_VERIFY_WAIT_S = 2.0
 _APP_NAME_UNSAFE = re.compile(r"[\x00-\x1f\x7f&|<>^%`;\"'$(){}\[\]\\/]")
 _APP_TARGET_UNSAFE = re.compile(r"[\x00-\x1f\x7f&|<>^%`;\"$\r\n]")
+# Models sometimes shape an open request as {"application": "Excel", "mode":
+# "new_window"}; accept those aliases instead of failing validation. The mode
+# hint is tolerated and ignored because launch behavior is app-specific.
+_APP_LAUNCH_KEYS = ("name", "application", "app", "target")
+_APP_LAUNCH_ALIAS_KEYS = ("application", "app", "target")
 # A URI scheme needs at least two characters: a single letter before a colon
 # is a Windows drive (C:\, C:, C:/), never a scheme.
 _SHELL_URI = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]+):(?![\\/])")
@@ -1313,13 +1321,32 @@ def _pid_running(pid: int) -> bool:
         return False
 
 
+def _first_app_launch_value(args: dict[str, Any], keys: tuple[str, ...]) -> str:
+    """Return the first non-empty string among the accepted launch arg keys."""
+    for key in keys:
+        value = args.get(key)
+        if isinstance(value, str) and value.strip():
+            return value
+    return ""
+
+
+def _normalize_app_launch_args(args: dict[str, Any]) -> dict[str, Any]:
+    """Map model-shaped launch args (application/app/target) onto `name`."""
+    if _first_app_launch_value(args, ("name",)):
+        return args
+    alias = _first_app_launch_value(args, _APP_LAUNCH_ALIAS_KEYS)
+    if not alias:
+        return args
+    return {**args, "name": alias}
+
+
 class OpenApplication(Tool):
     """Level 1: launch a resolved application, executable or shell target."""
 
     def execute(  # noqa: PLR0911, PLR0912 - explicit branches
         self, args: dict[str, Any]
     ) -> ToolResult:
-        raw = str(args.get("name", ""))
+        raw = _first_app_launch_value(args, _APP_LAUNCH_KEYS)
         try:
             classified = _classify_launch_target(raw)
         except ValueError as exc:
@@ -1752,6 +1779,61 @@ class OpenApplication(Tool):
             message=f"{label} launched and verified running",
             verdict="done",
         )
+
+
+class _AliasedLaunchTool(Tool):
+    """Wrap a launch tool so model-shaped argument aliases still work."""
+
+    def __init__(self, inner: Tool, definition: ToolDefinition) -> None:
+        super().__init__(definition)
+        self._inner = inner
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        result = self._inner.execute(_normalize_app_launch_args(args))
+        return replace(result, tool_id=self.definition.id)
+
+
+def _tolerate_app_launch_schema(definition: ToolDefinition) -> ToolDefinition:
+    """Accept name/application/app plus an ignored mode hint in the schema."""
+    schema = copy.deepcopy(definition.input_schema)
+    properties = schema.setdefault("properties", {})
+    if isinstance(properties, dict):
+        properties.setdefault(
+            "application",
+            {
+                "type": "string",
+                "description": "Alias for name; the app, file, path or URL to open.",
+            },
+        )
+        properties.setdefault(
+            "app",
+            {
+                "type": "string",
+                "description": "Alias for name; the app, file, path or URL to open.",
+            },
+        )
+        properties.setdefault(
+            "target",
+            {
+                "type": "string",
+                "description": "Alias for name; the app, file, path or URL to open.",
+            },
+        )
+        properties.setdefault(
+            "mode",
+            {
+                "type": "string",
+                "description": (
+                    "Optional launch-mode hint such as 'new_window'; accepted for "
+                    "compatibility and currently ignored."
+                ),
+            },
+        )
+    required = schema.get("required")
+    if isinstance(required, list) and "name" in required:
+        # `name` may arrive under the `application`/`app` alias instead.
+        schema["required"] = [key for key in required if key != "name"]
+    return replace(definition, input_schema=schema)
 
 
 class CloseApplication(Tool):
@@ -2528,6 +2610,28 @@ def google_news_rss_url(query: str) -> str:
     return f"{GOOGLE_NEWS_RSS_SEARCH}?{params}"
 
 
+def _format_news_message(query: str, items: list[dict[str, str]]) -> str:
+    """Build a bounded, speakable summary with numbered headlines and sources."""
+    if not items:
+        return f"No headlines found for {query}."
+    prefix = f"Top headlines for {query}: "
+    lines: list[str] = []
+    for index, item in enumerate(items, start=1):
+        title = " ".join(str(item.get("title", "")).split()) or "(untitled)"
+        source = " ".join(str(item.get("source", "")).split())
+        line = f"{index}. {title}"
+        if source:
+            line += f" ({source})"
+        candidate = prefix + "; ".join([*lines, line]) + "."
+        if len(candidate) > MAX_NEWS_MESSAGE_CHARS:
+            if lines:
+                break
+            # Always keep the first headline, bounded to the message cap.
+            return candidate[: MAX_NEWS_MESSAGE_CHARS - 3].rstrip() + "..."
+        lines.append(line)
+    return prefix + "; ".join(lines) + "."
+
+
 class GetTopNews(Tool):
     """Level 1: search Google News RSS for a query; no hardcoded feed table."""
 
@@ -2617,6 +2721,7 @@ class GetTopNews(Tool):
                 "query": query,
                 "feed": feed_url,
             },
+            message=_format_news_message(query, items),
             verdict="done",
         )
 
@@ -3015,6 +3120,7 @@ _TOOL_GROUPS: dict[str, str] = {
     "launch_app": "apps",
     "list_installed_apps": "apps",
     "open_in_editor": "apps",
+    "editor_control": "apps",
     "run_coding_agent": "apps",
     # windows
     "list_windows": "windows",
@@ -3075,6 +3181,31 @@ _TOOL_GROUPS: dict[str, str] = {
     "browse_to": "web",
     "get_top_news": "web",
 }
+
+
+def _register_editor_control(registry: ToolRegistry) -> None:
+    """Register the optional editor/IDE control tool when its module exists."""
+    try:
+        from jarvis.tools.win import editor as win_editor  # noqa: PLC0415
+    except Exception:  # noqa: BLE001 - optional module may be absent mid-change
+        return
+    if registry.get("editor_control") is not None:
+        return
+    module_register = getattr(win_editor, "register", None)
+    if callable(module_register):
+        try:
+            module_register(registry)
+        except Exception:  # noqa: BLE001 - never break registry construction
+            return
+        if registry.get("editor_control") is not None:
+            return
+    editor_cls = getattr(win_editor, "EditorControl", None)
+    if editor_cls is None:
+        return
+    try:
+        registry.register(editor_cls())
+    except Exception:  # noqa: BLE001 - never break registry construction
+        return
 
 
 def build_default_registry() -> ToolRegistry:  # noqa: PLR0915 - explicit registrations
@@ -3235,7 +3366,9 @@ def build_default_registry() -> ToolRegistry:  # noqa: PLR0915 - explicit regist
             "Open an application, executable, folder/drive path ('C:\\', 'C:/', 'C:', "
             "'C drive'), shell URI ('ms-settings:'), or http(s) URL. Resolves aliases "
             "from the user's saved apps, then installed apps on this PC (Start Menu and "
-            "Store), then executables on PATH; shell metacharacters are rejected."
+            "Store), then executables on PATH; shell metacharacters are rejected. "
+            "Accepts the target as name, application, app or target; an optional "
+            "mode hint such as 'new_window' is tolerated and ignored."
         ),
         input_schema={
             "type": "object",
@@ -3247,9 +3380,32 @@ def build_default_registry() -> ToolRegistry:  # noqa: PLR0915 - explicit regist
                         "Application name or alias, folder/drive path, shell URI or "
                         "web URL as the user said it"
                     ),
-                }
+                },
+                "application": {
+                    "type": "string",
+                    "maxLength": _APP_NAME_MAX,
+                    "description": "Alias for name; the application to open",
+                },
+                "app": {
+                    "type": "string",
+                    "maxLength": _APP_NAME_MAX,
+                    "description": "Alias for name; the application to open",
+                },
+                "target": {
+                    "type": "string",
+                    "maxLength": _APP_NAME_MAX,
+                    "description": "Alias for name; the application, file or target to open",
+                },
+                "mode": {
+                    "type": "string",
+                    "description": (
+                        "Optional launch-mode hint such as 'new_window'; accepted "
+                        "for compatibility and currently ignored"
+                    ),
+                },
             },
-            "required": ["name"],
+            # `name` may arrive under application/app; the tool validates it.
+            "required": [],
             "additionalProperties": False,
         },
         result_schema={"type": "object"},
@@ -3789,5 +3945,16 @@ def build_default_registry() -> ToolRegistry:  # noqa: PLR0915 - explicit regist
         win_windows,
     ):
         module.register(registry)
+
+    # launch_app is owned by the apps module; wrap it here so model-shaped
+    # aliases (application/app, optional mode) pass schema validation too.
+    launch_app = registry.get("launch_app")
+    if launch_app is not None:
+        registry.register(
+            _AliasedLaunchTool(
+                launch_app, _tolerate_app_launch_schema(launch_app.definition)
+            )
+        )
+    _register_editor_control(registry)
 
     return registry

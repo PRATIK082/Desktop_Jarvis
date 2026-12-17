@@ -1,5 +1,10 @@
 import { describe, expect, it } from "vitest";
-import { SPEECH_MAX_CHUNK_CHARS, splitForSpeech } from "../speech";
+import {
+  SPEECH_MAX_CHUNK_CHARS,
+  sanitizeSpeechText,
+  splitForSpeech,
+  stableSpeechPrefix,
+} from "../speech";
 
 describe("speech is queued sentence by sentence", () => {
   it("splits a multi-sentence reply", () => {
@@ -76,5 +81,76 @@ describe("speech is queued sentence by sentence", () => {
       expect(chunk.length).toBeLessThanOrEqual(SPEECH_MAX_CHUNK_CHARS);
     }
     expect(chunks.join("")).toBe(unbroken);
+  });
+});
+
+describe("speech sanitization strips tool JSON before speaking", () => {
+  it("removes fenced json pseudo tool blocks and thinking tags", () => {
+    const reply = `<${"think"}>private plan</${"think"}>Here are the headlines:
+\`\`\`json
+{"action":"get_top_news","args":{"query":"India"}}
+\`\`\``;
+    expect(sanitizeSpeechText(reply)).toBe("Here are the headlines:");
+  });
+
+  it("removes unfenced pseudo tool calls while keeping spoken prose", () => {
+    expect(
+      sanitizeSpeechText(
+        'Opening Excel now. {"action":"open_application","args":{"application":"Excel"}}',
+      ),
+    ).toBe("Opening Excel now.");
+  });
+
+  it("keeps ordinary prose and non-tool fenced code", () => {
+    expect(sanitizeSpeechText("Plain answer.")).toBe("Plain answer.");
+  });
+});
+
+describe("streaming speech holds incomplete tool JSON", () => {
+  it("withholds an unfinished JSON tail until the next chunks arrive", () => {
+    const first = 'Opening Excel now. {"action":"open_app';
+    expect(stableSpeechPrefix(first)).toBe("Opening Excel now.");
+
+    const second = `${first}lication","args":{"application":"Excel"}}`;
+    expect(stableSpeechPrefix(second)).toBe("Opening Excel now.");
+  });
+
+  it("keeps split fenced json out of the sanitized prefix", () => {
+    const part1 = "Done.\n```json";
+    expect(sanitizeSpeechText(part1)).toBe("Done.");
+    const part2 = part1 + '\n{"tool":"get_top_news","arguments":{}}\n```';
+    expect(sanitizeSpeechText(part2)).toBe("Done.");
+  });
+
+  it("strips tilde json and plain tilde pseudo tool fences", () => {
+    expect(
+      sanitizeSpeechText(
+        'Here are the headlines.\n~~~json\n{"action":"get_top_news","args":{}}\n~~~',
+      ),
+    ).toBe("Here are the headlines.");
+    expect(
+      sanitizeSpeechText(
+        'Opening Excel.\n~~~\n{"action":"open_application","args":{"application":"Excel"}}\n~~~',
+      ),
+    ).toBe("Opening Excel.");
+  });
+
+  it("holds partial and unterminated tilde fences during streaming", () => {
+    expect(stableSpeechPrefix("Here are the headlines.\n~~")).toBe(
+      "Here are the headlines.",
+    );
+    expect(stableSpeechPrefix("Here are the headlines.\n~~~")).toBe(
+      "Here are the headlines.",
+    );
+    expect(
+      stableSpeechPrefix(
+        'Here are the headlines.\n~~~json\n{"action":"get_top_news"',
+      ),
+    ).toBe("Here are the headlines.");
+    expect(
+      stableSpeechPrefix(
+        'Here are the headlines.\n~~~json\n{"action":"get_top_news","args":{}}\n~~~',
+      ),
+    ).toBe("Here are the headlines.");
   });
 });

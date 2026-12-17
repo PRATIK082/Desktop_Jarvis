@@ -5,6 +5,8 @@
 // 60-second news reply gives the stall watchdog no progress to observe and
 // looks identical to a hung queue. Splitting into sentences keeps every chunk
 // short and gives the watchdog a heartbeat.
+import { stripAssistantToolBlocks } from "./stores/assistant";
+
 export const SPEECH_MAX_CHUNK_CHARS = 220;
 
 // Titles and dotted abbreviations that are followed by a space but do not end
@@ -144,6 +146,137 @@ function splitLongSegment(segment: string, maxChars: number): string[] {
 
   if (remaining) chunks.push(remaining);
   return chunks;
+}
+
+/**
+ * Prepare streamed or final assistant text for the synthesizer: drop private
+ * thinking blocks and any fenced/unfenced pseudo tool-call JSON so raw tool
+ * payloads are never spoken.
+ */
+export function sanitizeSpeechText(text: string): string {
+  if (!text) return "";
+  const withoutThinking = text
+    .replace(/\x3cthink>[\s\S]*?\x3c\/think>/gi, "")
+    .replace(/\x3c\/?think>/gi, "");
+  return stripAssistantToolBlocks(withoutThinking);
+}
+
+/**
+ * Index of a trailing unclosed JSON-ish `{...`/`[...` fragment, or -1.
+ * Partial tool calls can arrive split across stream chunks; hold them back
+ * until they close so the sentence splitter never voices a half payload.
+ */
+function findUnclosedJsonTailStart(text: string): number {
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch !== "{" && ch !== "[") {
+      i += 1;
+      continue;
+    }
+    const next = text.slice(i + 1).trimStart()[0] ?? "";
+    const jsonish =
+      ch === "{"
+        ? next === '"' || next === "}"
+        : next === '"' ||
+          next === "{" ||
+          next === "[" ||
+          next === "]" ||
+          next === "-" ||
+          next === "t" ||
+          next === "f" ||
+          next === "n" ||
+          /[0-9]/.test(next);
+    if (!jsonish) {
+      i += 1;
+      continue;
+    }
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let end = -1;
+    for (let j = i; j < text.length; j += 1) {
+      const c = text[j];
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (c === "\\") {
+          escaped = true;
+        } else if (c === '"') {
+          inString = false;
+        }
+        continue;
+      }
+      if (c === '"') {
+        inString = true;
+      } else if (c === "{" || c === "[") {
+        depth += 1;
+      } else if (c === "}" || c === "]") {
+        depth -= 1;
+        if (depth === 0) {
+          end = j;
+          break;
+        }
+      }
+    }
+    if (end < 0) return i;
+    i = end + 1;
+  }
+  return -1;
+}
+
+function findUnclosedFenceStart(text: string): number {
+  let i = 0;
+  while (i < text.length) {
+    const tick = text.indexOf("```", i);
+    const tilde = text.indexOf("~~~", i);
+    if (tick < 0 && tilde < 0) return -1;
+    const start = tick < 0 ? tilde : tilde < 0 ? tick : Math.min(tick, tilde);
+    const fence = text.slice(start, start + 3);
+    const close = text.indexOf(fence, start + 3);
+    if (close < 0) return start;
+    i = close + 3;
+  }
+  return -1;
+}
+
+function findPartialFenceTailStart(text: string): number {
+  let end = text.length;
+  while (end > 0 && (text[end - 1] === "~" || text[end - 1] === "`")) {
+    end -= 1;
+  }
+  const run = text.length - end;
+  if (run <= 0 || run >= 3) return -1;
+  let lineStart = end;
+  while (lineStart > 0) {
+    const code = text.charCodeAt(lineStart - 1);
+    if (code !== 32 && code !== 9) break;
+    lineStart -= 1;
+  }
+  if (lineStart > 0) {
+    const prev = text.charCodeAt(lineStart - 1);
+    if (prev !== 10 && prev !== 13) return -1;
+  }
+  return end;
+}
+
+/**
+ * Stable sanitized prefix for incremental streaming: identical to
+ * sanitizeSpeechText except an incomplete fence or JSON tail is withheld until
+ * the next chunk completes (or discards) it.
+ */
+export function stableSpeechPrefix(raw: string): string {
+  const clean = sanitizeSpeechText(raw);
+  if (!clean) return "";
+  const fenceHold = findUnclosedFenceStart(clean);
+  const partialFenceHold = findPartialFenceTailStart(clean);
+  const fenceHolds = [fenceHold, partialFenceHold].filter((hold) => hold >= 0);
+  if (fenceHolds.length > 0) {
+    return clean.slice(0, Math.min(...fenceHolds)).trimEnd();
+  }
+  const hold = findUnclosedJsonTailStart(clean);
+  if (hold < 0) return clean;
+  return clean.slice(0, hold).trimEnd();
 }
 
 export function splitForSpeech(text: string): string[] {

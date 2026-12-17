@@ -190,6 +190,55 @@ def test_scheduler_stub_verdict_ask() -> None:
     assert result.verdict == "ask"
 
 
+def test_model_shaped_app_args_pass_proposal_validation() -> None:
+    registry = build_default_registry()
+    orchestrator = Orchestrator(
+        ollama=MockOllama(), registry=registry, policy=PolicyEngine()
+    )
+    for tool_id in ("open_application", "launch_app"):
+        for args in (
+            {"application": "Excel", "mode": "new_window"},
+            {"app": "Excel"},
+            {"target": "Excel", "mode": "new_window"},
+        ):
+            validation = orchestrator._validate_proposal(  # noqa: SLF001
+                tool_id, args
+            )
+            assert validation.ok is True, (tool_id, args, validation.error)
+        normalized = orchestrator._normalize_tool_arguments(  # noqa: SLF001
+            tool_id, {"target": "Excel", "mode": "new_window"}
+        )
+        assert normalized["name"] == "Excel"
+        assert orchestrator._validate_proposal(tool_id, normalized).ok is True  # noqa: SLF001
+
+
+def test_open_application_executes_model_shaped_args(monkeypatch: Any) -> None:
+    registry = build_default_registry()
+    monkeypatch.setattr(registry_module, "_IS_WINDOWS", True)
+    monkeypatch.setattr(
+        registry_module,
+        "_resolve_user_app",
+        lambda name: {"name": "Excel", "target": "excel.exe", "source": "user_data"},
+    )
+    monkeypatch.setattr(
+        registry_module, "_resolve_executable", lambda target: r"C:\Office\excel.exe"
+    )
+    launched: list[list[str]] = []
+    monkeypatch.setattr(
+        registry_module.subprocess,
+        "Popen",
+        lambda argv, **kwargs: launched.append(argv)
+        or type("P", (), {"pid": 7, "poll": lambda self: None})(),
+    )
+    result = registry.execute(
+        "open_application", {"application": "Excel", "mode": "new_window"}
+    )
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["name"] == "Excel"
+    assert launched == [[r"C:\Office\excel.exe"]]
+
+
 def test_system_prompt_has_verdict_speaking_rules() -> None:
     orchestrator = Orchestrator(
         ollama=MockOllama(), registry=ToolRegistry(), policy=PolicyEngine()

@@ -469,6 +469,346 @@ interface AssistantStore {
   processEvent: (event: AssistantEvent) => void;
 }
 
+function asRecord(value: unknown): Record<string, unknown> | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function compactText(value: unknown, maxLength = 120): string {
+  if (typeof value !== "string") return "";
+  const cleaned = value.replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+  if (cleaned.length <= maxLength) return cleaned;
+  return `${cleaned.slice(0, Math.max(0, maxLength - 1)).trimEnd()}…`;
+}
+
+/**
+ * True when parsed JSON looks like a model pseudo tool call rather than a
+ * user-facing answer: `{"action":"get_top_news","args":{...}}`,
+ * `{"tool":"open_application","arguments":{...}}`, `{"tool_calls":[...]}`, etc.
+ */
+function looksLikePseudoToolCall(value: unknown): boolean {
+  if (Array.isArray(value)) {
+    return value.some((item) => looksLikePseudoToolCall(item));
+  }
+  const row = asRecord(value);
+  if (!row) return false;
+  const keys = Object.keys(row);
+  const hasArgs =
+    "args" in row ||
+    "arguments" in row ||
+    "parameters" in row ||
+    "input" in row;
+  const hasToolName =
+    typeof row.tool === "string" ||
+    typeof row.tool_id === "string" ||
+    typeof row.tool_name === "string";
+  if (hasToolName && hasArgs) return true;
+  if (typeof row.action === "string" && (hasArgs || keys.length <= 2)) {
+    return true;
+  }
+  if (
+    typeof row.name === "string" &&
+    ("args" in row || "arguments" in row || "parameters" in row)
+  ) {
+    return true;
+  }
+  if ("tool_calls" in row || "tool_call" in row) return true;
+  return false;
+}
+
+function tryParseJson(text: string): { ok: true; value: unknown } | null {
+  try {
+    return { ok: true, value: JSON.parse(text) as unknown };
+  } catch {
+    return null;
+  }
+}
+
+function findBalancedJsonEnd(text: string, start: number): number {
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === "\\") escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === "{" || ch === "[") {
+      stack.push(ch === "{" ? "}" : "]");
+    } else if (ch === "}" || ch === "]") {
+      if (stack.pop() !== ch) return -1;
+      if (stack.length === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function stripInlinePseudoToolJson(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "{" || ch === "[") {
+      const end = findBalancedJsonEnd(text, i);
+      if (end > i) {
+        const parsed = tryParseJson(text.slice(i, end + 1));
+        if (parsed && looksLikePseudoToolCall(parsed.value)) {
+          i = end + 1;
+          if (out.endsWith(" ")) {
+            while (i < text.length && text[i] === " ") i += 1;
+          }
+          continue;
+        }
+      }
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function splitFenceInfo(rawInfo: string): { lang: string; bodyPrefix: string } {
+  const info = rawInfo.trim();
+  if (!info) return { lang: "", bodyPrefix: "" };
+  const match = /^([A-Za-z0-9_+-]+)(?:\s+([\s\S]*))?$/.exec(info);
+  if (!match) return { lang: "", bodyPrefix: info };
+  return {
+    lang: (match[1] ?? "").toLowerCase(),
+    bodyPrefix: match[2] ?? "",
+  };
+}
+
+function isToolFence(rawInfo: string, rawBody: string): boolean {
+  const { lang, bodyPrefix } = splitFenceInfo(rawInfo);
+  const body = [bodyPrefix, rawBody.trim()].filter(Boolean).join("\n");
+  if (lang === "json" || lang === "jsonc") return true;
+  if (lang !== "") return false;
+  const parsed = tryParseJson(body);
+  if (parsed && looksLikePseudoToolCall(parsed.value)) return true;
+  return (
+    body.startsWith("{") &&
+    /"(?:action|tool|tool_id|tool_name|tool_calls?)"\s*:/.test(body)
+  );
+}
+
+function stripFencedToolBlocks(text: string): string {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const tick = text.indexOf("```", i);
+    const tilde = text.indexOf("~~~", i);
+    if (tick < 0 && tilde < 0) {
+      out += text.slice(i);
+      break;
+    }
+    const start = tick < 0 ? tilde : tilde < 0 ? tick : Math.min(tick, tilde);
+    const fence = text.slice(start, start + 3);
+    out += text.slice(i, start);
+    const after = start + 3;
+    const newline = text.indexOf("\n", after);
+    const lineEnd = newline < 0 ? text.length : newline;
+    const close = text.indexOf(fence, after + 3);
+    const inlineClose = close >= 0 && close < lineEnd;
+    const infoEnd = inlineClose ? close : lineEnd;
+    const rawInfo = text.slice(after, infoEnd).replace(/\r$/, "");
+    const bodyStart = inlineClose
+      ? close
+      : newline < 0
+        ? text.length
+        : newline + 1;
+    if (close < 0) {
+      if (isToolFence(rawInfo, text.slice(bodyStart))) return out;
+      out += text.slice(start);
+      break;
+    }
+    const rawBody = inlineClose ? "" : text.slice(bodyStart, close);
+    if (isToolFence(rawInfo, rawBody)) {
+      i = close + 3;
+      continue;
+    }
+    out += text.slice(start, close + 3);
+    i = close + 3;
+  }
+  return out;
+}
+
+/**
+ * Defensive display guard for assistant text. Removes fenced json blocks
+ * (backtick and tilde fences) and unfenced JSON that looks like a pseudo
+ * tool call, so a model failure can never render (or leave in history) raw
+ * tool-call JSON as an answer.
+ */
+export function stripAssistantToolBlocks(text: string): string {
+  if (!text) return "";
+  let cleaned = stripFencedToolBlocks(text);
+  cleaned = stripInlinePseudoToolJson(cleaned);
+  return cleaned
+    .split(/\r?\n/)
+    .map((line) => line.replace(/[ \t]+$/g, ""))
+    .join("\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
+function describeResultItem(value: unknown): string {
+  if (typeof value === "string") return compactText(value, 70);
+  const row = asRecord(value);
+  if (!row) return "";
+  for (const key of ["title", "name", "headline", "text", "url", "path"]) {
+    const text = compactText(row[key], 70);
+    if (text) return text;
+  }
+  return "";
+}
+
+function summarizeList(
+  items: unknown[],
+  rawCount: unknown,
+  noun: string,
+): string {
+  const count =
+    typeof rawCount === "number" && Number.isFinite(rawCount)
+      ? Math.max(0, Math.trunc(rawCount))
+      : items.length;
+  const plural = count === 1 ? noun : `${noun}s`;
+  if (count === 0) return `no ${plural}`;
+  const titles = items
+    .map((item) => describeResultItem(item))
+    .filter((title) => title !== "")
+    .slice(0, 2);
+  return titles.length > 0
+    ? `${count} ${plural}: ${titles.join("; ")}`
+    : `${count} ${plural}`;
+}
+
+function firstText(...values: unknown[]): string {
+  for (const value of values) {
+    const text = compactText(value, 90);
+    if (text) return text;
+  }
+  return "";
+}
+
+/**
+ * Compact, human-readable status for a tool_result row. Prefers structured
+ * fields the tools actually return (news items/results, launched app/path,
+ * opened URL, candidates) and never dumps raw JSON.
+ */
+export function summarizeToolResult(result: unknown): string {
+  if (typeof result === "string") {
+    const text = result.trim();
+    if (!text || text.startsWith("{") || text.startsWith("[")) return "";
+    return compactText(text);
+  }
+  const row = asRecord(result);
+  if (!row) return "";
+
+  const message = compactText(
+    stripAssistantToolBlocks(
+      typeof row.message === "string" ? row.message : "",
+    ),
+  );
+  if (message) return message;
+
+  if (Array.isArray(row.items)) {
+    return summarizeList(row.items, row.count, "headline");
+  }
+  if (Array.isArray(row.headlines)) {
+    return summarizeList(row.headlines, row.count, "headline");
+  }
+  if (Array.isArray(row.results)) {
+    return summarizeList(row.results, row.count, "result");
+  }
+
+  const appLabel = firstText(
+    row.application,
+    row.app,
+    row.label,
+    row.name,
+    row.query,
+  );
+  const location = firstText(row.path, row.target, row.executable);
+  const url = firstText(row.hostname, row.url);
+
+  if (row.opened === false) {
+    const label = firstText(url, appLabel, location);
+    return label ? `not opened: ${label}` : "not opened";
+  }
+  if (row.launched === false) {
+    const label = firstText(appLabel, location, url);
+    return label ? `not launched: ${label}` : "not launched";
+  }
+  if (row.opened === true) {
+    const label = firstText(url, appLabel, location);
+    return label ? `opened ${label}` : "opened";
+  }
+  if (row.launched === true) {
+    const label =
+      appLabel && location && appLabel !== location
+        ? `${appLabel} (${location})`
+        : firstText(appLabel, location, url);
+    return label ? `launched ${label}` : "launched";
+  }
+
+  if (Array.isArray(row.candidates)) {
+    const candidates = row.candidates
+      .map((candidate) => describeResultItem(candidate))
+      .filter((candidate) => candidate !== "")
+      .slice(0, 4);
+    if (candidates.length > 0) return `matches: ${candidates.join(", ")}`;
+  }
+
+  const countArrays: Array<[string, string]> = [
+    ["apps", "app"],
+    ["applications", "app"],
+    ["windows", "window"],
+    ["entries", "entry"],
+    ["matches", "match"],
+    ["monitors", "monitor"],
+    ["networks", "network"],
+    ["outcomes", "action"],
+  ];
+  for (const [key, noun] of countArrays) {
+    const value = row[key];
+    if (Array.isArray(value)) {
+      return summarizeList(value, row.count, noun);
+    }
+  }
+
+  if (typeof row.bytes === "number" && location) {
+    return `${location} (${Math.max(0, Math.trunc(row.bytes))} bytes)`;
+  }
+  if (location) return location;
+  return "";
+}
+
+/** Build the compact system row shown for a tool_result event. */
+export function formatToolResultStatus(event: {
+  tool_id: string;
+  success: boolean;
+  result?: unknown;
+  error?: string;
+}): string {
+  const base = `Tool ${event.tool_id}: ${
+    event.success ? "completed" : "failed"
+  }`;
+  if (!event.success) {
+    const error = compactText(event.error, 140);
+    return error ? `${base} — ${error}` : base;
+  }
+  const summary = summarizeToolResult(event.result);
+  return summary ? `${base} — ${summary}` : base;
+}
+
 function parseConversationSession(value: unknown): ConversationSession | null {
   if (!value || typeof value !== "object") return null;
   const row = value as Record<string, unknown>;
@@ -495,13 +835,16 @@ function parseConversationMessage(value: unknown): Message | null {
     return null;
   }
   if (typeof row.text !== "string" || row.text === "") return null;
+  const text =
+    row.role === "assistant" ? stripAssistantToolBlocks(row.text) : row.text;
+  if (text === "") return null;
   return {
     id:
       typeof row.id === "string" && row.id !== ""
         ? row.id
         : crypto.randomUUID(),
     role: row.role,
-    text: row.text,
+    text,
     timestamp:
       typeof row.timestamp === "string"
         ? row.timestamp
@@ -671,8 +1014,14 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
 
   // Conversation
   messages: [],
-  addMessage: (message) =>
-    set((prev) => ({ messages: [...prev.messages, message] })),
+  addMessage: (message) => {
+    const next =
+      message.role === "assistant"
+        ? { ...message, text: stripAssistantToolBlocks(message.text) }
+        : message;
+    if (next.text === "") return;
+    set((prev) => ({ messages: [...prev.messages, next] }));
+  },
   setMessages: (messages) => set({ messages }),
   clearMessages: () => set({ messages: [], streamingText: "" }),
   currentTurnId: null,
@@ -897,18 +1246,23 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
             streamingText: "",
           });
         } else if (event.role === "assistant" && event.is_final) {
+          const cleaned = stripAssistantToolBlocks(event.text);
           set({
-            messages: [
-              ...state.messages,
-              {
-                id: crypto.randomUUID(),
-                role: "assistant",
-                text: event.text,
-                timestamp: new Date().toISOString(),
-                turn_id: event.turn_id,
-                is_final: true,
-              },
-            ],
+            ...(cleaned
+              ? {
+                  messages: [
+                    ...state.messages,
+                    {
+                      id: crypto.randomUUID(),
+                      role: "assistant",
+                      text: cleaned,
+                      timestamp: new Date().toISOString(),
+                      turn_id: event.turn_id,
+                      is_final: true,
+                    },
+                  ],
+                }
+              : {}),
             streamingText: "",
           });
         }
@@ -936,9 +1290,7 @@ export const useAssistantStore = create<AssistantStore>((set, get) => ({
             {
               id: crypto.randomUUID(),
               role: "system",
-              text: `Tool ${event.tool_id}: ${
-                event.success ? "completed" : "failed"
-              }${event.error ? " — " + event.error : ""}`,
+              text: formatToolResultStatus(event),
               timestamp: new Date().toISOString(),
             },
           ],

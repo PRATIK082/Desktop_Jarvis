@@ -111,6 +111,50 @@ describe("conversation sessions", () => {
     expect(state.conversationsError).toBeNull();
   });
 
+  it("loadConversation hides persisted raw tool-call json assistant rows", async () => {
+    useAssistantStore.setState({
+      sidecarUrl: "http://127.0.0.1:9000",
+      authToken: "secret",
+    });
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue({
+        ok: true,
+        json: async () => ({
+          conversation_id: "session-8",
+          messages: [
+            {
+              id: "req-1:user",
+              role: "user",
+              text: "top news?",
+              timestamp: "2026-01-01T10:00:00+00:00",
+            },
+            {
+              id: "req-1:assistant-json",
+              role: "assistant",
+              text: '```json\n{"action":"get_top_news","args":{"query":"India"}}\n```',
+              timestamp: "2026-01-01T10:00:01+00:00",
+            },
+            {
+              id: "req-1:assistant",
+              role: "assistant",
+              text: "Here are the headlines.",
+              timestamp: "2026-01-01T10:00:02+00:00",
+            },
+          ],
+        }),
+      }),
+    );
+
+    await useAssistantStore.getState().loadConversation("session-8");
+
+    const state = useAssistantStore.getState();
+    expect(state.messages.map((m) => m.text)).toEqual([
+      "top news?",
+      "Here are the headlines.",
+    ]);
+  });
+
   it("loadConversation surfaces sidecar errors without throwing", async () => {
     useAssistantStore.setState({
       sidecarUrl: null,

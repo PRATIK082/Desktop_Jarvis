@@ -142,6 +142,188 @@ def test_spoken_tool_success_reads_as_a_sentence() -> None:
     assert spoken_tool_success(None) == "Done."
 
 
+def test_spoken_tool_success_summarizes_structured_news_result() -> None:
+    result = ToolResult(
+        tool_id="get_top_news",
+        ok=True,
+        verdict="done",
+        message=None,
+        result={
+            "items": [
+                {"title": "India markets rally", "source": "Wire"},
+                {"title": "Monsoon update", "source": "Desk"},
+            ],
+            "count": 2,
+            "query": "India",
+        },
+    )
+
+    spoken = spoken_tool_success(None, result=result)
+
+    assert "India markets rally" in spoken
+    assert "Monsoon update" in spoken
+    assert "2" in spoken
+    assert "India" in spoken
+    assert spoken != "Done."
+
+
+def test_spoken_tool_success_summarizes_opened_app_and_annotations() -> None:
+    opened = ToolResult(
+        tool_id="open_application",
+        ok=True,
+        verdict="done",
+        message="Done.",
+        result={
+            "name": "Excel",
+            "launched": True,
+            "path": r"C:\Program Files\Microsoft Office\EXCEL.EXE",
+        },
+    )
+    spoken_open = spoken_tool_success(opened.message, result=opened)
+    assert "Opened Excel" in spoken_open
+    assert "EXCEL.EXE" in spoken_open
+
+    annotated = ToolResult(
+        tool_id="act",
+        ok=True,
+        verdict="done",
+        message=None,
+        result={"annotations": [{"kind": "circle", "text": "OK button"}]},
+    )
+    spoken_annotation = spoken_tool_success(None, result=annotated)
+    assert "annotation" in spoken_annotation.lower()
+    assert "OK button" in spoken_annotation
+
+
+_LEGACY_TOOL_MESSAGE_CAP = 200
+
+
+def test_news_success_message_is_not_truncated_at_200_chars() -> None:
+    headlines = "; ".join(f"Headline item number {index}" for index in range(20))
+    spoken = spoken_tool_success(f"Here are the top headlines: {headlines}")
+    assert len(spoken) > _LEGACY_TOOL_MESSAGE_CAP
+    assert spoken.endswith(("…", "."))
+
+
+class _NewsTool(Tool):
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            verdict="done",
+            message=None,
+            result={
+                "items": [
+                    {"title": "India markets rally", "source": "Wire"},
+                    {"title": "Monsoon update", "source": "Desk"},
+                ],
+                "count": 2,
+                "query": "India",
+            },
+        )
+
+
+class _NewsProposal:
+    async def chat_structured(self, **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        return {
+            "tool_calls": [
+                {"tool_id": "get_top_news", "arguments": {"query": "India", "limit": 2}}
+            ],
+            "text": "",
+        }
+
+
+@pytest.mark.asyncio
+async def test_news_tool_result_is_spoken_with_headlines_not_generic_done() -> None:
+    registry = ToolRegistry()
+    registry.register(
+        _NewsTool(
+            ToolDefinition(
+                id="get_top_news",
+                description="fetch top news",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "limit": {"type": "integer"},
+                    },
+                    "required": ["query"],
+                },
+                result_schema={"type": "object"},
+                risk_level=RiskLevel.LEVEL_1,
+                permission_category="web",
+                timeout_s=5.0,
+            )
+        )
+    )
+    orchestrator = Orchestrator(ollama=_NewsProposal(), registry=registry, policy=PolicyEngine())
+    events: list[AssistantEvent] = []
+    should_stop, response = await orchestrator._handle_tool_category(  # noqa: SLF001
+        messages=[],
+        category="local_action",
+        context={},
+        request_id="r-news",
+        conversation_id="c1",
+        turn=_turn(),
+        events=events,
+        model="m",
+    )
+
+    assert should_stop is True
+    assert response != "Done."
+    assert "India markets rally" in response
+    assert "Monsoon update" in response
+    assert "{" not in response
+    result_events = [event for event in events if isinstance(event, ToolResultEvent)]
+    assert result_events and result_events[0].tool_id == "get_top_news"
+    transcript = [event.text for event in events if isinstance(event, TranscriptEvent)]
+    assert transcript == [response]
+
+
+_FENCED_NEWS_ACTION_JSON = (
+    '```json\n{"action": "get_top_news", "args": {"query": "India", "limit": 10}}\n```'
+)
+
+
+class _JsonOnlyProvider:
+    async def chat_structured(self, **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        return {"tool_calls": [], "text": _FENCED_NEWS_ACTION_JSON}
+
+    async def chat_stream(self, **kwargs: Any) -> Any:
+        del kwargs
+        yield _FENCED_NEWS_ACTION_JSON
+
+
+@pytest.mark.asyncio
+async def test_streamed_fenced_tool_json_never_reaches_final_transcript() -> None:
+    orchestrator = Orchestrator(
+        ollama=_JsonOnlyProvider(), registry=ToolRegistry(), policy=PolicyEngine()
+    )
+    turn = _turn()
+    events = [
+        event
+        async for event in orchestrator._run_loop(  # noqa: SLF001
+            user_input="top 10 news of India today",
+            category="local_action",
+            context={},
+            request_id="r-json",
+            conversation_id="c1",
+            turn=turn,
+            model="qwen2.5:3b",
+        )
+    ]
+    spoken_chunks = "".join(
+        getattr(event, "delta", "") for event in events if event.type == "stream_chunk"
+    )
+    assert "{" not in turn.final_response
+    assert "action" not in turn.final_response.lower()
+    assert "{" not in spoken_chunks
+    assert spoken_chunks.strip()
+
+
 class _CountingProvider:
     def __init__(self, result: bool) -> None:
         self.result = result
@@ -255,8 +437,38 @@ def test_a_fake_tool_call_written_as_text_is_never_spoken() -> None:
     inline = clean_spoken_text('I will open it. {"tool_calls": [{"id": "open_url"}]}')
     assert inline == ""
 
+    # Action/args tool JSON from the live bug report is never spoken either.
+    fenced_action = clean_spoken_text(
+        '```json\n{"action": "get_top_news", "args": {"query": "India", "limit": 10}}\n```'
+    )
+    assert fenced_action == ""
+    assert clean_spoken_text('{"action": "open_application", "args": {"name": "Excel"}}') == ""
+    assert (
+        clean_spoken_text(
+            'I will do that. ```json\n{"action": "open_application", "args": {}}\n```'
+        )
+        == ""
+    )
+
     # An ordinary answer that merely mentions a word is untouched.
     assert clean_spoken_text("The verdict was not guilty.") != ""
+
+
+def test_clean_spoken_text_preserves_ordinary_code_fences() -> None:
+    python_answer = (
+        "Here is the helper:\n"
+        "```python\n"
+        "def add(a, b):\n"
+        "    return a + b\n"
+        "```"
+    )
+    assert clean_spoken_text(python_answer) == python_answer
+
+    json_example = 'Use this payload:\n```json\n{"key": "value"}\n```'
+    assert clean_spoken_text(json_example) == json_example
+
+    named_payload = 'Example data:\n```json\n{"name": "Alice", "age": 30}\n```'
+    assert clean_spoken_text(named_payload) == named_payload
 
 
 def test_a_claimed_action_that_never_ran_is_replaced_with_the_truth() -> None:

@@ -120,6 +120,70 @@ def test_open_application_accepts_user_data_shell_uri(monkeypatch: pytest.Monkey
     assert result.result["verified"] is False
 
 
+@pytest.mark.parametrize(
+    ("args", "expected_name"),
+    [
+        ({"application": "Excel", "mode": "new_window"}, "Excel"),
+        ({"app": "Excel", "mode": "new_window"}, "Excel"),
+        ({"target": "Excel", "mode": "new_window"}, "Excel"),
+        ({"name": "Excel", "mode": "new_window"}, "Excel"),
+    ],
+)
+def test_open_application_accepts_model_shaped_args_with_mode(
+    monkeypatch: pytest.MonkeyPatch,
+    args: dict[str, Any],
+    expected_name: str,
+) -> None:
+    monkeypatch.setattr(reg, "_IS_WINDOWS", True)
+    monkeypatch.setattr(
+        reg,
+        "_resolve_user_app",
+        lambda name: {
+            "name": expected_name,
+            "target": "excel.exe",
+            "source": "user_data",
+        },
+    )
+    monkeypatch.setattr(reg, "_resolve_executable", lambda target: r"C:\Office\excel.exe")
+    launched: list[list[str]] = []
+    expected_pid = 321
+
+    def fake_popen(argv: list[str], **_kwargs: Any) -> Any:
+        launched.append(argv)
+        return SimpleNamespace(pid=expected_pid, poll=lambda: None)
+
+    monkeypatch.setattr(reg.subprocess, "Popen", fake_popen)
+
+    result = build_default_registry().execute("open_application", args)
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["name"] == expected_name
+    assert result.result["pid"] == expected_pid
+    assert launched == [[r"C:\Office\excel.exe"]]
+
+
+@pytest.mark.parametrize(
+    "file_path",
+    [r"C:\Users\Me\notes.md", r"C:\Users\Me\readme.txt", "C:/Users/Me/todo.md"],
+)
+def test_open_application_opens_markdown_and_text_files_via_shell(
+    monkeypatch: pytest.MonkeyPatch, file_path: str
+) -> None:
+    monkeypatch.setattr(reg, "_IS_WINDOWS", True)
+    monkeypatch.setattr(reg, "_resolve_user_app", lambda name: None)
+    launched: list[str] = []
+    monkeypatch.setattr(reg, "_launch_with_shell", launched.append)
+
+    result = build_default_registry().execute("open_application", {"name": file_path})
+
+    expected = file_path.replace("/", "\\") if ":" in file_path else file_path
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["target"] == expected
+    assert launched == [expected]
+
+
 def test_open_application_alias_with_punctuation_name_still_resolves(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -268,6 +332,36 @@ def test_open_application_rejects_shell_metacharacters(bad_name: str) -> None:
     assert result.ok is False
     assert result.error_code == "invalid_arguments"
     assert result.verdict == "failed"
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {},
+        {"mode": "new_window"},
+        {"application": "   ", "mode": "new_window"},
+        {"name": "", "app": "   "},
+    ],
+)
+def test_open_application_missing_target_fails_before_launching(
+    monkeypatch: pytest.MonkeyPatch, args: dict[str, Any]
+) -> None:
+    monkeypatch.setattr(reg, "_IS_WINDOWS", True)
+
+    def forbidden(*_a: Any, **_k: Any) -> Any:
+        message = "no launch may run without a target"
+        raise AssertionError(message)
+
+    monkeypatch.setattr(reg, "_resolve_user_app", forbidden)
+    monkeypatch.setattr(reg, "_launch_with_shell", forbidden)
+    monkeypatch.setattr(reg.subprocess, "Popen", forbidden)
+
+    result = build_default_registry().execute("open_application", args)
+
+    assert result.ok is False
+    assert result.error_code == "invalid_arguments"
+    assert result.verdict == "failed"
+    assert "application name" in (result.message or "").lower()
 
 
 def test_open_application_rejects_unsafe_user_data_target(
@@ -734,6 +828,10 @@ def test_get_top_news_builds_google_news_search_from_query(
     assert items[0]["title"] == "Story 0"
     assert items[0]["source"] == "Example News"
     assert items[0]["link"] == "https://example.invalid/0"
+    message = result.message or ""
+    assert "artificial intelligence" in message
+    assert "1. Story 0 (Example News)" in message
+    assert "3. Story 2 (Example News)" in message
 
 
 def test_get_top_news_topic_and_default_query(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -820,13 +918,90 @@ def test_hardcoded_tables_and_expected_process_name_are_removed() -> None:
         assert not hasattr(reg, name), name
 
 
+def test_launch_app_accepts_application_alias_and_ignores_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(win_apps, "_is_windows", lambda: True)
+    monkeypatch.setattr(
+        win_apps,
+        "_resolve_user_app",
+        lambda name: {
+            "name": "Excel",
+            "target": "ms-settings:",
+            "source": "user_data",
+        }
+        if name.lower() == "excel"
+        else None,
+    )
+    monkeypatch.setattr(
+        win_apps, "_launch_script", lambda *, target, source: f"Start-Process '{target}'"
+    )
+    scripts: list[str] = []
+
+    def fake_run(script: str, **_kwargs: Any) -> Any:
+        scripts.append(script)
+        return _completed(0)
+
+    monkeypatch.setattr(win_apps, "run_powershell", fake_run)
+
+    result = build_default_registry().execute(
+        "launch_app", {"application": "Excel", "mode": "new_window"}
+    )
+
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.result["name"] == "Excel"
+    assert scripts == ["Start-Process 'ms-settings:'"]
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        {},
+        {"mode": "new_window"},
+        {"application": "   ", "mode": "new_window"},
+        {"name": "", "app": "   "},
+    ],
+)
+def test_launch_app_missing_target_fails_before_launching(
+    monkeypatch: pytest.MonkeyPatch, args: dict[str, Any]
+) -> None:
+    monkeypatch.setattr(win_apps, "_is_windows", lambda: True)
+
+    def forbidden(*_a: Any, **_k: Any) -> Any:
+        message = "no launch may run without a target"
+        raise AssertionError(message)
+
+    monkeypatch.setattr(win_apps, "_resolve_user_app", forbidden)
+    monkeypatch.setattr(win_apps, "_launch_script", forbidden)
+    monkeypatch.setattr(win_apps, "run_powershell", forbidden)
+    monkeypatch.setattr(win_apps, "_resolve_executable", forbidden)
+
+    result = build_default_registry().execute("launch_app", args)
+
+    assert result.ok is False
+    assert result.error_code == "invalid_arguments"
+    assert result.verdict == "failed"
+    assert "app name" in (result.message or "").lower()
+
+
 def test_open_close_news_schemas_have_no_hardcoded_enums() -> None:
     tools = {tool.id: tool for tool in build_default_registry().list_tools()}
 
     open_schema = tools["open_application"].input_schema
-    assert "enum" not in open_schema["properties"]["name"]
+    open_props = open_schema["properties"]
+    assert "enum" not in open_props["name"]
+    assert "application" in open_props
+    assert "mode" in open_props
+    assert "name" not in open_schema.get("required", [])
     close_schema = tools["close_application"].input_schema
     assert "enum" not in close_schema["properties"]["name"]
+
+    launch_schema = tools["launch_app"].input_schema
+    launch_props = launch_schema["properties"]
+    assert "application" in launch_props
+    assert "mode" in launch_props
+    assert "name" not in launch_schema.get("required", [])
 
     news_schema = tools["get_top_news"].input_schema
     props = news_schema["properties"]
