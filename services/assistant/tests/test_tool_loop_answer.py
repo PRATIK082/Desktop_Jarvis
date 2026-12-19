@@ -23,7 +23,12 @@ from typing import Any
 import pytest
 
 from jarvis.audio.providers import ResilientSTT
-from jarvis.orchestration.events import AssistantEvent, TranscriptEvent
+from jarvis.orchestration.events import (
+    ActStateEvent,
+    AssistantEvent,
+    ToolResultEvent,
+    TranscriptEvent,
+)
 from jarvis.orchestration.orchestrator import (
     _UNVERIFIED_ACTION_REPLY,
     Orchestrator,
@@ -137,6 +142,188 @@ def test_spoken_tool_success_reads_as_a_sentence() -> None:
     assert spoken_tool_success(None) == "Done."
 
 
+def test_spoken_tool_success_summarizes_structured_news_result() -> None:
+    result = ToolResult(
+        tool_id="get_top_news",
+        ok=True,
+        verdict="done",
+        message=None,
+        result={
+            "items": [
+                {"title": "India markets rally", "source": "Wire"},
+                {"title": "Monsoon update", "source": "Desk"},
+            ],
+            "count": 2,
+            "query": "India",
+        },
+    )
+
+    spoken = spoken_tool_success(None, result=result)
+
+    assert "India markets rally" in spoken
+    assert "Monsoon update" in spoken
+    assert "2" in spoken
+    assert "India" in spoken
+    assert spoken != "Done."
+
+
+def test_spoken_tool_success_summarizes_opened_app_and_annotations() -> None:
+    opened = ToolResult(
+        tool_id="open_application",
+        ok=True,
+        verdict="done",
+        message="Done.",
+        result={
+            "name": "Excel",
+            "launched": True,
+            "path": r"C:\Program Files\Microsoft Office\EXCEL.EXE",
+        },
+    )
+    spoken_open = spoken_tool_success(opened.message, result=opened)
+    assert "Opened Excel" in spoken_open
+    assert "EXCEL.EXE" in spoken_open
+
+    annotated = ToolResult(
+        tool_id="act",
+        ok=True,
+        verdict="done",
+        message=None,
+        result={"annotations": [{"kind": "circle", "text": "OK button"}]},
+    )
+    spoken_annotation = spoken_tool_success(None, result=annotated)
+    assert "annotation" in spoken_annotation.lower()
+    assert "OK button" in spoken_annotation
+
+
+_LEGACY_TOOL_MESSAGE_CAP = 200
+
+
+def test_news_success_message_is_not_truncated_at_200_chars() -> None:
+    headlines = "; ".join(f"Headline item number {index}" for index in range(20))
+    spoken = spoken_tool_success(f"Here are the top headlines: {headlines}")
+    assert len(spoken) > _LEGACY_TOOL_MESSAGE_CAP
+    assert spoken.endswith(("…", "."))
+
+
+class _NewsTool(Tool):
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            verdict="done",
+            message=None,
+            result={
+                "items": [
+                    {"title": "India markets rally", "source": "Wire"},
+                    {"title": "Monsoon update", "source": "Desk"},
+                ],
+                "count": 2,
+                "query": "India",
+            },
+        )
+
+
+class _NewsProposal:
+    async def chat_structured(self, **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        return {
+            "tool_calls": [
+                {"tool_id": "get_top_news", "arguments": {"query": "India", "limit": 2}}
+            ],
+            "text": "",
+        }
+
+
+@pytest.mark.asyncio
+async def test_news_tool_result_is_spoken_with_headlines_not_generic_done() -> None:
+    registry = ToolRegistry()
+    registry.register(
+        _NewsTool(
+            ToolDefinition(
+                id="get_top_news",
+                description="fetch top news",
+                input_schema={
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "limit": {"type": "integer"},
+                    },
+                    "required": ["query"],
+                },
+                result_schema={"type": "object"},
+                risk_level=RiskLevel.LEVEL_1,
+                permission_category="web",
+                timeout_s=5.0,
+            )
+        )
+    )
+    orchestrator = Orchestrator(ollama=_NewsProposal(), registry=registry, policy=PolicyEngine())
+    events: list[AssistantEvent] = []
+    should_stop, response = await orchestrator._handle_tool_category(  # noqa: SLF001
+        messages=[],
+        category="local_action",
+        context={},
+        request_id="r-news",
+        conversation_id="c1",
+        turn=_turn(),
+        events=events,
+        model="m",
+    )
+
+    assert should_stop is True
+    assert response != "Done."
+    assert "India markets rally" in response
+    assert "Monsoon update" in response
+    assert "{" not in response
+    result_events = [event for event in events if isinstance(event, ToolResultEvent)]
+    assert result_events and result_events[0].tool_id == "get_top_news"
+    transcript = [event.text for event in events if isinstance(event, TranscriptEvent)]
+    assert transcript == [response]
+
+
+_FENCED_NEWS_ACTION_JSON = (
+    '```json\n{"action": "get_top_news", "args": {"query": "India", "limit": 10}}\n```'
+)
+
+
+class _JsonOnlyProvider:
+    async def chat_structured(self, **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        return {"tool_calls": [], "text": _FENCED_NEWS_ACTION_JSON}
+
+    async def chat_stream(self, **kwargs: Any) -> Any:
+        del kwargs
+        yield _FENCED_NEWS_ACTION_JSON
+
+
+@pytest.mark.asyncio
+async def test_streamed_fenced_tool_json_never_reaches_final_transcript() -> None:
+    orchestrator = Orchestrator(
+        ollama=_JsonOnlyProvider(), registry=ToolRegistry(), policy=PolicyEngine()
+    )
+    turn = _turn()
+    events = [
+        event
+        async for event in orchestrator._run_loop(  # noqa: SLF001
+            user_input="top 10 news of India today",
+            category="local_action",
+            context={},
+            request_id="r-json",
+            conversation_id="c1",
+            turn=turn,
+            model="qwen2.5:3b",
+        )
+    ]
+    spoken_chunks = "".join(
+        getattr(event, "delta", "") for event in events if event.type == "stream_chunk"
+    )
+    assert "{" not in turn.final_response
+    assert "action" not in turn.final_response.lower()
+    assert "{" not in spoken_chunks
+    assert spoken_chunks.strip()
+
+
 class _CountingProvider:
     def __init__(self, result: bool) -> None:
         self.result = result
@@ -220,8 +407,8 @@ async def test_scratchpad_proposal_falls_through_to_a_real_answer() -> None:
     assert "conversation shows" not in turn.final_response
 
 
-def test_open_application_is_planned_without_the_model() -> None:
-    """Launching an allowlisted app must not depend on the 3B model proposing it."""
+def test_generic_app_launch_is_planned_without_the_model() -> None:
+    """Launching a spoken app name must not depend on a hardcoded allowlist."""
     for spoken, expected in (
         ("open excel", "excel"),
         ("Open excel sheet", "excel"),
@@ -231,7 +418,7 @@ def test_open_application_is_planned_without_the_model() -> None:
     ):
         intent = plan_direct_intent(spoken)
         assert intent is not None, spoken
-        assert intent.tool_id == "open_application"
+        assert intent.tool_id == "launch_app"
         assert intent.args["name"] == expected
 
 
@@ -250,8 +437,38 @@ def test_a_fake_tool_call_written_as_text_is_never_spoken() -> None:
     inline = clean_spoken_text('I will open it. {"tool_calls": [{"id": "open_url"}]}')
     assert inline == ""
 
+    # Action/args tool JSON from the live bug report is never spoken either.
+    fenced_action = clean_spoken_text(
+        '```json\n{"action": "get_top_news", "args": {"query": "India", "limit": 10}}\n```'
+    )
+    assert fenced_action == ""
+    assert clean_spoken_text('{"action": "open_application", "args": {"name": "Excel"}}') == ""
+    assert (
+        clean_spoken_text(
+            'I will do that. ```json\n{"action": "open_application", "args": {}}\n```'
+        )
+        == ""
+    )
+
     # An ordinary answer that merely mentions a word is untouched.
     assert clean_spoken_text("The verdict was not guilty.") != ""
+
+
+def test_clean_spoken_text_preserves_ordinary_code_fences() -> None:
+    python_answer = (
+        "Here is the helper:\n"
+        "```python\n"
+        "def add(a, b):\n"
+        "    return a + b\n"
+        "```"
+    )
+    assert clean_spoken_text(python_answer) == python_answer
+
+    json_example = 'Use this payload:\n```json\n{"key": "value"}\n```'
+    assert clean_spoken_text(json_example) == json_example
+
+    named_payload = 'Example data:\n```json\n{"name": "Alice", "age": 30}\n```'
+    assert clean_spoken_text(named_payload) == named_payload
 
 
 def test_a_claimed_action_that_never_ran_is_replaced_with_the_truth() -> None:
@@ -276,3 +493,258 @@ def test_ordinary_speech_is_not_mistaken_for_a_claim() -> None:
         _guard_completion_claim(_turn(), "The verdict was not guilty.", "r1")
         == "The verdict was not guilty."
     )
+
+
+class _FailedActTool(Tool):
+    payload: dict[str, Any] = {
+        "ok": False,
+        "mode": "background",
+        "outcomes": [
+            {
+                "line": 1,
+                "raw": "move 1 2",
+                "verb": "move",
+                "status": "blocked",
+                "message": "Pointer actions are blocked in background mode.",
+            }
+        ],
+        "annotations": [],
+        "pending": None,
+    }
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=False,
+            result=dict(self.payload),
+            error_code="act_blocked",
+            message="Background mode: 1 action blocked",
+            verdict="failed",
+        )
+
+
+class _ActProposal:
+    async def chat_structured(self, **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        return {
+            "tool_calls": [{"tool_id": "act", "arguments": {"script": "move 1 2"}}],
+            "text": "",
+        }
+
+
+@pytest.mark.asyncio
+async def test_failed_act_tool_result_is_forwarded_to_ui() -> None:
+    """A failed act run still carries structured outcomes the UI must render."""
+    registry = ToolRegistry()
+    registry.register(
+        _FailedActTool(
+            ToolDefinition(
+                id="act",
+                description="run a desktop script",
+                input_schema={
+                    "type": "object",
+                    "properties": {"script": {"type": "string"}},
+                    "required": ["script"],
+                },
+                result_schema={"type": "object"},
+                risk_level=RiskLevel.LEVEL_2,
+                permission_category="desktop_control",
+                timeout_s=5.0,
+            )
+        )
+    )
+    orchestrator = Orchestrator(
+        ollama=_ActProposal(), registry=registry, policy=PolicyEngine()
+    )
+    events: list[AssistantEvent] = []
+    await orchestrator._handle_tool_category(  # noqa: SLF001
+        messages=[],
+        category="local_action",
+        context={},
+        request_id="r-act",
+        conversation_id="c1",
+        turn=_turn(),
+        events=events,
+        model="m",
+    )
+    result_events = [event for event in events if isinstance(event, ToolResultEvent)]
+    assert len(result_events) == 1
+    assert result_events[0].success is False
+    assert result_events[0].verdict == "failed"
+    assert result_events[0].result == _FailedActTool.payload
+    state_events = [event for event in events if isinstance(event, ActStateEvent)]
+    assert len(state_events) == 1
+    assert state_events[0].request_id == "r-act"
+    assert state_events[0].conversation_id == "c1"
+    assert state_events[0].mode in {"drive", "dry_run", "background", "guide"}
+    result_index = events.index(result_events[0])
+    state_index = events.index(state_events[0])
+    assert state_index > result_index
+
+
+class _PendingActTool(Tool):
+    payload: dict[str, Any] = {
+        "ok": True,
+        "mode": "drive",
+        "outcomes": [
+            {
+                "line": 1,
+                "raw": 'delete "notes.txt"',
+                "verb": "delete",
+                "status": "awaiting_confirmation",
+                "message": "needs confirmation",
+            }
+        ],
+        "annotations": [],
+        "pending": {
+            "id": "p1",
+            "command_line": 1,
+            "command_raw": 'delete "notes.txt"',
+            "reason": "destructive action",
+            "expires_at": 1234567890.0,
+            "ttl_s": 30.0,
+        },
+    }
+
+    def execute(self, args: dict[str, Any]) -> ToolResult:
+        del args
+        return ToolResult(
+            tool_id=self.definition.id,
+            ok=True,
+            result=dict(self.payload),
+            message="Confirmation required for line 1",
+            verdict="ask",
+        )
+
+
+class _ActOnlyProposal:
+    def __init__(self, script: str) -> None:
+        self.script = script
+
+    async def chat_structured(self, **kwargs: Any) -> dict[str, Any]:
+        del kwargs
+        return {
+            "tool_calls": [{"tool_id": "act", "arguments": {"script": self.script}}],
+            "text": "",
+        }
+
+
+def _act_definition() -> ToolDefinition:
+    return ToolDefinition(
+        id="act",
+        description="run a desktop script",
+        input_schema={
+            "type": "object",
+            "properties": {"script": {"type": "string"}},
+            "required": ["script"],
+        },
+        result_schema={"type": "object"},
+        risk_level=RiskLevel.LEVEL_2,
+        permission_category="desktop_control",
+        timeout_s=5.0,
+        group="core",
+    )
+
+
+@pytest.mark.asyncio
+async def test_pending_act_result_asks_for_voice_confirmation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakePendingService:
+        def state(self) -> dict[str, Any]:
+            return {
+                "mode": "drive",
+                "pending": dict(_PendingActTool.payload["pending"]),
+                "tasks": [],
+                "notes": [],
+            }
+
+    monkeypatch.setattr(
+        "jarvis.act.service.get_act_service", _FakePendingService, raising=False
+    )
+    registry = ToolRegistry()
+    registry.register(_PendingActTool(_act_definition()))
+    orchestrator = Orchestrator(
+        ollama=_ActOnlyProposal('delete "notes.txt"'),
+        registry=registry,
+        policy=PolicyEngine(),
+    )
+    events: list[AssistantEvent] = []
+    should_stop, response = await orchestrator._handle_tool_category(  # noqa: SLF001
+        messages=[],
+        category="local_action",
+        context={},
+        request_id="r-pending",
+        conversation_id="c1",
+        turn=_turn(),
+        events=events,
+        model="m",
+    )
+    assert should_stop is True
+    assert "confirm" in response.lower()
+    assert "cancel" in response.lower()
+    assert 'delete "notes.txt"' in response
+    state_events = [event for event in events if isinstance(event, ActStateEvent)]
+    assert len(state_events) == 1
+    assert state_events[0].pending is not None
+    assert state_events[0].pending.get("id") == "p1"
+
+
+@pytest.mark.asyncio
+async def test_act_execution_emits_service_state_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FakeService:
+        def state(self) -> dict[str, Any]:
+            return {
+                "mode": "guide",
+                "pending": None,
+                "tasks": [{"title": "demo", "status": "open", "active": True}],
+                "notes": ["note one"],
+            }
+
+    monkeypatch.setattr(
+        "jarvis.act.service.get_act_service", _FakeService, raising=False
+    )
+    registry = ToolRegistry()
+    registry.register(
+        _DoneTool(
+            ToolDefinition(
+                id="act",
+                description="run a desktop script",
+                input_schema={
+                    "type": "object",
+                    "properties": {"script": {"type": "string"}},
+                    "required": ["script"],
+                },
+                result_schema={"type": "object"},
+                risk_level=RiskLevel.LEVEL_2,
+                permission_category="desktop_control",
+                timeout_s=5.0,
+            )
+        )
+    )
+    orchestrator = Orchestrator(
+        ollama=_ActOnlyProposal("say done"), registry=registry, policy=PolicyEngine()
+    )
+    events: list[AssistantEvent] = []
+    await orchestrator._handle_tool_category(  # noqa: SLF001
+        messages=[],
+        category="local_action",
+        context={},
+        request_id="r-state",
+        conversation_id="c-state",
+        turn=_turn(),
+        events=events,
+        model="m",
+    )
+    state_events = [event for event in events if isinstance(event, ActStateEvent)]
+    assert len(state_events) == 1
+    event = state_events[0]
+    assert event.mode == "guide"
+    assert event.pending is None
+    assert event.tasks == [{"title": "demo", "status": "open", "active": True}]
+    assert event.notes == ["note one"]
+    assert event.request_id == "r-state"
+    assert event.conversation_id == "c-state"

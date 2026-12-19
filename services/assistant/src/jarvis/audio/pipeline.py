@@ -25,7 +25,9 @@ back into STT. All queues are bounded with backpressure.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
+import re
 import time
 from collections.abc import AsyncIterator
 from typing import Any
@@ -43,6 +45,7 @@ from jarvis.orchestration.events import (
     AudioLevelEvent,
     TranscriptEvent,
 )
+from jarvis.orchestration.humanize import strip_model_artifacts
 from jarvis.providers.base import (
     MockTTSProvider,
     MockWakeWordProvider,
@@ -56,6 +59,36 @@ from jarvis.state import (
     WAKE_WORD_LISTENING,
     StateMachine,
 )
+from jarvis.telemetry.logger import log_event
+
+# Outer safety net around the whole STT call (providers bound themselves
+# tighter; this only protects the UI from a custom/hung provider).
+_DEFAULT_STT_TIMEOUT_S = 25.0
+
+# Fenced blocks and tool-shaped JSON must never be read aloud by TTS. This
+# mirrors the orchestrator's speech guard without depending on its internals.
+_FENCED_BLOCK = re.compile(r"(?:```.*?(?:```|$)|~~~.*?(?:~~~|$))", re.DOTALL)
+_PSEUDO_TOOL_JSON = re.compile(
+    r"\{\s*[\"'](?:verdict|tool_calls?|tool_call|tool_id|tool|args|arguments"
+    r"|action|name|script|parameters)[\"']\s*:",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_spoken_text(text: str) -> str:
+    """Strip fenced blocks, model wrappers, and pseudo tool JSON before TTS."""
+    cleaned = strip_model_artifacts(text or "").strip()
+    if not cleaned:
+        return ""
+    if _PSEUDO_TOOL_JSON.search(cleaned):
+        return ""
+    if "```" not in cleaned and "~~~" not in cleaned:
+        return cleaned
+    cleaned = _FENCED_BLOCK.sub(" ", cleaned)
+    cleaned = " ".join(cleaned.split())
+    if not cleaned or _PSEUDO_TOOL_JSON.search(cleaned):
+        return ""
+    return cleaned
 
 
 class VoicePipeline:
@@ -67,6 +100,7 @@ class VoicePipeline:
         stt_provider: Any | None = None,
         tts_provider: Any | None = None,
         wake_word_provider: Any | None = None,
+        stt_timeout_s: float | None = None,
     ) -> None:
         self.orchestrator = orchestrator
         self.state = StateMachine()
@@ -76,6 +110,13 @@ class VoicePipeline:
         self.stt = stt_provider or self._default_stt()
         self.tts = tts_provider or self._default_tts()
         self.wake_word = wake_word_provider or self._default_wake_word()
+        self.stt_timeout_s = (
+            float(stt_timeout_s)
+            if stt_timeout_s is not None and stt_timeout_s > 0
+            else _DEFAULT_STT_TIMEOUT_S
+        )
+        self._running = False
+        self._warmup_task: asyncio.Task[None] | None = None
 
         # Audio buffer + VAD
         self.buffer = BoundedAudioBuffer(max_chunks=settings.audio_buffer_max_chunks)
@@ -124,6 +165,10 @@ class VoicePipeline:
         # Boot/dependency-check lifecycle is handled by jarvis.lifecycle;
         # the pipeline enters idle once the sidecar is healthy.
         # Already in IDLE (see __init__); no transition needed.
+        # Warm STT/TTS models in the background so the first real utterance
+        # does not pay the one-time model load on the response path.
+        if self._warmup_task is None or self._warmup_task.done():
+            self._warmup_task = asyncio.create_task(self._warm_up_background())
 
     async def stop(self) -> None:
         """Stop the pipeline and cancel any in-flight turn."""
@@ -132,25 +177,51 @@ class VoicePipeline:
         self._interruption_event.set()
         if self._tts_task and not self._tts_task.done():
             self._tts_task.cancel()
+        if self._warmup_task and not self._warmup_task.done():
+            self._warmup_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._warmup_task
         await self.buffer.close()
         self.state.transition(IDLE)
+
+    async def _warm_up_background(self) -> None:
+        try:
+            await self.warm_up_providers()
+        except Exception:  # noqa: BLE001 — background warm-up must never crash
+            return
+
+    async def _warm_provider(self, key: str, provider: Any) -> tuple[str, bool]:
+        warm_up = getattr(provider, "warm_up", None)
+        if callable(warm_up):
+            try:
+                return key, bool(await warm_up())
+            except Exception:  # noqa: BLE001 — warm-up is best-effort
+                return key, False
+        return key, bool(getattr(provider, "available", False))
 
     async def warm_up_providers(self) -> dict[str, bool]:
         """Pre-load STT/TTS models outside a live turn (best-effort).
 
-        Call once at startup/idle so the first real utterance pays ~1s
-        instead of ~9s. Never raises; reports per-provider readiness.
+        Runs both warm-ups concurrently so startup/idle is not blocked for
+        the sum of two model loads. Call once at startup/idle so the first
+        real utterance pays ~1s instead of ~9s. Never raises; reports
+        per-provider readiness.
         """
-        results: dict[str, bool] = {"stt": False, "tts": False}
-        for key, provider in (("stt", self.stt), ("tts", self.tts)):
-            warm_up = getattr(provider, "warm_up", None)
-            if callable(warm_up):
-                try:
-                    results[key] = bool(await warm_up())
-                except Exception:  # noqa: BLE001 — warm-up is best-effort
-                    results[key] = False
-            else:
-                results[key] = bool(getattr(provider, "available", False))
+        started = time.monotonic()
+        outcomes = await asyncio.gather(
+            self._warm_provider("stt", self.stt),
+            self._warm_provider("tts", self.tts),
+        )
+        results = dict(outcomes)
+        results.setdefault("stt", False)
+        results.setdefault("tts", False)
+        log_event(
+            "jarvis.audio.pipeline",
+            "warmup_complete",
+            level="info",
+            duration_ms=(time.monotonic() - started) * 1000.0,
+            details={"stt": results["stt"], "tts": results["tts"]},
+        )
         return results
 
     # ── push-to-talk -----------------------------------------------------
@@ -171,7 +242,9 @@ class VoicePipeline:
     async def stop_recording(self) -> None:
         """Push-to-talk: stop capturing and begin transcription."""
         self.state.transition(TRANSCRIBING)
-        await self._run_turn_from_buffer()
+        # Capture has stopped: drain what is buffered immediately instead of
+        # waiting for another chunk that will never arrive.
+        await self._run_turn_from_buffer(drain_only=True)
 
     # ── wake word ----------------------------------------------------------
 
@@ -232,7 +305,9 @@ class VoicePipeline:
 
     # ── core turn --------------------------------------------------------
 
-    async def _run_turn_from_buffer(self) -> None:  # noqa: PLR0911, PLR0912, PLR0915
+    async def _run_turn_from_buffer(  # noqa: PLR0911, PLR0912, PLR0915
+        self, *, drain_only: bool = False
+    ) -> None:
         """Drain the audio buffer, transcribe, orchestrate, synthesize, play."""
         try:
             # ── Collect audio from buffer until silence or cancel ---------
@@ -243,10 +318,15 @@ class VoicePipeline:
             )  # rough chunk-based silence
 
             while self._running and not self._cancel_event.is_set():
-                try:
-                    chunk = await asyncio.wait_for(self.buffer.get(), timeout=0.1)
-                except TimeoutError:
-                    break
+                if drain_only:
+                    if self.buffer.qsize == 0:
+                        break
+                    chunk = await self.buffer.get()
+                else:
+                    try:
+                        chunk = await asyncio.wait_for(self.buffer.get(), timeout=0.1)
+                    except TimeoutError:
+                        break
                 if chunk is None:
                     break  # buffer closed
                 audio_chunks.append(chunk.data)
@@ -270,6 +350,13 @@ class VoicePipeline:
             transcript = await self._transcribe(audio_chunks)
             stt_latency_ms = (time.monotonic() - stt_start) * 1000
             self._latency["transcription"] = stt_latency_ms
+            log_event(
+                "jarvis.audio.pipeline",
+                "stt_complete",
+                level="info",
+                duration_ms=stt_latency_ms,
+                details={"chars": len(transcript)},
+            )
 
             if not transcript or not transcript.strip():
                 self.state.transition(IDLE)
@@ -295,6 +382,13 @@ class VoicePipeline:
                 self._emit_event(event)
             think_latency_ms = (time.monotonic() - orchestrator_start) * 1000
             self._latency["total_llm"] = think_latency_ms
+            log_event(
+                "jarvis.audio.pipeline",
+                "orchestration_complete",
+                level="info",
+                duration_ms=think_latency_ms,
+                details={"events": len(events)},
+            )
 
             # ── Extract final answer -------------------------------------
             final_answer = self._extract_final_answer(events)
@@ -323,13 +417,25 @@ class VoicePipeline:
             self.state.transition(IDLE)
 
     async def _transcribe(self, audio_chunks: list[bytes]) -> str:
-        """Run STT over collected audio chunks."""
+        """Run STT over collected audio chunks with a bounded outer timeout."""
 
         async def _chunks() -> AsyncIterator[bytes]:
             for c in audio_chunks:
                 yield c
 
-        text_parts = [partial async for partial in self.stt.transcribe_stream(_chunks())]
+        started = time.monotonic()
+        try:
+            async with asyncio.timeout(self.stt_timeout_s):
+                text_parts = [partial async for partial in self.stt.transcribe_stream(_chunks())]
+        except TimeoutError:
+            log_event(
+                "jarvis.audio.pipeline",
+                "stt_timeout",
+                level="warning",
+                duration_ms=(time.monotonic() - started) * 1000.0,
+                details={"timeout_s": self.stt_timeout_s, "chunks": len(audio_chunks)},
+            )
+            return ""
         return " ".join(text_parts).strip()
 
     async def _speak(self, text: str) -> None:
@@ -345,19 +451,44 @@ class VoicePipeline:
         """Synthesize text in chunks and 'play' them, checking for cancellation."""
         tts_start = time.monotonic()
         first_audio = True
+        chunks = 0
         try:
             async for _chunk in self.tts.synthesize_stream(text):
                 # Cancellation / interruption check at every chunk.
                 if self._cancel_event.is_set() or self._interruption_event.is_set():
+                    log_event(
+                        "jarvis.audio.pipeline",
+                        "tts_interrupted",
+                        level="info",
+                        duration_ms=(time.monotonic() - tts_start) * 1000.0,
+                        details={"chunks": chunks},
+                    )
                     return
                 if first_audio:
-                    self._latency["first_audio"] = (time.monotonic() - tts_start) * 1000
+                    first_audio_ms = (time.monotonic() - tts_start) * 1000
+                    self._latency["first_audio"] = first_audio_ms
+                    log_event(
+                        "jarvis.audio.pipeline",
+                        "first_audio_ready",
+                        level="info",
+                        duration_ms=first_audio_ms,
+                        details={"chars": len(text)},
+                    )
                     first_audio = False
+                chunks += 1
                 # In production this writes to the selected output device.
                 await asyncio.sleep(0)  # yield control; no UI blocking
         except asyncio.CancelledError:
             return
+        tts_ms = (time.monotonic() - tts_start) * 1000
         self._latency["total_turn"] = (time.monotonic() - self._turn_start_ms) * 1000
+        log_event(
+            "jarvis.audio.pipeline",
+            "tts_complete",
+            level="info",
+            duration_ms=tts_ms,
+            details={"chunks": chunks, "chars": len(text)},
+        )
 
     # ── interruption -----------------------------------------------------
 
@@ -400,15 +531,34 @@ class VoicePipeline:
         _ = event
 
     def _extract_final_answer(self, events: list[Any]) -> str:
-        """Extract the final assistant text from orchestration events."""
-        parts: list[str] = []
+        """Extract one sanitized assistant answer for TTS.
+
+        The final assistant transcript wins when present; streamed deltas are
+        only used as a fallback so the same reply is never spoken twice. User
+        transcripts and tool JSON/code fences are never spoken.
+        """
+        final_texts: list[str] = []
+        stream_parts: list[str] = []
         for event in events:
             etype = getattr(event, "type", "")
             if etype == "stream_chunk":
-                parts.append(getattr(event, "delta", ""))
+                delta = getattr(event, "delta", "")
+                if isinstance(delta, str):
+                    stream_parts.append(delta)
             elif etype == "transcript" and getattr(event, "is_final", False):
-                parts.append(getattr(event, "text", ""))
-        return "".join(parts).strip()
+                role = getattr(event, "role", None)
+                if role is not None and role != "assistant":
+                    continue
+                text = getattr(event, "text", "")
+                if isinstance(text, str):
+                    final_texts.append(text)
+        for text in reversed(final_texts):
+            cleaned = _sanitize_spoken_text(text)
+            if cleaned:
+                return cleaned
+        if stream_parts:
+            return _sanitize_spoken_text("".join(stream_parts))
+        return ""
 
     @property
     def latency_metrics(self) -> dict[str, float]:

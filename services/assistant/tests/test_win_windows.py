@@ -465,3 +465,114 @@ def test_arrange_window_schema_declares_the_three_optional_selectors() -> None:
         "action",
         "monitor",
     }
+
+
+def test_other_screen_on_a_single_monitor_is_an_honest_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(windows_mod, "_IS_WINDOWS", True)
+    reply = {
+        "found": True,
+        "title": "Notes - Notepad",
+        "action": "monitor",
+        "monitor": -1,
+        "monitor_count": 1,
+        "before": _rect(0, 0, 800, 600),
+        "expected": None,
+        "after": _rect(0, 0, 800, 600),
+        "applied": False,
+        "maximized": False,
+        "minimized": False,
+        "error": "no_other_monitor",
+    }
+    _capture_json(monkeypatch, reply)
+
+    result = _registry().execute("arrange_window", {"action": "monitor", "monitor": -2})
+
+    assert result.ok is False
+    assert result.verdict == "failed"
+    assert result.error_code == "monitor_not_found"
+    assert result.message == (
+        "There is only one monitor, so there is no other screen to move it to."
+    )
+
+
+def test_an_unexpected_window_error_is_failed_not_unverified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(windows_mod, "_IS_WINDOWS", True)
+    reply = {
+        "found": True,
+        "title": "Notes - Notepad",
+        "action": "left",
+        "monitor": 0,
+        "before": _rect(0, 0, 800, 600),
+        "expected": _rect(0, 0, 960, 1040),
+        "after": _rect(0, 0, 800, 600),
+        "applied": False,
+        "maximized": False,
+        "minimized": False,
+        "error": "unknown_action",
+    }
+    _capture_json(monkeypatch, reply)
+
+    result = _registry().execute("arrange_window", {"action": "left"})
+
+    assert result.ok is False
+    assert result.verdict == "failed"
+    assert result.error_code == "window_action_failed"
+    assert "unknown_action" in (result.message or "")
+
+
+def test_restore_without_window_state_is_unverified(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(windows_mod, "_IS_WINDOWS", True)
+    reply = {
+        "found": True,
+        "title": "Notes - Notepad",
+        "action": "restore",
+        "before": _rect(100, 100, 800, 600),
+        "expected": _rect(100, 100, 800, 600),
+        "after": _rect(100, 100, 800, 600),
+        "applied": True,
+        "error": "",
+    }
+    _capture_json(monkeypatch, reply)
+
+    result = _registry().execute("arrange_window", {"action": "restore"})
+
+    assert result.ok is True
+    assert result.verdict == "unverified"
+    assert result.result["verified"] is False
+
+
+def test_find_window_reports_a_bridge_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(windows_mod, "_IS_WINDOWS", True)
+
+    def explode(*_args: Any, **_kwargs: Any) -> Any:
+        message = "PowerShell produced no output: boom"
+        raise windows_mod.PowerShellError(message)
+
+    monkeypatch.setattr(windows_mod, "run_powershell_json", explode)
+
+    result = _registry().execute("find_window", {})
+
+    assert result.ok is False
+    assert result.verdict == "failed"
+    assert result.error_code == "window_query_failed"
+    assert "boom" in (result.message or "")
+
+
+def test_list_monitors_with_no_screens_is_an_honest_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(windows_mod, "_IS_WINDOWS", True)
+    _capture_json(monkeypatch, {"monitors": [], "count": 0})
+
+    result = _registry().execute("list_monitors", {})
+
+    assert result.ok is False
+    assert result.verdict == "failed"
+    assert result.error_code == "no_monitors"
+    assert result.message

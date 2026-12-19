@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 from typing import Any
 
@@ -77,6 +78,9 @@ public class JarvisUiaApi
     public static extern IntPtr GetForegroundWindow();
 
     [DllImport("user32.dll")]
+    public static extern bool SetForegroundWindow(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
     public static extern bool SetCursorPos(int x, int y);
 
     [DllImport("user32.dll")]
@@ -92,29 +96,36 @@ public class JarvisUiaApi
 
     public static IntPtr FindForeground()
     {
-        IntPtr hWnd = GetForegroundWindow();
-        if (hWnd == IntPtr.Zero) { return IntPtr.Zero; }
-        if (TitleOf(hWnd).Length == 0) { return IntPtr.Zero; }
-        return hWnd;
+        // Keep going even when the title is temporarily empty: some hosts
+        // (UWP frames, splash screens) expose controls before their title.
+        return GetForegroundWindow();
     }
 
     public static IntPtr FindByTitle(string query)
     {
-        IntPtr found = IntPtr.Zero;
-        string needle = (query ?? string.Empty).ToLowerInvariant();
+        IntPtr exact = IntPtr.Zero;
+        IntPtr prefix = IntPtr.Zero;
+        IntPtr contains = IntPtr.Zero;
+        string needle = (query ?? string.Empty).Trim().ToLowerInvariant();
         if (needle.Length == 0) { return IntPtr.Zero; }
         EnumWindows(delegate(IntPtr hWnd, IntPtr lParam)
         {
             if (!IsWindowVisible(hWnd)) { return true; }
             string title = TitleOf(hWnd);
-            if (title.Length > 0 && title.ToLowerInvariant().Contains(needle))
+            if (title.Length == 0) { return true; }
+            string lower = title.Trim().ToLowerInvariant();
+            if (lower == needle)
             {
-                found = hWnd;
+                exact = hWnd;
                 return false;
             }
+            if (prefix == IntPtr.Zero && lower.StartsWith(needle)) { prefix = hWnd; }
+            if (contains == IntPtr.Zero && lower.Contains(needle)) { contains = hWnd; }
             return true;
         }, IntPtr.Zero);
-        return found;
+        if (exact != IntPtr.Zero) { return exact; }
+        if (prefix != IntPtr.Zero) { return prefix; }
+        return contains;
     }
 
     public static void LeftClick(int x, int y)
@@ -133,6 +144,14 @@ public class JarvisUiaApi
 # Shared helpers. Reading `.Current` on a stale element throws, so every access
 # is wrapped: one dead node must not sink the whole listing.
 _PS_HELPERS = r"""
+$script:JarvisSensitivePattern = '(?i)(password|passwd|passcode|passphrase|secret|token|secure|' + `
+    'api[\s_-]?key|(?<![a-z])(pin|cvv|otp)(?![a-z]))'
+
+function Test-JarvisSensitiveText([string]$text) {
+    if ([string]::IsNullOrEmpty($text)) { return $false }
+    return [bool]($text -match $script:JarvisSensitivePattern)
+}
+
 function Get-JarvisControlTypes([string]$role) {
     switch ($role) {
         'link' { return @([System.Windows.Automation.ControlType]::Hyperlink) }
@@ -164,7 +183,24 @@ function Get-JarvisRoleName($type) {
     return 'element'
 }
 
+function Get-JarvisWindowTitle($root) {
+    $title = ''
+    try { $title = ([string]$root.Current.Name).Trim() } catch { $title = '' }
+    if ($title.Length -eq 0) {
+        try {
+            $handle = [IntPtr]$root.Current.NativeWindowHandle
+            if ($handle -ne [IntPtr]::Zero) {
+                $title = [JarvisUiaApi]::TitleOf($handle).Trim()
+            }
+        } catch {
+            $title = ''
+        }
+    }
+    return $title
+}
+
 function Resolve-JarvisWindow([string]$query) {
+    $query = ([string]$query).Trim()
     if ($query.Length -gt 0) {
         $handle = [JarvisUiaApi]::FindByTitle($query)
         if ($handle -eq [IntPtr]::Zero) { return $null }
@@ -214,34 +250,132 @@ function Resolve-JarvisWindow([string]$query) {
 function Get-JarvisRecords($root, [string]$role) {
     $records = New-Object System.Collections.ArrayList
     $types = @(Get-JarvisControlTypes $role)
+    $order = 0
     foreach ($type in $types) {
         $condition = [System.Windows.Automation.PropertyCondition]::new(
             [System.Windows.Automation.AutomationElement]::ControlTypeProperty, $type)
-        $found = $root.FindAll(
-            [System.Windows.Automation.TreeScope]::Descendants, $condition)
+        $found = $null
+        try {
+            $found = $root.FindAll(
+                [System.Windows.Automation.TreeScope]::Descendants, $condition)
+        } catch {
+            continue
+        }
+        if ($null -eq $found) { continue }
         foreach ($element in $found) {
+            $name = ''
+            $automationId = ''
+            $helpText = ''
+            $roleName = ''
+            $value = ''
+            $rect = $null
+            $isPassword = $false
+            $focused = $false
+            $offscreen = $false
             try {
                 $current = $element.Current
-                $name = [string]$current.Name
+                $name = ([string]$current.Name).Trim()
+                $automationId = ([string]$current.AutomationId).Trim()
+                $helpText = ([string]$current.HelpText).Trim()
                 $rect = $current.BoundingRectangle
-                $controlType = $current.ControlType
+                $roleName = Get-JarvisRoleName $current.ControlType
+                try { $isPassword = [bool]$current.IsPassword } catch { $isPassword = $false }
+                try { $focused = [bool]$current.HasKeyboardFocus } catch { $focused = $false }
+                try { $offscreen = [bool]$current.IsOffscreen } catch { $offscreen = $false }
             } catch {
                 continue
             }
-            if ($name.Length -eq 0) { continue }
+            if ($offscreen) { continue }
+            if ($null -eq $rect) { continue }
+            $rw = [double]$rect.Width
+            $rh = [double]$rect.Height
+            if ([double]::IsNaN($rw) -or [double]::IsNaN($rh)) { continue }
+            if ($rw -le 0 -or $rh -le 0) { continue }
+
+            $sensitive = $isPassword
+            if (-not $sensitive -and $roleName -eq 'text_field') {
+                $hints = (@($name, $automationId, $helpText) -join ' ')
+                $sensitive = Test-JarvisSensitiveText $hints
+            }
+
+            # Never read .Value for password/hint-sensitive fields: decide
+            # sensitivity from metadata first, then only read the value of
+            # fields confirmed non-sensitive (and whose pattern says so).
+            if ($roleName -eq 'text_field' -and -not $sensitive) {
+                try {
+                    $valuePattern = $element.GetCurrentPattern(
+                        [System.Windows.Automation.ValuePattern]::Pattern)
+                    if ($null -ne $valuePattern) {
+                        $patternInfo = $valuePattern.Current
+                        try {
+                            if ([bool]$patternInfo.IsPassword) {
+                                $isPassword = $true
+                                $sensitive = $true
+                            } else {
+                                $value = [string]$patternInfo.Value
+                            }
+                        } catch {
+                            # IsPassword could not be checked; do not read the value.
+                            $value = ''
+                        }
+                    }
+                } catch {
+                    $value = ''
+                }
+            }
+            if ($sensitive) {
+                # Never carry a secret's contents out of the UI Automation tree.
+                $value = ''
+            }
+
+            if ($name.Length -eq 0) {
+                if ($sensitive) {
+                    if ($helpText.Length -gt 0) {
+                        $name = $helpText
+                    } else {
+                        $name = 'Password field'
+                    }
+                } elseif ($helpText.Length -gt 0) {
+                    $name = $helpText
+                } elseif ($automationId.Length -gt 0) {
+                    $name = $automationId
+                } else {
+                    continue
+                }
+            }
+
+            $placeholder = ''
+            if ($roleName -eq 'text_field' -and $helpText.Length -gt 0) {
+                $placeholder = $helpText
+            }
+            $label = $helpText
+            if ($label.Length -eq 0) { $label = $name }
+
+            $order++
             [void]$records.Add([pscustomobject]@{
                 Element = $element
                 Name = $name
-                Role = (Get-JarvisRoleName $controlType)
+                Role = $roleName
+                Value = $value
+                AutomationId = $automationId
+                Label = $label
+                Placeholder = $placeholder
+                IsPassword = [bool]$isPassword
+                Sensitive = [bool]$sensitive
+                Focused = [bool]$focused
                 Top = [double]$rect.Top
                 Left = [double]$rect.Left
+                Width = $rw
+                Height = $rh
                 Rect = $rect
+                Order = $order
             })
         }
     }
     # Reading order: top of the rectangle first, then left to right, so "the
-    # second result" means the second one the user sees.
-    return @($records | Sort-Object -Property Top, Left)
+    # second result" means the second one the user sees. Order makes ties
+    # deterministic so indices stay stable between listing and clicking.
+    return @($records | Sort-Object -Property Top, Left, Order)
 }
 """
 
@@ -250,10 +384,10 @@ _CLICK_SCRIPT = (
     + _PS_HELPERS
     + r"""
 $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
-$wantName = [string]$payload.name
+$wantName = ([string]$payload.name).Trim()
 $wantRole = [string]$payload.role
 $wantIndex = [int]$payload.index
-$wantWindow = [string]$payload.window
+$wantWindow = ([string]$payload.window).Trim()
 if ($wantIndex -lt 1) { $wantIndex = 1 }
 
 $root = Resolve-JarvisWindow $wantWindow
@@ -267,9 +401,7 @@ if ($null -eq $root) {
     return
 }
 
-$windowTitle = ''
-try { $windowTitle = [string]$root.Current.Name } catch { $windowTitle = '' }
-
+$windowTitle = Get-JarvisWindowTitle $root
 $records = @(Get-JarvisRecords $root $wantRole)
 
 # An empty needle is not a match filter: "the second result" has no name, and
@@ -288,9 +420,17 @@ if ($wantName.Length -eq 0) {
 
 if ($hits.Count -lt $wantIndex) {
     $candidates = @()
-    foreach ($record in $records) {
+    $seen = @{}
+    $pool = @($hits) + @($records)
+    foreach ($record in $pool) {
         if ($candidates.Count -ge 5) { break }
-        $candidates += $record.Name
+        $label = [string]$record.Name
+        if ($label.Length -eq 0) { continue }
+        $key = $label.ToLowerInvariant()
+        if (-not $seen.ContainsKey($key)) {
+            $seen[$key] = $true
+            $candidates += $label
+        }
     }
     [ordered]@{
         ok = $false
@@ -307,6 +447,18 @@ $roleName = $target.Role
 $rect = $target.Rect
 $bounds = ('{0},{1},{2},{3}' -f [int]$rect.Left, [int]$rect.Top, `
     [int]$rect.Width, [int]$rect.Height)
+
+# Real mouse clicks are only meaningful when the owning window is in front.
+try {
+    $handle = [IntPtr]$root.Current.NativeWindowHandle
+    if ($handle -ne [IntPtr]::Zero -and `
+            [JarvisUiaApi]::GetForegroundWindow() -ne $handle) {
+        [void][JarvisUiaApi]::SetForegroundWindow($handle)
+        Start-Sleep -Milliseconds 80
+    }
+} catch {
+    # Pattern invocation can still work without activating the window.
+}
 
 $how = 'click'
 $acted = $false
@@ -335,12 +487,47 @@ if (-not $acted) {
     }
 }
 if (-not $acted) {
-    # Some controls (canvas-drawn hit targets, browser PDF viewers) expose no
-    # pattern but do respond to a real mouse click at their centre.
-    $x = [int]($rect.Left + $rect.Width / 2)
-    $y = [int]($rect.Top + $rect.Height / 2)
-    [JarvisUiaApi]::LeftClick($x, $y)
-    $how = 'click'
+    # Some controls (canvas-drawn hit targets, browser PDF viewers, text
+    # fields) expose no invoke pattern but do respond to focus plus a real
+    # mouse click at their centre.
+    $focused = $false
+    try {
+        $target.Element.SetFocus()
+        $focused = $true
+    } catch {
+        $focused = $false
+    }
+    $clicked = $false
+    try {
+        $liveRect = $target.Element.Current.BoundingRectangle
+        $w = [double]$liveRect.Width
+        $h = [double]$liveRect.Height
+        if (-not [double]::IsNaN($w) -and -not [double]::IsNaN($h) -and `
+                $w -gt 0 -and $h -gt 0) {
+            $x = [int]($liveRect.Left + $w / 2)
+            $y = [int]($liveRect.Top + $h / 2)
+            [JarvisUiaApi]::LeftClick($x, $y)
+            $clicked = $true
+        }
+    } catch {
+        $clicked = $false
+    }
+    if ($clicked) {
+        $how = 'click'
+        $acted = $true
+    } elseif ($focused) {
+        $how = 'focus'
+        $acted = $true
+    }
+}
+if (-not $acted) {
+    [ordered]@{
+        ok = $false
+        detail = 'element_not_actionable'
+        count = $records.Count
+        candidates = @()
+    } | ConvertTo-Json -Compress -Depth 4
+    return
 }
 
 [ordered]@{
@@ -351,6 +538,7 @@ if (-not $acted) {
     count = $hits.Count
     bounds = $bounds
     how = $how
+    sensitive = [bool]$target.Sensitive
 } | ConvertTo-Json -Compress -Depth 4
 """
 )
@@ -361,7 +549,7 @@ _LIST_SCRIPT = (
     + r"""
 $payload = [Console]::In.ReadToEnd() | ConvertFrom-Json
 $wantRole = [string]$payload.role
-$wantWindow = [string]$payload.window
+$wantWindow = ([string]$payload.window).Trim()
 $wantLimit = [int]$payload.limit
 if ($wantLimit -lt 1) { $wantLimit = 20 }
 
@@ -376,20 +564,36 @@ if ($null -eq $root) {
     return
 }
 
-$windowTitle = ''
-try { $windowTitle = [string]$root.Current.Name } catch { $windowTitle = '' }
-
+$windowTitle = Get-JarvisWindowTitle $root
 $records = @(Get-JarvisRecords $root $wantRole)
 $elements = @()
 $position = 0
 foreach ($record in $records) {
     if ($position -ge $wantLimit) { break }
     $position++
-    $elements += [ordered]@{
+    $row = [ordered]@{
         index = $position
         name = $record.Name
         role = $record.Role
+        value = $record.Value
+        bounds = [ordered]@{
+            x = [int][math]::Round([double]$record.Left)
+            y = [int][math]::Round([double]$record.Top)
+            width = [int][math]::Round([double]$record.Width)
+            height = [int][math]::Round([double]$record.Height)
+        }
+        sensitive = [bool]$record.Sensitive
+        password = [bool]$record.IsPassword
+        focused = [bool]$record.Focused
+        automation_id = [string]$record.AutomationId
     }
+    if ($record.Placeholder.Length -gt 0) {
+        $row['placeholder'] = [string]$record.Placeholder
+    }
+    if ($record.IsPassword) {
+        $row['autocomplete'] = 'current-password'
+    }
+    $elements += $row
 }
 
 [ordered]@{
@@ -441,8 +645,94 @@ def _string_list(value: Any, limit: int = _MAX_CANDIDATES) -> list[str]:
     return names
 
 
+_SENSITIVE_FIELD_RE = re.compile(
+    r"(?i)(password|passwd|passcode|passphrase|secret|token|secure|api[\s_-]?key|"
+    r"(?<![a-z])(?:pin|cvv|otp)(?![a-z]))"
+)
+_PASSWORD_FIELD_RE = re.compile(r"(?i)(password|passwd|passcode|passphrase)")
+_SENSITIVE_INPUT_ROLES = frozenset(
+    {"text_field", "edit", "password", "textbox", "secure_text_field"}
+)
+_PASSWORD_AUTOCOMPLETE = "current-password"  # noqa: S105 - UI metadata marker, not a secret
+_BOUNDS_KEYS = ("x", "y", "width", "height")
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on"}
+    return False
+
+
+def _coord(mapping: dict[str, Any], keys: tuple[str, ...]) -> int | None:
+    for key in keys:
+        value = mapping.get(key)
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            return int(round(float(value)))
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _bounds_mapping(value: Any) -> dict[str, int] | None:
+    raw: dict[str, Any]
+    if isinstance(value, dict):
+        raw = value
+    elif isinstance(value, str):
+        parts = [part for part in re.split(r"[,\s]+", value.strip()) if part]
+        if len(parts) != len(_BOUNDS_KEYS):
+            return None
+        raw = dict(zip(_BOUNDS_KEYS, parts, strict=True))
+    elif isinstance(value, (list, tuple)) and len(value) == len(_BOUNDS_KEYS):
+        raw = dict(zip(_BOUNDS_KEYS, value, strict=True))
+    else:
+        return None
+    left = _coord(raw, ("x", "left"))
+    top = _coord(raw, ("y", "top"))
+    width = _coord(raw, ("width", "w"))
+    height = _coord(raw, ("height", "h"))
+    if left is None or top is None or width is None or height is None:
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    return {"x": left, "y": top, "width": width, "height": height}
+
+
+def _parse_bounds(entry: dict[str, Any]) -> dict[str, int] | None:
+    """Normalize bounds from the script or a flat x/y/width/height row."""
+    for key in ("bounds", "rect"):
+        parsed = _bounds_mapping(entry.get(key))
+        if parsed is not None:
+            return parsed
+    flat = {
+        key: entry[shorthand]
+        for shorthand, key in (
+            ("x", "x"),
+            ("left", "left"),
+            ("y", "y"),
+            ("top", "top"),
+            ("width", "width"),
+            ("w", "w"),
+            ("height", "height"),
+            ("h", "h"),
+        )
+        if shorthand in entry
+    }
+    return _bounds_mapping(flat) if flat else None
+
+
 def _element_rows(value: Any) -> list[dict[str, Any]]:
-    """Normalize ``[{index, name, role}, ...]``; never trust the script's count."""
+    """Normalize accessibility rows with stable 1-based indices and safety flags.
+
+    Indices are always assigned in reading order (1..N) instead of trusting the
+    script's ``index`` field, so list/click/find agree on which element is #N.
+    Any value on a sensitive or password field is blanked as defence in depth.
+    """
     if isinstance(value, dict):
         items: list[Any] = [value]
     elif isinstance(value, list):
@@ -450,16 +740,52 @@ def _element_rows(value: Any) -> list[dict[str, Any]]:
     else:
         return []
     rows: list[dict[str, Any]] = []
-    for position, entry in enumerate(items, start=1):
+    for entry in items:
         if not isinstance(entry, dict):
             continue
-        rows.append(
-            {
-                "index": _as_int(entry.get("index"), position),
-                "name": str(entry.get("name") or ""),
-                "role": str(entry.get("role") or "element"),
-            }
+        name = str(entry.get("name") or "").strip()
+        role = str(entry.get("role") or "element").strip() or "element"
+        automation_id = str(entry.get("automation_id") or entry.get("automationId") or "").strip()
+        label = str(entry.get("label") or "").strip()
+        help_text = str(entry.get("help_text") or entry.get("helpText") or "").strip()
+        placeholder = str(entry.get("placeholder") or help_text).strip()
+        autocomplete = str(entry.get("autocomplete") or "").strip()
+
+        input_like = role.lower() in _SENSITIVE_INPUT_ROLES
+        hints = " ".join(
+            part for part in (name, automation_id, label, placeholder, autocomplete) if part
         )
+        password = _as_bool(entry.get("password")) or _as_bool(entry.get("is_password"))
+        if not password and input_like and _PASSWORD_FIELD_RE.search(hints):
+            password = True
+        sensitive = (
+            _as_bool(entry.get("sensitive"))
+            or _as_bool(entry.get("is_sensitive"))
+            or password
+            or (input_like and bool(_SENSITIVE_FIELD_RE.search(hints)))
+        )
+        if password and not autocomplete:
+            autocomplete = _PASSWORD_AUTOCOMPLETE
+        value_text = "" if sensitive else str(entry.get("value") or "")
+
+        row: dict[str, Any] = {
+            "index": len(rows) + 1,
+            "name": name,
+            "role": role,
+            "value": value_text,
+            "bounds": _parse_bounds(entry),
+            "sensitive": bool(sensitive),
+            "password": bool(password),
+            "focused": _as_bool(entry.get("focused")),
+            "automation_id": automation_id,
+        }
+        if label:
+            row["label"] = label
+        if placeholder:
+            row["placeholder"] = placeholder
+        if autocomplete:
+            row["autocomplete"] = autocomplete
+        rows.append(row)
     return rows
 
 
@@ -516,9 +842,7 @@ class ClickElement(Tool):
 
         # The name and window title are data, never code: they reach the fixed
         # script as JSON on stdin. index 0 is not sent; clamping happened above.
-        payload = json.dumps(
-            {"name": name, "role": role, "index": index, "window": window}
-        )
+        payload = json.dumps({"name": name, "role": role, "index": index, "window": window})
         try:
             data = run_powershell_json(
                 _CLICK_SCRIPT,
@@ -576,6 +900,15 @@ class ClickElement(Tool):
                 ok=False,
                 error_code="uia_unavailable",
                 message="This program does not expose its controls to Windows automation.",
+                verdict="failed",
+            )
+        if detail == "element_not_actionable":
+            target_label = name or f"item {index}"
+            return ToolResult(
+                tool_id=self.definition.id,
+                ok=False,
+                error_code="click_failed",
+                message=f"I found {target_label} but Windows would not let me activate it.",
                 verdict="failed",
             )
         reason = detail or "Windows did not click anything."

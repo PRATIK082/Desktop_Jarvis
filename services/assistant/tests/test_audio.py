@@ -679,6 +679,130 @@ def test_resilient_stt_falls_back_when_primary_yields_nothing() -> None:
     assert asyncio.run(stt.transcribe_audio(b"audio")) == "turn on the lights"
 
 
+def test_resilient_stt_preserves_first_valid_transcript() -> None:
+    """A later/degenerate provider must never overwrite a good transcript."""
+    calls: list[str] = []
+
+    class _Good:
+        async def transcribe_audio(self, audio: bytes, suffix: str = ".webm") -> str:
+            calls.append("good")
+            return "  open the excel file  "
+
+    class _DegenerateFallback:
+        async def transcribe_audio(self, audio: bytes, suffix: str = ".webm") -> str:
+            calls.append("fallback")
+            return "aaaaaaaaaaaa"
+
+    stt = provmod.ResilientSTT([_Good(), _DegenerateFallback()])
+    assert asyncio.run(stt.transcribe_audio(b"audio")) == "open the excel file"
+    assert calls == ["good"]
+
+
+def test_resilient_stt_skips_degenerate_and_failing_fallbacks() -> None:
+    class _Degenerate:
+        async def transcribe_audio(self, audio: bytes, suffix: str = ".webm") -> str:
+            return ""
+
+    class _BridgeDownError(RuntimeError):
+        pass
+
+    class _Raises:
+        async def transcribe_audio(self, audio: bytes, suffix: str = ".webm") -> str:
+            raise _BridgeDownError
+
+    class _Good:
+        async def transcribe_audio(self, audio: bytes, suffix: str = ".webm") -> str:
+            return "open excel"
+
+    stt = provmod.ResilientSTT([_Degenerate(), _Raises(), _Good()])
+    assert asyncio.run(stt.transcribe_audio(b"audio")) == "open excel"
+
+
+def test_classify_transcript_distinguishes_empty_degenerate_and_valid() -> None:
+    assert provmod._classify_transcript("") == "empty"
+    assert provmod._classify_transcript("   ") == "empty"
+    assert provmod._classify_transcript("...") == "empty"
+    assert provmod._classify_transcript("aaaaaaaaaaaa") == "degenerate"
+    assert provmod._classify_transcript("ok") == "ok"
+    assert provmod._classify_transcript("नमस्ते") == "ok"
+
+
+def test_normalize_transcript_keeps_unicode_and_hallucination_matching() -> None:
+    # Apostrophes still collapse so "I'm" matches the "im ..." phrase list.
+    assert provmod._normalize_transcript("I'm unable to plan that action right now") == (
+        "im unable to plan that action right now"
+    )
+    assert provmod._is_hallucinated("नमस्ते जार्विस कृपया समाचार बताओ") is False
+    assert provmod._is_hallucinated("") is True
+
+
+def test_faster_whisper_empty_result_logs_empty_event(monkeypatch: pytest.MonkeyPatch) -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    def _fake_log_event(component: str, event: str, **kwargs: Any) -> None:
+        events.append((event, dict(kwargs)))
+
+    monkeypatch.setattr(provmod, "log_event", _fake_log_event)
+    stt = FasterWhisperSTT.__new__(FasterWhisperSTT)
+    stt._model = object()
+    stt._decode_audio_to_pcm = lambda path: [0.5] * 16000  # type: ignore[method-assign]
+    stt._transcribe_samples = lambda samples: ""  # type: ignore[method-assign]
+
+    assert stt._transcribe_file("clip.webm") == ""
+    names = [event for event, _ in events]
+    assert "faster_whisper_empty_transcript" in names
+    assert "faster_whisper_transcribed" not in names
+
+
+def test_ollama_audio_empty_logs_empty_not_degenerate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    def _fake_log_event(component: str, event: str, **kwargs: Any) -> None:
+        events.append((event, dict(kwargs)))
+
+    monkeypatch.setattr(provmod, "log_event", _fake_log_event)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json={"text": ""})
+
+    stt = provmod.OllamaAudioSTT(
+        model_name="lfm3-audio:latest",
+        base_url="http://127.0.0.1:11434",
+        transport=httpx.MockTransport(handler),
+    )
+    assert asyncio.run(stt.transcribe_audio(b"audio", suffix=".webm")) == ""
+    names = [event for event, _ in events]
+    assert "ollama_audio_empty_transcript" in names
+    assert "ollama_audio_degenerate" not in names
+    assert "ollama_audio_transcribed" not in names
+
+
+def test_ollama_audio_http_500_logs_status_and_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[tuple[str, dict[str, Any]]] = []
+
+    def _fake_log_event(component: str, event: str, **kwargs: Any) -> None:
+        events.append((event, dict(kwargs)))
+
+    monkeypatch.setattr(provmod, "log_event", _fake_log_event)
+
+    def handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500, json={"error": "boom"})
+
+    stt = provmod.OllamaAudioSTT(
+        model_name="lfm3-audio:latest",
+        base_url="http://127.0.0.1:11434",
+        transport=httpx.MockTransport(handler),
+    )
+    assert asyncio.run(stt.transcribe_audio(b"audio", suffix=".webm")) == ""
+    error_details = next(details for event, details in events if event == "ollama_audio_http_error")
+    assert error_details["details"]["status"] == httpx.codes.INTERNAL_SERVER_ERROR
+    assert error_details["details"]["error_message"] == "boom"
+
+
 def test_ollama_audio_warmup_clip_is_long_enough_to_load_the_model() -> None:
     """Ollama rejects sub-second audio with HTTP 400, which left the model
     unloaded (an empty ``ollama ps``). The warm-up clip must be accepted."""

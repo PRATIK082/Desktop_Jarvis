@@ -16,33 +16,27 @@ from typing import Protocol, runtime_checkable
 class STTProvider(Protocol):
     """Speech-to-text provider. Stream transcripts from audio."""
 
-    def transcribe_stream(self, audio_chunks: AsyncIterator[bytes]) -> AsyncIterator[str]:
-        ...
+    def transcribe_stream(self, audio_chunks: AsyncIterator[bytes]) -> AsyncIterator[str]: ...
 
-    async def health(self) -> bool:
-        ...
+    async def health(self) -> bool: ...
 
 
 @runtime_checkable
 class WakeWordProvider(Protocol):
     """Optional wake-word detection provider."""
 
-    def detect(self, audio_chunks: AsyncIterator[bytes]) -> AsyncIterator[bool]:
-        ...
+    def detect(self, audio_chunks: AsyncIterator[bytes]) -> AsyncIterator[bool]: ...
 
-    async def health(self) -> bool:
-        ...
+    async def health(self) -> bool: ...
 
 
 @runtime_checkable
 class TTSProvider(Protocol):
     """Text-to-speech provider. Stream audio from text."""
 
-    def synthesize_stream(self, text: str) -> AsyncIterator[bytes]:
-        ...
+    def synthesize_stream(self, text: str) -> AsyncIterator[bytes]: ...
 
-    async def health(self) -> bool:
-        ...
+    async def health(self) -> bool: ...
 
 
 @runtime_checkable
@@ -51,25 +45,23 @@ class LLMProvider(Protocol):
 
     Implementations should be constructed lazily. Provider-specific
     exceptions should expose a stable error_code and must not leak
-    credentials or raw request payloads in their messages.
+    credentials or raw request payloads in their messages. Providers may also
+    expose optional ``warm_up`` / ``is_model_loaded`` latency hooks; callers
+    probe for them with ``getattr`` so the core protocol stays unchanged.
     """
 
-    async def health_check(self) -> bool:
-        ...
+    async def health_check(self) -> bool: ...
 
-    async def list_models(self) -> list[str]:
-        ...
+    async def list_models(self) -> list[str]: ...
 
-    async def show_model(self, model: str) -> dict[str, object]:
-        ...
+    async def show_model(self, model: str) -> dict[str, object]: ...
 
     def chat_stream(
         self,
         messages: list[dict[str, object]],
         model: str | None = None,
         temperature: float = 0.2,
-    ) -> AsyncIterator[str]:
-        ...
+    ) -> AsyncIterator[str]: ...
 
     async def chat_structured(
         self,
@@ -77,17 +69,13 @@ class LLMProvider(Protocol):
         schema: dict[str, object],
         model: str | None = None,
         temperature: float = 0.1,
-    ) -> dict[str, object]:
-        ...
+    ) -> dict[str, object]: ...
 
-    async def embed(self, text: str, model: str | None = None) -> list[float]:
-        ...
+    async def embed(self, text: str, model: str | None = None) -> list[float]: ...
 
-    async def cancel_generation(self) -> None:
-        ...
+    async def cancel_generation(self) -> None: ...
 
-    async def get_runtime_metrics(self) -> dict[str, object]:
-        ...
+    async def get_runtime_metrics(self) -> dict[str, object]: ...
 
 
 @runtime_checkable
@@ -203,6 +191,14 @@ class MockOllamaProvider:
 
     async def cancel_generation(self) -> None:
         self._cancelled = True
+
+    async def warm_up(self, model: str | None = None, keep_alive: str = "30m") -> bool:
+        del model, keep_alive
+        return True
+
+    async def is_model_loaded(self, model: str | None = None) -> bool:
+        del model
+        return True
 
     async def get_runtime_metrics(self) -> dict[str, object]:
         return {"mock": True, "models": len(self._models)}

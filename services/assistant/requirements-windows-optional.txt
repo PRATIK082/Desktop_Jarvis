@@ -1,0 +1,23 @@
+# JARVIS sidecar — optional/reserved Windows Python extras
+# These packages are NOT imported by JARVIS today and are NOT required for
+# built-in mouse, keyboard, app, window or UIA control (which already uses
+# Windows PowerShell plus Win32 SendInput / ctypes and PowerShell UI Automation).
+# They are reserved extras; the Doctor (in-app or `npm run doctor`) only checks
+# whether each is installed and reports the install command (informational).
+# Install into the same Python environment as the sidecar if you want them:
+#   pip install -r services/assistant/requirements-windows-optional.txt
+
+# pywin32 — native Windows API bindings (windows, shell, clipboard, input helpers)
+pywin32>=306
+# uiautomation — UI Automation client library (list/click/type/focus by name)
+uiautomation>=2.0.18
+# pyautogui — mouse and keyboard automation library
+pyautogui>=0.9.54
+# pyperclip — clipboard copy and paste helpers
+pyperclip>=1.8.2
+# Pillow — screenshot and image helpers
+Pillow>=10.0.0
+# pygetwindow — window enumeration and focus helpers
+pygetwindow>=0.0.9
+# comtypes — COM interop for Windows applications and shell integration
+comtypes>=1.4.0

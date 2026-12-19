@@ -47,5 +47,12 @@ async def test_mock_provider_supports_chat_structured_and_embeddings() -> None:
 
     assert chunks
     assert structured["tool_calls"] == []
-    assert len(embedding) == 32
+    assert len(embedding) == 32  # noqa: PLR2004 - deterministic vector size
     assert await provider.health_check() is True
+
+
+@pytest.mark.asyncio
+async def test_mock_provider_exposes_optional_latency_hooks() -> None:
+    provider = MockOllamaProvider()
+    assert await provider.warm_up("test-model") is True
+    assert await provider.is_model_loaded("test-model") is True

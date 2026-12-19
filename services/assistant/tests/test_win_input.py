@@ -56,7 +56,7 @@ def test_registration_publishes_keyboard_and_pointer_tools() -> None:
 
     assert set(definitions) == {"press_keys", "click_at", "get_cursor_position"}
     assert definitions["press_keys"].risk_level is RiskLevel.LEVEL_2
-    assert definitions["click_at"].risk_level is RiskLevel.LEVEL_3
+    assert definitions["click_at"].risk_level is RiskLevel.LEVEL_2
     assert definitions["get_cursor_position"].risk_level is RiskLevel.LEVEL_1
     assert definitions["click_at"].permission_category == "input:control"
     assert definitions["get_cursor_position"].permission_category == "input:read"
@@ -239,6 +239,96 @@ def test_press_keys_never_raises_when_powershell_fails(monkeypatch: Any) -> None
     assert result.ok is False
     assert result.verdict == "failed"
     assert result.error_code == "powershell_error"
+
+
+# ── dangerous shortcut confirmation gate ───────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("combo", "hint"),
+    [
+        ("alt+f4", "closes"),
+        ("ALT + F4", "closes"),
+        ("shift+alt+f4", "closes"),
+        ("win+l", "locks"),
+        ("win+r", "Run dialog"),
+        ("win+x", "power-user"),
+        ("win+u", "accessibility"),
+        ("win+win+r", "Run dialog"),
+        ("ctrl+shift+esc", "Task Manager"),
+        ("ctrl+shift+escape", "Task Manager"),
+        ("ctrl+alt+esc", "system-level"),
+        ("ctrl+alt+delete", "secure-attention"),
+        ("ctrl+alt+del", "secure-attention"),
+        ("win+ctrl+shift+b", "graphics"),
+    ],
+)
+def test_dangerous_shortcuts_are_refused_with_ask_before_scripting(
+    monkeypatch: Any, combo: str, hint: str
+) -> None:
+    monkeypatch.setattr(input_mod, "_send_combo", _forbidden)
+
+    result = _run("press_keys", {"keys": combo})
+
+    assert result.ok is False
+    assert result.verdict == "ask"
+    assert result.error_code == "confirmation_required"
+    message = result.message or ""
+    assert hint in message
+    assert "act" in message
+    assert "confirmation" in message
+
+
+def test_dangerous_shortcut_as_key_list_is_also_refused(monkeypatch: Any) -> None:
+    monkeypatch.setattr(input_mod, "_send_combo", _forbidden)
+
+    result = _run("press_keys", {"keys": ["win", "x"], "repeat": 2})
+
+    assert result.ok is False
+    assert result.verdict == "ask"
+    assert result.error_code == "confirmation_required"
+    assert "Win+X" in (result.message or "")
+
+
+@pytest.mark.parametrize(
+    "combo",
+    [
+        "ctrl+c",
+        "ctrl+v",
+        "ctrl+x",
+        "ctrl+z",
+        "ctrl+s",
+        "ctrl+a",
+        "ctrl+f",
+        "ctrl+p",
+        "ctrl+shift+s",
+        "ctrl+shift+t",
+        "alt+tab",
+        "win+d",
+        "win+e",
+        "win+tab",
+        "enter",
+        "f5",
+    ],
+)
+def test_safe_shortcuts_still_execute_without_confirmation(
+    monkeypatch: Any, combo: str
+) -> None:
+    calls: list[tuple[str, int]] = []
+
+    def fake_send(canonical: str, repeat: int) -> dict[str, Any]:
+        calls.append((canonical, repeat))
+        return {"ok": True, "sent": canonical.split("+"), "count": repeat}
+
+    monkeypatch.setattr(input_mod, "_send_combo", fake_send)
+
+    result = _run("press_keys", {"keys": combo})
+
+    assert len(calls) == 1
+    assert calls[0][1] == 1
+    assert result.ok is True
+    assert result.verdict == "done"
+    assert result.error_code is None
 
 
 # ── click_at ────────────────────────────────────────────────────────────
@@ -426,6 +516,254 @@ def test_cursor_position_fails_honestly_when_unavailable(monkeypatch: Any) -> No
     assert result.ok is False
     assert result.verdict == "failed"
     assert result.error_code == "cursor_unavailable"
+
+
+# ── extended aliases and blocked-input reporting ───────────────────────
+
+
+@pytest.mark.parametrize(
+    ("combo", "modifiers", "key"),
+    [
+        ("meta+tab", ["Win"], "Tab"),
+        ("cmd+s", ["Win"], "S"),
+        ("ctl+shift+esc", ["Ctrl", "Shift"], "Escape"),
+        ("option+f4", ["Alt"], "F4"),
+        ("scroll_lock", [], "ScrollLock"),
+        ("page_up", [], "PageUp"),
+        ("arrowdown", [], "Down"),
+        ("print_screen", [], "PrintScreen"),
+        ("ins", [], "Insert"),
+        ("menu", [], "Menu"),
+    ],
+)
+def test_extended_shortcuts_resolve_to_virtual_key_names(
+    combo: str, modifiers: list[str], key: str
+) -> None:
+    assert input_mod._parse_combo(combo) == (modifiers, key)
+
+
+def test_press_keys_accepts_a_list_of_key_tokens(monkeypatch: Any) -> None:
+    calls: list[tuple[str, int]] = []
+
+    def fake_send(combo: str, repeat: int) -> dict[str, Any]:
+        calls.append((combo, repeat))
+        return {"ok": True, "sent": ["Ctrl", "Shift", "S"], "count": 1}
+
+    monkeypatch.setattr(input_mod, "_send_combo", fake_send)
+
+    result = _run("press_keys", {"keys": ["ctrl", "shift", "s"]})
+
+    assert calls == [("Ctrl+Shift+S", 1)]
+    assert result.ok is True
+    assert result.verdict == "done"
+
+
+def test_press_keys_reports_blocked_input_as_failed(monkeypatch: Any) -> None:
+    monkeypatch.setattr(
+        input_mod,
+        "_send_combo",
+        lambda combo, repeat: {"ok": False, "error": "input_blocked", "token": "Ctrl+S"},
+    )
+
+    result = _run("press_keys", {"keys": "ctrl+s"})
+
+    assert result.ok is False
+    assert result.verdict == "failed"
+    assert result.error_code == "input_blocked"
+    assert "elevated" in (result.message or "")
+
+
+def test_press_keys_with_none_is_an_ask_not_a_key_named_none(monkeypatch: Any) -> None:
+    monkeypatch.setattr(input_mod, "_send_combo", _forbidden)
+
+    result = _run("press_keys", {"keys": None})
+
+    assert result.verdict == "ask"
+    assert result.error_code == "invalid_arguments"
+
+
+def test_click_reports_move_failure_honestly(monkeypatch: Any) -> None:
+    monkeypatch.setattr(input_mod, "_virtual_screen", lambda: dict(_SCREEN_1080P))
+    monkeypatch.setattr(
+        input_mod,
+        "_send_click",
+        lambda x, y, button, clicks: {"ok": False, "error": "move_failed", "token": "10,10"},
+    )
+
+    result = _run("click_at", {"x": 10, "y": 10})
+
+    assert result.ok is False
+    assert result.verdict == "failed"
+    assert result.error_code == "move_failed"
+    assert "nothing was clicked" in (result.message or "")
+
+
+def test_click_reports_blocked_injection_as_failed(monkeypatch: Any) -> None:
+    monkeypatch.setattr(input_mod, "_virtual_screen", lambda: dict(_SCREEN_1080P))
+    monkeypatch.setattr(
+        input_mod,
+        "_send_click",
+        lambda x, y, button, clicks: {"ok": False, "error": "input_blocked", "token": "left"},
+    )
+
+    result = _run("click_at", {"x": 10, "y": 10})
+
+    assert result.ok is False
+    assert result.verdict == "failed"
+    assert result.error_code == "input_blocked"
+    assert "elevated" in (result.message or "")
+
+
+def test_click_rejects_fractional_coordinates(monkeypatch: Any) -> None:
+    monkeypatch.setattr(input_mod, "_send_click", _forbidden)
+
+    result = _run("click_at", {"x": 10.5, "y": 20})
+
+    assert result.verdict == "ask"
+    assert result.error_code == "invalid_arguments"
+
+
+def test_click_accepts_integral_float_coordinates(monkeypatch: Any) -> None:
+    seen: list[tuple[int, int]] = []
+
+    def fake_click(x: int, y: int, button: str, clicks: int) -> dict[str, Any]:
+        seen.append((x, y))
+        return {"ok": True, "moved": True, "cursor_x": x, "cursor_y": y}
+
+    monkeypatch.setattr(input_mod, "_virtual_screen", lambda: dict(_SCREEN_1080P))
+    monkeypatch.setattr(input_mod, "_send_click", fake_click)
+
+    result = _run("click_at", {"x": 10.0, "y": 20.0})
+
+    assert seen == [(10, 20)]
+    assert result.verdict == "done"
+
+
+# ── extra pointer / keyboard helper bridges ────────────────────────────
+
+
+def _capture_ps(monkeypatch: Any, response: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+
+    def fake_ps_json(
+        script: str, *, payload: dict[str, Any] | None, timeout: float
+    ) -> dict[str, Any]:
+        calls.append({"script": script, "payload": payload, "timeout": timeout})
+        return response if response is not None else {"ok": True}
+
+    monkeypatch.setattr(input_mod, "_ps_json", fake_ps_json)
+    return calls
+
+
+def test_send_move_passes_coordinates(monkeypatch: Any) -> None:
+    calls = _capture_ps(monkeypatch, {"ok": True, "moved": True, "cursor_x": 10, "cursor_y": 20})
+
+    result = input_mod._send_move(10, 20)
+
+    assert result["ok"] is True
+    assert calls == [
+        {
+            "script": input_mod._MOVE_SCRIPT,
+            "payload": {"x": 10, "y": 20},
+            "timeout": input_mod._SCRIPT_TIMEOUT_S,
+        }
+    ]
+
+
+def test_send_drag_clamps_steps_and_normalises_button(monkeypatch: Any) -> None:
+    calls = _capture_ps(monkeypatch)
+
+    input_mod._send_drag(1, 2, 3, 4, button=" RIGHT ", steps=999)
+    input_mod._send_drag(1, 2, 3, 4, button="", steps=0)
+
+    assert calls[0]["script"] is input_mod._DRAG_SCRIPT
+    assert calls[0]["payload"] == {
+        "x1": 1,
+        "y1": 2,
+        "x2": 3,
+        "y2": 4,
+        "button": "right",
+        "steps": input_mod._MAX_DRAG_STEPS,
+    }
+    assert calls[1]["payload"]["button"] == "left"
+    assert calls[1]["payload"]["steps"] == 1
+
+
+def test_send_scroll_clamps_notches(monkeypatch: Any) -> None:
+    calls = _capture_ps(monkeypatch)
+
+    input_mod._send_scroll(5, 6, 99, -99)
+    input_mod._send_scroll(5, 6, True, False)
+
+    assert calls[0]["script"] is input_mod._SCROLL_SCRIPT
+    assert calls[0]["payload"] == {"x": 5, "y": 6, "dx": 20, "dy": -20}
+    assert calls[1]["payload"] == {"x": 5, "y": 6, "dx": 0, "dy": 0}
+
+
+def test_key_event_helpers_canonicalise_names(monkeypatch: Any) -> None:
+    calls = _capture_ps(monkeypatch)
+
+    input_mod._send_key_down("ctrl")
+    input_mod._send_key_up("f5")
+    input_mod._send_key_down("meta")
+    input_mod._send_key_up("scroll_lock")
+
+    assert calls == [
+        {
+            "script": input_mod._KEY_EVENT_SCRIPT,
+            "payload": {"key": "Ctrl", "down": True},
+            "timeout": input_mod._SCRIPT_TIMEOUT_S,
+        },
+        {
+            "script": input_mod._KEY_EVENT_SCRIPT,
+            "payload": {"key": "F5", "down": False},
+            "timeout": input_mod._SCRIPT_TIMEOUT_S,
+        },
+        {
+            "script": input_mod._KEY_EVENT_SCRIPT,
+            "payload": {"key": "Win", "down": True},
+            "timeout": input_mod._SCRIPT_TIMEOUT_S,
+        },
+        {
+            "script": input_mod._KEY_EVENT_SCRIPT,
+            "payload": {"key": "ScrollLock", "down": False},
+            "timeout": input_mod._SCRIPT_TIMEOUT_S,
+        },
+    ]
+
+
+@pytest.mark.parametrize("key", ["", "definitely-not-a-key", "super"])
+def test_key_event_helpers_reject_unknown_keys(monkeypatch: Any, key: str) -> None:
+    monkeypatch.setattr(input_mod, "_ps_json", _forbidden)
+
+    with pytest.raises(input_mod._KeyRejectedError) as caught:
+        input_mod._send_key_down(key)
+
+    assert caught.value.error_code == "unsupported_key"
+
+
+def test_send_text_uses_unicode_script_for_real_text(monkeypatch: Any) -> None:
+    calls = _capture_ps(monkeypatch, {"ok": True, "typed": 4, "chars": 4})
+
+    result = input_mod._send_text("hé\n!")
+
+    assert result["ok"] is True
+    assert calls == [
+        {
+            "script": input_mod._TYPE_SCRIPT,
+            "payload": {"text": "hé\n!"},
+            "timeout": input_mod._SCRIPT_TIMEOUT_S,
+        }
+    ]
+
+
+def test_send_text_handles_empty_and_overlong_text_without_scripting(monkeypatch: Any) -> None:
+    monkeypatch.setattr(input_mod, "_ps_json", _forbidden)
+
+    assert input_mod._send_text("") == {"ok": True, "typed": 0, "chars": 0}
+    too_long = input_mod._send_text("x" * (input_mod._MAX_TYPE_CHARS + 1))
+    assert too_long["ok"] is False
+    assert too_long["error"] == "text_too_long"
 
 
 # ── platform guard ──────────────────────────────────────────────────────
