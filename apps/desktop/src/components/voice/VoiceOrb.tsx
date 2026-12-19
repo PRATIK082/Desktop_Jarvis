@@ -4,20 +4,19 @@ import {
   voiceStateShowsListening,
 } from "../../stores/assistant";
 import { Badge } from "../common/Badge";
+import { interimVoiceFeedback } from "./voiceFeedback";
 
 interface VoiceOrbProps {
   className?: string;
 }
 
 export function VoiceOrb({ className = "" }: VoiceOrbProps) {
-  const {
-    state,
-    audioLevel,
-    micEnabled,
-    reducedMotion,
-    voiceState,
-    voiceStatus,
-  } = useAssistantStore();
+  const state = useAssistantStore((s) => s.state);
+  const audioLevel = useAssistantStore((s) => s.audioLevel);
+  const micEnabled = useAssistantStore((s) => s.micEnabled);
+  const reducedMotion = useAssistantStore((s) => s.reducedMotion);
+  const voiceState = useAssistantStore((s) => s.voiceState);
+  const voiceStatus = useAssistantStore((s) => s.voiceStatus);
 
   // The orb reads the one authoritative voice state; the legacy turn machine
   // is only a fallback for paths that have not migrated to voiceState yet.
@@ -28,13 +27,19 @@ export function VoiceOrb({ className = "" }: VoiceOrbProps) {
     legacyState === "wake_word_listening" ||
     legacyState === "transcribing";
   const isSpeaking = voiceState === "speaking" || legacyState === "speaking";
+  // Follow the assistant turn machine too: in hands-free full duplex the
+  // capture pipeline keeps voiceState in a listening/capturing state while
+  // the model is working, and the user still needs immediate thinking feedback.
   const isThinking =
     voiceState === "thinking" ||
-    legacyState === "thinking" ||
-    legacyState === "proposing_action";
+    state === "thinking" ||
+    state === "proposing_action" ||
+    state === "executing";
+  const liveFeedback = interimVoiceFeedback({ voiceState, state });
   const isError = state === "error";
-  const label =
-    voiceState !== "off"
+  const label = isError
+    ? "error"
+    : voiceState !== "off"
       ? voiceState
       : state === "proposing_action"
         ? "thinking"
@@ -50,7 +55,8 @@ export function VoiceOrb({ className = "" }: VoiceOrbProps) {
     }
     const start = Date.now();
     const id = setInterval(() => {
-      setThinkingElapsed(Math.floor((Date.now() - start) / 1000));
+      const next = Math.floor((Date.now() - start) / 1000);
+      setThinkingElapsed((prev) => (prev === next ? prev : next));
     }, 500);
     return () => clearInterval(id);
   }, [isThinking]);
@@ -104,6 +110,7 @@ export function VoiceOrb({ className = "" }: VoiceOrbProps) {
         role="status"
         aria-label={`JARVIS voice orb, state: ${label}`}
         aria-live="polite"
+        aria-busy={isThinking}
       >
         {/* Inner pulse ring */}
         <div
@@ -112,10 +119,10 @@ export function VoiceOrb({ className = "" }: VoiceOrbProps) {
         {/* State indicator dot */}
         <div
           className={`absolute -right-1 -top-1 w-3 h-3 rounded-full ${
-            isListening
-              ? "bg-status-ok animate-pulse"
-              : isError
-                ? "bg-status-error"
+            isError
+              ? "bg-status-error"
+              : isListening
+                ? "bg-status-ok animate-pulse"
                 : "bg-surface-panel"
           }`}
         />
@@ -145,6 +152,14 @@ export function VoiceOrb({ className = "" }: VoiceOrbProps) {
           aria-live="polite"
         >
           {voiceStatus}
+        </p>
+      ) : !isThinking && liveFeedback ? (
+        <p
+          className="max-w-[20rem] text-center text-xs text-status-idle"
+          role="status"
+          aria-live="polite"
+        >
+          {liveFeedback}
         </p>
       ) : null}
       {isThinking && (

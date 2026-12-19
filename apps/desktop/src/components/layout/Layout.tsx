@@ -1,11 +1,36 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  Activity,
+  BookOpen,
+  Bot,
+  Brain,
+  Clock,
+  Gauge,
+  Home,
+  MessageSquare,
+  Mic,
+  Settings,
+  ShieldCheck,
+  Sparkles,
+  type LucideIcon,
+} from "lucide-react";
+import {
   useAssistantStore,
   voiceStateShowsListening,
   voiceStateTimeout,
+  stripAssistantToolBlocks,
 } from "../../stores/assistant";
 import type { TurnMode, VoiceState } from "../../stores/assistant";
+import { useActStore } from "../../stores/act";
+import { MODE_META } from "../enhance/format";
+import { ModeSwitcher } from "../enhance/ModeSwitcher";
 import { VoiceOrb } from "../voice/VoiceOrb";
+import {
+  VOICE_STATUS_TTL_MS,
+  interimVoiceFeedback,
+  shouldPublishRepeatedStatus,
+  type PublishedVoiceStatus,
+} from "../voice/voiceFeedback";
 
 // Minimal Web Speech API shapes (not in this project's TS DOM lib).
 interface SpeechRecognitionInstance {
@@ -24,17 +49,16 @@ interface SpeechRecognitionResultEvent {
 }
 import { Badge } from "../common/Badge";
 import { Button } from "../common/Button";
-import { Card, CardHeader } from "../common/Card";
 
-const NAV_ITEMS: { id: string; label: string; icon: string }[] = [
-  { id: "home", label: "Home", icon: "🏠" },
-  { id: "conversations", label: "Conversations", icon: "💬" },
-  { id: "memory", label: "Memory", icon: "🧠" },
-  { id: "knowledge", label: "Knowledge", icon: "📚" },
-  { id: "automations", label: "Automations", icon: "⚙️" },
-  { id: "activity", label: "Activity", icon: "📋" },
-  { id: "models", label: "Models", icon: "🤖" },
-  { id: "settings", label: "Settings", icon: "⚙️" },
+const NAV_ITEMS: { id: string; label: string; icon: LucideIcon }[] = [
+  { id: "home", label: "Home", icon: Home },
+  { id: "conversations", label: "Conversations", icon: MessageSquare },
+  { id: "memory", label: "Memory", icon: Brain },
+  { id: "knowledge", label: "Knowledge", icon: BookOpen },
+  { id: "automations", label: "Automations", icon: Clock },
+  { id: "activity", label: "Activity", icon: Activity },
+  { id: "models", label: "Models", icon: Bot },
+  { id: "settings", label: "Settings", icon: Settings },
 ];
 
 import { useLayoutPrefs } from "../../hooks/useLayoutPrefs";
@@ -118,7 +142,7 @@ export const isSttNoise = isIgnorableTranscript;
 /** Cooldown after speech fully settles before hands-free may listen again.
  * Kept short: the reply-similarity guard (isEchoOfReply) already blocks real
  * echo, so a long wait only delayed the next command. */
-export const SPEECH_SETTLE_COOLDOWN_MS = 450;
+export const SPEECH_SETTLE_COOLDOWN_MS = 300;
 /**
  * Chrome/WebView2 can leave `speechSynthesis.speaking` stuck true after a
  * cancel or pause, and `speechSettledAt` is 0 while speech is considered live.
@@ -126,9 +150,13 @@ export const SPEECH_SETTLE_COOLDOWN_MS = 450;
  * parked the hands-free loop for minutes (observed: 186s with no retry).
  * After this long of continuous "busy" with no settle evidence, treat the flag
  * as stuck and let the mic reopen; the reply-similarity guard still drops any
- * echo that slips through.
+ * echo that slips through. Kept short enough that a stuck flag costs seconds,
+ * not half a minute.
  */
-export const ECHO_STUCK_BUSY_MS = 25000;
+export const ECHO_STUCK_BUSY_MS = 8000;
+/** A stale "settled" timestamp plus a still-busy synth is treated as stuck
+ * after this long, so the mic is not blocked for a full reply length. */
+export const ECHO_STUCK_SETTLED_MS = 2500;
 /** Consecutive parks allowed before the restart loop force-kicks the mic. */
 export const HANDS_FREE_MAX_PARK_RETRIES = 12;
 /** Barge-in needs sustained loud speech, not ambient TV noise. */
@@ -153,11 +181,13 @@ export const HANDS_FREE_VOICED_RMS = 0.004;
  * rejects noise decodes, so a low floor here costs nothing. */
 export const HANDS_FREE_MIN_VOICED_MS = 350;
 /** Silence that ends a clip. Must exceed a natural mid-sentence pause:
- * at 1200ms the loop cut users off mid-question and answered half of it. */
-export const HANDS_FREE_SILENCE_STOP_MS = 2200;
+ * at 1200ms the loop cut users off mid-question and answered half of it, but
+ * 2.2s added noticeable lag after the user finished speaking. 1.6s tolerates
+ * normal pauses while submitting faster. */
+export const HANDS_FREE_SILENCE_STOP_MS = 1600;
 /** Hard bound for a clip that never reached the voiced minimum: keep waiting
  * for the user to finish, but do not stall the loop forever on a blip. */
-export const HANDS_FREE_ABANDON_MS = 6000;
+export const HANDS_FREE_ABANDON_MS = 4000;
 export const HANDS_FREE_NO_SPEECH_MS = 6000;
 export const HANDS_FREE_QUIET_PEAK_RMS = 0.004;
 
@@ -202,7 +232,8 @@ export function isEchoUnsafe(nowMs: number = Date.now()): boolean {
   // Chrome leaves speechSynthesis.speaking stuck true after cancel(). Once
   // speech has been settled for longer than the cooldown, treat the synth as
   // stuck and unblock the mic instead of waiting forever.
-  const stuckSettled = speechSettledAt > 0 && nowMs - speechSettledAt > 5000;
+  const stuckSettled =
+    speechSettledAt > 0 && nowMs - speechSettledAt > ECHO_STUCK_SETTLED_MS;
   if (stuckSettled || stuckBusy) return false;
   // A busy synth is unsafe unless a cancel has already settled it. A fresh
   // speech start resets the settle timestamp to 0, so it re-blocks even when
@@ -390,57 +421,102 @@ export function micButtonListening(args: {
   return args.continuousListening && args.micPermissionGranted;
 }
 
-export function LeftNav() {
+export function LeftNav({ onOpenGuide }: { onOpenGuide?: () => void } = {}) {
   const { activeScreen, setActiveScreen, ollamaHealthy, micEnabled } =
     useAssistantStore();
   const { prefs } = useLayoutPrefs();
   const collapsed = prefs.navCollapsed;
+  const handleOpenGuide = () => {
+    if (onOpenGuide) onOpenGuide();
+    else window.dispatchEvent(new Event("jarvis:open-onboarding"));
+  };
 
   return (
     <nav
-      className={`fixed left-0 top-0 bottom-0 z-20 flex flex-col border-r border-surface-panel transition-[width] duration-150 ${
+      className={`hud-sidebar fixed left-0 top-0 bottom-0 z-20 flex flex-col border-r border-surface-panel transition-[width] duration-150 ${
         collapsed ? "w-16" : "w-64"
       }`}
       style={{
-        backgroundColor: `rgba(30, 41, 59, ${prefs.panelOpacity})`,
-        backdropFilter: prefs.panelOpacity < 0.95 ? "blur(8px)" : undefined,
+        backgroundColor: `rgba(9, 15, 28, ${prefs.panelOpacity})`,
+        backgroundImage:
+          "linear-gradient(180deg, rgb(var(--accent) / 0.08), transparent 26%)",
+        backdropFilter: prefs.panelOpacity < 0.95 ? "blur(12px)" : undefined,
       }}
       aria-label="Main navigation"
     >
-      <div className="p-4 border-b border-surface-panel">
-        <div className="flex items-center gap-2">
-          <div className="w-8 h-8 rounded-lg bg-accent-cyan/20 flex items-center justify-center text-accent-cyan font-bold">
+      <div className="border-b border-surface-panel/70 p-4">
+        <div className="flex items-center gap-3">
+          <div
+            className="hud-brand-mark flex h-9 w-9 shrink-0 items-center justify-center font-display text-base font-bold"
+            aria-hidden="true"
+          >
             J
           </div>
           {!collapsed && (
-            <span className="font-semibold text-light text-sm">JARVIS</span>
+            <div className="min-w-0">
+              <span className="block truncate font-display text-sm font-bold tracking-[0.2em] text-light">
+                JARVIS
+              </span>
+              <span className="block truncate text-[9px] uppercase tracking-[0.22em] text-accent-cyan/75">
+                Command OS
+              </span>
+            </div>
           )}
         </div>
       </div>
 
-      <div className="flex-1 overflow-y-auto px-2 py-3 space-y-1">
+      <div className="scrollbar-hud flex-1 space-y-1 overflow-y-auto px-2 py-3">
+        <p
+          className={
+            collapsed
+              ? "sr-only"
+              : "px-3 pb-1 text-[9px] font-semibold uppercase tracking-[0.22em] text-status-idle/70"
+          }
+        >
+          Modules
+        </p>
         {NAV_ITEMS.map((item) => {
           const active = activeScreen === item.id;
+          const Icon = item.icon;
           return (
             <button
               key={item.id}
+              type="button"
               onClick={() => setActiveScreen(item.id as any)}
               title={collapsed ? item.label : undefined}
-              className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm transition-colors ${
-                active
-                  ? "bg-accent-cyan/20 text-accent-cyan"
-                  : "text-surface-panel hover:bg-surface-panel hover:text-light"
+              className={`hud-nav-item w-full px-3 py-2.5 text-sm ${
+                active ? "hud-nav-item-active" : ""
               } ${collapsed ? "justify-center" : ""}`}
               aria-pressed={active}
+              aria-label={collapsed ? item.label : undefined}
             >
-              <span className="w-5 text-center">{item.icon}</span>
-              {!collapsed && <span>{item.label}</span>}
+              <Icon className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
+              {!collapsed && <span className="truncate">{item.label}</span>}
+              {!collapsed && active && (
+                <span
+                  className="hud-status-dot ml-auto"
+                  data-tone="live"
+                  aria-hidden="true"
+                />
+              )}
             </button>
           );
         })}
       </div>
 
-      <div className="p-3 border-t border-surface-panel">
+      <div className="space-y-1 border-t border-surface-panel/70 p-3">
+        <button
+          type="button"
+          onClick={handleOpenGuide}
+          title={collapsed ? "Open guide" : undefined}
+          aria-label="Open guide"
+          className={`hud-nav-item mb-2 w-full px-3 py-2 text-sm ${
+            collapsed ? "justify-center" : ""
+          }`}
+        >
+          <BookOpen className="h-[18px] w-[18px] shrink-0" aria-hidden="true" />
+          {!collapsed && <span>Guide</span>}
+        </button>
         <CardStatusRow label="Ollama" healthy={ollamaHealthy} />
         <CardStatusRow label="Microphone" healthy={micEnabled} />
       </div>
@@ -456,11 +532,16 @@ function CardStatusRow({
   healthy: boolean;
 }) {
   return (
-    <div className="flex items-center justify-between px-3 py-1.5 text-xs">
-      <span className="text-surface-panel">{label}</span>
-      <Badge variant={healthy ? "ok" : "error"}>
-        {healthy ? "ok" : "unavailable"}
-      </Badge>
+    <div className="flex items-center justify-between gap-2 px-3 py-1.5 text-[10px] uppercase tracking-wider">
+      <span className="truncate text-status-idle">{label}</span>
+      <span className="inline-flex shrink-0 items-center gap-1.5 text-light/80">
+        <span
+          className="hud-status-dot"
+          data-tone={healthy ? "ok" : "error"}
+          aria-hidden="true"
+        />
+        {healthy ? "ok" : "offline"}
+      </span>
     </div>
   );
 }
@@ -468,9 +549,11 @@ function CardStatusRow({
 export function TelemetryHeader({
   title,
   subtitle,
+  onOpenGuide,
 }: {
   title: string;
   subtitle: string;
+  onOpenGuide?: () => void;
 }) {
   const {
     state,
@@ -578,18 +661,29 @@ export function TelemetryHeader({
 
   return (
     <header
-      className="hud-panel mb-6 flex flex-wrap items-center gap-x-4 gap-y-3 px-4 py-3"
+      className="hud-panel hud-telemetry mb-5 flex flex-wrap items-center gap-x-5 gap-y-3 px-4 py-3.5"
       aria-label="Assistant telemetry"
     >
-      <div className="min-w-0 flex-1">
-        <h1 className="truncate font-display text-xl font-semibold text-light">
+      <div className="min-w-[14rem] flex-1">
+        <div className="flex items-center gap-2">
+          <span className="hud-kicker">JARVIS // Command Center</span>
+          <span
+            className="hud-status-dot"
+            data-tone={sidecarConnected ? "live" : "error"}
+            aria-hidden="true"
+          />
+        </div>
+        <h1 className="mt-1 truncate font-display text-xl font-semibold tracking-wide text-light">
           {title}
         </h1>
-        <p className="text-xs text-surface-panel">{subtitle}</p>
-        <div className="mt-2 flex items-center gap-4" aria-label="Live voice">
+        <p className="text-xs text-status-idle">{subtitle}</p>
+        <div
+          className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-2"
+          aria-label="Live voice"
+        >
           <div className="flex items-center gap-2" aria-label="User audio">
             <span
-              className="inline-block w-3 h-3 rounded-full bg-accent-cyan"
+              className="inline-block h-3 w-3 rounded-full bg-accent-cyan"
               style={{
                 transform: `scale(${(1 + audioLevelUser * 0.8).toFixed(2)})`,
                 boxShadow: `0 0 ${Math.round(8 + audioLevelUser * 20)}px rgb(var(--accent) / ${(
@@ -601,13 +695,13 @@ export function TelemetryHeader({
                   : "pulse 1.2s ease-in-out infinite",
               }}
             />
-            <span className="text-[10px] text-surface-panel">
+            <span className="hud-readout text-[10px] uppercase tracking-wider text-status-idle">
               you {Math.round(audioLevelUser * 100)}%
             </span>
           </div>
           <div className="flex items-center gap-2" aria-label="AI audio">
             <span
-              className="inline-block w-3 h-3 rounded-full bg-accent-blue"
+              className="inline-block h-3 w-3 rounded-full bg-accent-blue"
               style={{
                 transform: `scale(${(1 + audioLevelAi * 0.8).toFixed(2)})`,
                 boxShadow: `0 0 ${Math.round(8 + audioLevelAi * 20)}px rgb(var(--accent) / ${(
@@ -619,14 +713,14 @@ export function TelemetryHeader({
                   : "pulse 1.2s ease-in-out infinite",
               }}
             />
-            <span className="text-[10px] text-surface-panel">
+            <span className="hud-readout text-[10px] uppercase tracking-wider text-status-idle">
               ai {Math.round(audioLevelAi * 100)}%
             </span>
           </div>
         </div>
-        <div className="mt-2 flex gap-2 w-full max-w-xs">
+        <div className="mt-2 flex w-full max-w-xs gap-2">
           <div
-            className="h-1 flex-1 overflow-hidden rounded bg-surface-deep"
+            className="hud-meter flex-1"
             role="meter"
             aria-valuenow={levelUser}
             aria-valuemin={0}
@@ -639,7 +733,7 @@ export function TelemetryHeader({
             />
           </div>
           <div
-            className="h-1 flex-1 overflow-hidden rounded bg-surface-deep"
+            className="hud-meter flex-1"
             role="meter"
             aria-valuenow={levelAi}
             aria-valuemin={0}
@@ -653,22 +747,39 @@ export function TelemetryHeader({
           </div>
         </div>
       </div>
-      <div className="flex flex-wrap items-center gap-2 text-xs">
-        <Badge variant={isListeningState(state) ? "ok" : "idle"}>
-          {(state ?? "idle").replace(/_/g, " ")}
-        </Badge>
-        <Badge variant={sidecarConnected ? "ok" : "error"}>
-          {sidecarConnected ? "sidecar" : "no sidecar"}
-        </Badge>
-        <Badge variant={ollamaHealthy ? "ok" : "error"}>
-          {ollamaHealthy ? "ollama" : "ollama down"}
-        </Badge>
-        <Badge variant={selectedModel ? "idle" : "error"}>
-          {selectedModel ?? "no model"}
-        </Badge>
-        <Badge variant={micReady ? "ok" : "idle"}>
-          mic {micReady ? "ready" : "off"}
-        </Badge>
+      <div className="flex min-w-0 flex-col items-end gap-2">
+        <div className="flex flex-wrap items-center justify-end gap-1.5 text-xs">
+          <Badge variant={isListeningState(state) ? "ok" : "idle"}>
+            {(state ?? "idle").replace(/_/g, " ")}
+          </Badge>
+          <Badge variant={sidecarConnected ? "ok" : "error"}>
+            {sidecarConnected ? "sidecar" : "no sidecar"}
+          </Badge>
+          <Badge variant={ollamaHealthy ? "ok" : "error"}>
+            {ollamaHealthy ? "ollama" : "ollama down"}
+          </Badge>
+          <Badge variant={selectedModel ? "idle" : "error"}>
+            {selectedModel ?? "no model"}
+          </Badge>
+          <Badge variant={micReady ? "ok" : "idle"}>
+            mic {micReady ? "ready" : "off"}
+          </Badge>
+        </div>
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <ModeSwitcher compact />
+          {onOpenGuide ? (
+            <Button
+              variant="ghost"
+              size="sm"
+              className="hud-button"
+              onClick={onOpenGuide}
+              title="Open the quick guide"
+            >
+              <BookOpen className="mr-1.5 h-3.5 w-3.5" aria-hidden="true" />
+              Guide
+            </Button>
+          ) : null}
+        </div>
       </div>
     </header>
   );
@@ -791,6 +902,34 @@ export function BottomDock({
   const [isListeningSTT, setIsListeningSTT] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
 
+  // Advisory status lines are debounced in the store and expire via the
+  // watchdog; remember the last one so a repeated hands-free rejection does
+  // not flash the same message again right after it expires.
+  const lastVoiceStatusRef = useRef<PublishedVoiceStatus | null>(null);
+  const publishVoiceStatus = (message: string | null) => {
+    if (message === null) {
+      lastVoiceStatusRef.current = null;
+      setVoiceStatus(null);
+      return;
+    }
+    const before = useAssistantStore.getState().voiceStatus;
+    if (before === message) return;
+    const now = Date.now();
+    if (
+      !shouldPublishRepeatedStatus(lastVoiceStatusRef.current, message, now)
+    ) {
+      return;
+    }
+    setVoiceStatus(message);
+    if (useAssistantStore.getState().voiceStatus === message) {
+      lastVoiceStatusRef.current = { text: message, at: now };
+    }
+  };
+  const clearVoiceStatus = () => {
+    lastVoiceStatusRef.current = null;
+    setVoiceStatus(null);
+  };
+
   // Latest flags for timer/event callbacks (avoids stale closures).
   const continuousListeningRef = useRef(continuousListening);
   continuousListeningRef.current = continuousListening;
@@ -831,6 +970,8 @@ export function BottomDock({
       // this): the echo gate must open again after a cancel even if Chrome
       // leaves speechSynthesis.speaking stuck true.
       useAssistantStore.getState().setSpeechSettledAt(Date.now());
+      // A stopped/muted reply must not leave a stale listening advisory up.
+      useAssistantStore.getState().setVoiceStatus(null);
     } catch {
       // ignore
     }
@@ -883,6 +1024,9 @@ export function BottomDock({
   ) => {
     const text = rawText.trim();
     if (!text) return;
+    // A usable transcript clears any prior "still listening" advisory so it
+    // cannot linger into the new turn.
+    clearVoiceStatus();
     voiceTrace(
       "submit_target",
       `target=${target} handsFree=${ctx.handsFree} bargeIn=${ctx.bargeIn} chars=${text.length}`,
@@ -932,6 +1076,7 @@ export function BottomDock({
       recognitionRef.current = null;
     }
     // Barge-in: the user takes the floor - stop any ongoing speech first.
+    clearVoiceStatus();
     setVoiceState("arming", "capture");
     stopSpeechOutput();
     // Open the selected mic for the audio-level meter + permission.
@@ -1013,7 +1158,11 @@ export function BottomDock({
       rec.onend = () => {
         recognitionRef.current = null;
         setIsListeningSTT(false);
-        setVoiceState("off", "capture");
+        // A submitted push-to-talk turn has already moved the voice UI to
+        // "thinking"; its recognition end must not overwrite that with off.
+        if (useAssistantStore.getState().voiceState !== "thinking") {
+          setVoiceState("off", "capture");
+        }
       };
       rec.start();
       setVoiceState("listening", "capture");
@@ -1133,7 +1282,7 @@ export function BottomDock({
   // guard), so only an already-running clip defers the restart. The post-speech
   // settle cooldown is still honoured as a cheap guard against capturing the
   // tail of an utterance.
-  const scheduleHandsFreeRestart = (delayMs = 600) => {
+  const scheduleHandsFreeRestart = (delayMs = 300) => {
     if (!continuousListeningRef.current || mutedRef.current) return;
     if (handsFreeRestartTimerRef.current) {
       clearTimeout(handsFreeRestartTimerRef.current);
@@ -1145,13 +1294,13 @@ export function BottomDock({
         handsFreeRecordingRef.current ||
         mediaRecorderRef.current?.state === "recording"
       ) {
-        scheduleHandsFreeRestart(400);
+        scheduleHandsFreeRestart(200);
         return;
       }
       const speechJustSettled = isEchoUnsafe() && !isSpeakingRef.current;
       if (speechJustSettled) {
-        // ~700ms cooldown after speech settles (or the synth is still
-        // pending) — restart shortly instead of opening over the tail.
+        // Short post-speech settle cooldown — restart promptly instead of
+        // opening the mic over the tail while keeping the next command snappy.
         handsFreeParkRetriesRef.current += 1;
         if (handsFreeShouldForceKick(handsFreeParkRetriesRef.current)) {
           // The gate has blocked long enough that it may be stuck; kick
@@ -1166,7 +1315,7 @@ export function BottomDock({
           handsFreeStartRef.current?.();
           return;
         }
-        scheduleHandsFreeRestart(250);
+        scheduleHandsFreeRestart(150);
         return;
       }
       handsFreeParkRetriesRef.current = 0;
@@ -1178,7 +1327,7 @@ export function BottomDock({
   const startRecording = async (handsFree = false) => {
     if (mediaRecorderRef.current?.state === "recording") return;
     if (!sidecarUrl || !authToken) {
-      if (handsFree) scheduleHandsFreeRestart(2000);
+      if (handsFree) scheduleHandsFreeRestart(1000);
       else {
         setLastError({
           code: "sidecar_disconnected",
@@ -1191,6 +1340,7 @@ export function BottomDock({
       }
       return;
     }
+    if (!handsFree) clearVoiceStatus();
     if (handsFree) {
       // Full duplex: recording during TTS is allowed (hardware AEC + the
       // reply-similarity guard keep our own voice out of the turn). Only a
@@ -1200,7 +1350,7 @@ export function BottomDock({
       } else if (isEchoUnsafe()) {
         // Post-speech settle cooldown: too soon after our own voice.
         voiceTrace("hf_gate_blocked", `echoUnsafe=true state=${state}`);
-        scheduleHandsFreeRestart(300);
+        scheduleHandsFreeRestart(150);
         return;
       }
     }
@@ -1266,12 +1416,12 @@ export function BottomDock({
                 4,
               )}`,
             );
-            setVoiceStatus(
+            publishVoiceStatus(
               "Heard only a blip — still listening. Speak a full sentence.",
             );
             handsFreeDiscardRef.current = false;
             setVoiceState("listening", "capture");
-            scheduleHandsFreeRestart(150);
+            scheduleHandsFreeRestart(100);
             return;
           }
         }
@@ -1292,10 +1442,12 @@ export function BottomDock({
               `reason=too_small bytes=${blob.size}`,
             );
           }
-          setVoiceStatus("Microphone clip was too short — still listening.");
+          publishVoiceStatus(
+            "Microphone clip was too short — still listening.",
+          );
           if (handsFree) {
             setVoiceState("listening", "capture");
-            scheduleHandsFreeRestart(100);
+            scheduleHandsFreeRestart(80);
             return;
           }
           setLastError({
@@ -1330,10 +1482,10 @@ export function BottomDock({
             if (handsFree) {
               voiceTrace("hf_clip_rejected", "reason=ignorable");
             }
-            setVoiceStatus("Ignored background noise — still listening.");
+            publishVoiceStatus("Ignored background noise — still listening.");
             handsFreeBargeInRef.current = false;
             setVoiceState(handsFree ? "listening" : "off", "capture");
-            if (handsFree) scheduleHandsFreeRestart(300);
+            if (handsFree) scheduleHandsFreeRestart(120);
             return;
           }
           if (
@@ -1351,23 +1503,30 @@ export function BottomDock({
             if (handsFree) {
               voiceTrace("hf_clip_rejected", "reason=echo");
             }
-            setVoiceStatus("Ignored my own reply — go ahead.");
+            publishVoiceStatus("Ignored my own reply — go ahead.");
             handsFreeBargeInRef.current = false;
             setVoiceState(handsFree ? "listening" : "off", "capture");
-            if (handsFree) scheduleHandsFreeRestart(150);
+            if (handsFree) scheduleHandsFreeRestart(120);
             return;
           }
           if (text) {
             handsFreeBargeInRef.current = false;
+            // Release the capture-owned "transcribing" state before submitting
+            // so the new turn can immediately take the voice UI as "thinking".
+            setVoiceState(handsFree ? "listening" : "off", "capture");
             submitTranscript(
               text,
               selectCaptureTarget({ handsFree, bargeIn, dictationMode }),
               { handsFree, bargeIn },
             );
-            setVoiceState(handsFree ? "listening" : "off", "capture");
+            // If the send handler did not enter "thinking" (e.g. validation
+            // or custom handler), keep the capture state truthful instead.
+            if (useAssistantStore.getState().voiceState !== "thinking") {
+              setVoiceState(handsFree ? "listening" : "off", "capture");
+            }
             // Re-arm fast: the echo gate parks this again the moment the
             // reply starts, so a long delay only dropped back-to-back commands.
-            if (handsFree) scheduleHandsFreeRestart(250);
+            if (handsFree) scheduleHandsFreeRestart(120);
           } else {
             voiceTrace("stt_empty", `error=${String(data.error ?? "none")}`);
             if (handsFree) {
@@ -1379,7 +1538,7 @@ export function BottomDock({
                 ? "No speech detected. Try again or use typed input."
                 : rawError ||
                   "No speech detected. Try again or use typed input.";
-            setVoiceStatus(friendly);
+            publishVoiceStatus(friendly);
             handsFreeBargeInRef.current = false;
             setVoiceState(handsFree ? "listening" : "off", "capture");
             if (!handsFree) {
@@ -1392,7 +1551,7 @@ export function BottomDock({
                 useAssistantStore.getState().clearLastError();
               }, 3000);
             }
-            if (handsFree) scheduleHandsFreeRestart(300);
+            if (handsFree) scheduleHandsFreeRestart(150);
           }
         } catch (err) {
           setLastError({
@@ -1400,9 +1559,9 @@ export function BottomDock({
             message: `Transcription failed: ${err}`,
             recoverable: true,
           });
-          setVoiceStatus("Transcription failed — still listening.");
+          publishVoiceStatus("Transcription failed — still listening.");
           setVoiceState(handsFree ? "listening" : "off", "capture");
-          if (handsFree) scheduleHandsFreeRestart(1500);
+          if (handsFree) scheduleHandsFreeRestart(700);
         }
       };
       mr.start();
@@ -1508,7 +1667,7 @@ export function BottomDock({
           handsFreeBlindClipRef.current += 1;
           handsFreeDiscardRef.current = true;
           if (handsFreeBlindClipRef.current >= 2) {
-            setVoiceStatus(
+            publishVoiceStatus(
               "Microphone audio is not reaching the analyser — check the input device.",
             );
             setLastError({
@@ -1539,8 +1698,8 @@ export function BottomDock({
         message: `Could not access microphone: ${err}`,
         recoverable: true,
       });
-      setVoiceStatus("Microphone unavailable — check the input device.");
-      if (handsFree) scheduleHandsFreeRestart(3000);
+      publishVoiceStatus("Microphone unavailable — check the input device.");
+      if (handsFree) scheduleHandsFreeRestart(1500);
     }
   };
 
@@ -1558,7 +1717,7 @@ export function BottomDock({
         "hf_kick_blocked",
         `recording=${handsFreeRecordingRef.current}`,
       );
-      scheduleHandsFreeRestart(500);
+      scheduleHandsFreeRestart(250);
       return;
     }
     if (action === "barge_in_monitor") {
@@ -1567,7 +1726,7 @@ export function BottomDock({
       // record the user's actual interruption.
       voiceTrace("hf_kick", "while speaking -> barge-in monitor");
       startBargeInMonitor();
-      scheduleHandsFreeRestart(700);
+      scheduleHandsFreeRestart(350);
       return;
     }
     voiceTrace("hf_kick");
@@ -1592,7 +1751,10 @@ export function BottomDock({
     const watchdog = setInterval(() => {
       const store = useAssistantStore.getState();
       const now = Date.now();
-      if (store.voiceStatus !== null && now - store.voiceStatusAt > 8000) {
+      if (
+        store.voiceStatus !== null &&
+        now - store.voiceStatusAt > VOICE_STATUS_TTL_MS
+      ) {
         store.setVoiceStatus(null);
       }
       if (store.voiceStateEnteredAt === 0) return;
@@ -1721,7 +1883,7 @@ export function BottomDock({
           if (finalChunk.trim()) {
             continuousRetryDelayRef.current = 250;
             accumulatedRef.current += finalChunk;
-            // Reset silence timer: send after 1.2s of no new finals.
+            // Reset silence timer: send after a short pause in finals.
             if (silenceTimerRef.current) clearTimeout(silenceTimerRef.current);
             silenceTimerRef.current = setTimeout(() => {
               const text = accumulatedRef.current.trim();
@@ -1734,7 +1896,9 @@ export function BottomDock({
                   "hf_clip_rejected",
                   "reason=ignorable source=browser",
                 );
-                setVoiceStatus("Ignored background noise — still listening.");
+                publishVoiceStatus(
+                  "Ignored background noise — still listening.",
+                );
                 return;
               }
               // Self-talk guard: drop our own reply instead of muting the mic.
@@ -1749,7 +1913,7 @@ export function BottomDock({
                   `chars=${text.length} source=browser`,
                 );
                 voiceTrace("hf_clip_rejected", "reason=echo source=browser");
-                setVoiceStatus("Ignored my own reply — go ahead.");
+                publishVoiceStatus("Ignored my own reply — go ahead.");
                 return;
               }
               // Voice commands.
@@ -1777,7 +1941,7 @@ export function BottomDock({
                 handsFree: true,
                 bargeIn: false,
               });
-            }, 1200);
+            }, 800);
           }
         };
         rec.onerror = (ev: { error?: string }) => {
@@ -1939,17 +2103,48 @@ export function BottomDock({
     // The browser STT loop runs continuously; the sidecar loop restarts per
     // clip, so it is kicked explicitly. Neither is stopped during TTS any
     // more (full duplex), only barge-in is armed as a fallback.
+    if (
+      isSpeakingRef.current ||
+      state === "thinking" ||
+      state === "proposing_action" ||
+      state === "executing"
+    ) {
+      // The assistant turn now owns the feedback; drop stale listening
+      // advisories immediately instead of waiting for the status TTL.
+      lastVoiceStatusRef.current = null;
+      useAssistantStore.getState().setVoiceStatus(null);
+    }
     if (continuousListening && isSpeakingRef.current) {
       startBargeInMonitor();
     } else if (continuousListening) {
-      scheduleHandsFreeRestart(400);
+      scheduleHandsFreeRestart(200);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [state, continuousListening, isSpeaking, browserSttEnabled]);
 
+  useEffect(() => {
+    if (!muted) return;
+    lastVoiceStatusRef.current = null;
+    useAssistantStore.getState().setVoiceStatus(null);
+  }, [muted]);
+
+  useEffect(() => {
+    if (continuousListening) return;
+    lastVoiceStatusRef.current = null;
+    useAssistantStore.getState().setVoiceStatus(null);
+  }, [continuousListening]);
+
   // Speak reply only if not muted.
   // (handled in handleSend's speak block — but handleSend is in App.
   //  We'll gate speaking via a global. For now, store.muted is read in App.)
+
+  const liveVoiceFeedback = interimVoiceFeedback({
+    voiceState,
+    state,
+    isSpeaking,
+    muted,
+  });
+  const statusLine = voiceStatus ?? liveVoiceFeedback;
 
   const requestMicPermission = async () => {
     try {
@@ -1968,11 +2163,11 @@ export function BottomDock({
 
   return (
     <div
-      className={`fixed bottom-0 left-0 right-0 h-24 bg-surface-graphite border-t border-surface-panel z-20 flex items-center justify-between px-4`}
+      className={`hud-dock fixed bottom-0 left-0 right-0 z-20 flex h-24 items-center justify-between gap-3 border-t border-surface-panel bg-surface-graphite px-4`}
       aria-label="Interaction dock"
     >
       {/* Left: mic controls */}
-      <div className="flex items-center gap-3">
+      <div className="flex min-w-0 shrink-0 items-center gap-3">
         <MicButtonDock
           onPress={() => {
             if (browserSttEnabled) void startListening();
@@ -2005,24 +2200,24 @@ export function BottomDock({
             voiceState,
           })}
         />
-        {voiceStatus ? (
+        {statusLine ? (
           <span
             className="max-w-[16rem] truncate text-xs text-status-idle"
             role="status"
             aria-live="polite"
-            title={voiceStatus}
+            title={statusLine}
           >
-            {voiceStatus}
+            {statusLine}
           </span>
         ) : null}
       </div>
 
       {/* Center: typed input + model indicator */}
-      <div className="flex items-center gap-3 flex-1 max-w-2xl">
-        <div className="flex w-full gap-2">
+      <div className="flex min-w-0 max-w-2xl flex-1 items-center gap-3">
+        <div className="flex w-full min-w-0 gap-2">
           <input
             id="jarvis-chat-input"
-            className="flex-1 rounded-lg border border-surface-panel bg-surface-deep py-2.5 px-3 text-sm text-light placeholder:text-surface-panel/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-cyan"
+            className="hud-command-input min-w-0 flex-1 rounded-lg border border-surface-panel bg-surface-deep px-3 py-2.5 text-sm text-light placeholder:text-surface-panel/60 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent-cyan"
             placeholder={
               sidecarConnected
                 ? "Type a message…"
@@ -2034,6 +2229,7 @@ export function BottomDock({
           />
           <Button
             variant="primary"
+            className="hud-button shrink-0"
             onClick={() => {
               onSendMessage();
             }}
@@ -2042,16 +2238,18 @@ export function BottomDock({
             Send
           </Button>
         </div>
-        <div className="flex items-center gap-2 px-3 py-1.5 rounded-lg bg-surface-deep border border-surface-panel text-xs">
-          <span className="text-surface-panel">Model:</span>
-          <span className="text-light truncate max-w-xs">
-            {selectedModel ?? "none"}
-          </span>
+        <div className="hidden shrink-0 xl:block">
+          <div className="hud-chip items-center gap-2 px-3 py-1.5 text-xs">
+            <span className="text-status-idle">Model</span>
+            <span className="hud-readout max-w-[12rem] truncate text-light">
+              {selectedModel ?? "none"}
+            </span>
+          </div>
         </div>
       </div>
 
       {/* Right: stop + privacy + panel toggle */}
-      <div className="flex items-center gap-2">
+      <div className="flex shrink-0 items-center gap-2">
         <Button
           variant={continuousListening ? "primary" : "ghost"}
           size="sm"
@@ -2158,6 +2356,8 @@ function MicButtonDock({
 
   return (
     <button
+      id="jarvis-mic-button"
+      type="button"
       onMouseDown={(e) => {
         e.preventDefault();
         if (!disabled && micPermissionGranted) onPress();
@@ -2187,11 +2387,11 @@ function MicButtonDock({
       tabIndex={disabled ? -1 : 0}
       aria-pressed={isActive}
       aria-label="Push-to-talk"
-      className={`w-12 h-12 rounded-full flex items-center justify-center transition-all duration-200 ${
+      className={`hud-mic-button flex h-12 w-12 shrink-0 items-center justify-center rounded-full transition-all duration-200 ${
         isActive
           ? "bg-accent-cyan text-surface-deep shadow-[0_0_30px_rgb(var(--accent)/0.6)]"
-          : "bg-surface-panel border border-surface-panel text-light"
-      } ${disabled ? "opacity-50 pointer-events-none" : ""}`}
+          : "border border-surface-panel bg-surface-panel text-light"
+      } ${disabled ? "pointer-events-none opacity-50" : ""}`}
     >
       <svg
         className="w-5 h-5"
@@ -2237,11 +2437,13 @@ export function RightPanel() {
 
   return (
     <aside
-      className="fixed right-0 top-0 bottom-0 z-20 flex flex-col border-l border-surface-panel"
+      className="hud-context-panel fixed right-0 top-0 bottom-0 z-20 flex flex-col border-l border-surface-panel"
       style={{
         width: prefs.rightPanelWidth,
-        backgroundColor: `rgba(30, 41, 59, ${prefs.panelOpacity})`,
-        backdropFilter: prefs.panelOpacity < 0.95 ? "blur(8px)" : undefined,
+        backgroundColor: `rgba(9, 15, 28, ${prefs.panelOpacity})`,
+        backgroundImage:
+          "linear-gradient(180deg, rgb(var(--accent) / 0.07), transparent 30%)",
+        backdropFilter: prefs.panelOpacity < 0.95 ? "blur(12px)" : undefined,
       }}
       aria-label="Context panel"
     >
@@ -2255,42 +2457,63 @@ export function RightPanel() {
         aria-orientation="vertical"
         aria-label="Resize context panel"
       />
-      <div className="p-4 border-b border-surface-panel">
-        <h2 className="text-sm font-semibold text-light">Context</h2>
-        <p className="text-xs text-surface-panel">{state} state</p>
+      <div className="border-b border-surface-panel/70 p-4">
+        <span className="hud-kicker">Side Layer</span>
+        <div className="mt-1 flex items-center justify-between gap-2">
+          <h2 className="font-display text-sm font-semibold tracking-wide text-light">
+            Context
+          </h2>
+          <span className="hud-chip">
+            <span
+              className="hud-status-dot"
+              data-tone={isListeningState(state) ? "live" : "idle"}
+              aria-hidden="true"
+            />
+            {(state ?? "idle").replace(/_/g, " ")}
+          </span>
+        </div>
       </div>
-      <div className="flex-1 overflow-y-auto p-4 space-y-4">
+      <div className="scrollbar-hud flex-1 space-y-4 overflow-y-auto p-4">
         <div className="space-y-2">
-          <h3 className="text-xs font-semibold text-surface-panel uppercase tracking-wider">
+          <h3 className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.18em] text-status-idle">
+            <Gauge className="h-3 w-3" aria-hidden="true" />
             Latency
           </h3>
           {latencyMetrics.length === 0 ? (
-            <p className="text-xs text-surface-panel">No metrics yet</p>
+            <p className="text-xs text-status-idle">No metrics yet</p>
           ) : (
             latencyMetrics
               .slice(-5)
               .map((m: { name: string; duration_ms: number }, i: number) => (
-                <div key={i} className="flex justify-between text-xs">
-                  <span className="text-surface-panel">{m.name}</span>
-                  <span className="text-light">
-                    {m.duration_ms.toFixed(0)}ms
+                <div
+                  key={i}
+                  className="flex items-center justify-between gap-3 rounded border border-white/5 bg-surface-deep/50 px-2.5 py-1.5 text-xs"
+                >
+                  <span className="truncate text-status-idle">{m.name}</span>
+                  <span className="hud-readout shrink-0 text-light">
+                    {m.duration_ms.toFixed(0)} ms
                   </span>
                 </div>
               ))
           )}
         </div>
-        <div className="pt-2 border-t border-surface-panel">
-          <h3 className="text-xs font-semibold text-surface-panel uppercase tracking-wider">
+        <div className="border-t border-surface-panel/70 pt-3">
+          <h3 className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-[0.18em] text-status-idle">
+            <ShieldCheck className="h-3 w-3" aria-hidden="true" />
             Privacy
           </h3>
-          <p className="text-xs text-light">All processing local. No cloud.</p>
+          <p className="mt-1.5 text-xs text-light">
+            All processing local. No cloud.
+          </p>
         </div>
       </div>
     </aside>
   );
 }
 
-export function HomeDashboard() {
+export function HomeDashboard({
+  onOpenGuide,
+}: { onOpenGuide?: () => void } = {}) {
   const {
     state,
     ollamaHealthy,
@@ -2299,148 +2522,302 @@ export function HomeDashboard() {
     audioLevelUser,
     audioLevelAi,
     reducedMotion,
+    voiceState,
+    messages,
+    streamingText,
+    selectedModel,
   } = useAssistantStore();
+  const actMode = useActStore((s) => s.mode);
+  const modeMeta = MODE_META[actMode] ?? MODE_META.dry_run;
+  const handleOpenGuide = () => {
+    if (onOpenGuide) onOpenGuide();
+    else window.dispatchEvent(new Event("jarvis:open-onboarding"));
+  };
+  const focusComposer = () => {
+    window.dispatchEvent(new Event("jarvis:focus-input"));
+    document.getElementById("jarvis-chat-input")?.focus();
+  };
+  const triggerPushToTalk = () => {
+    window.dispatchEvent(new Event("jarvis:push-to-talk"));
+    document.getElementById("jarvis-mic-button")?.click();
+  };
+
+  const micReady = micPermissionGranted && micEnabled;
+  const activeState = (state ?? "idle").replace(/_/g, " ");
+  const recentMessages = messages.slice(-5);
+  const visibleStreaming = stripAssistantToolBlocks(streamingText);
+  const stateTone =
+    state === "error"
+      ? "error"
+      : state === "booting" || state === "offline" || state === "degraded"
+        ? "warn"
+        : state === "idle"
+          ? "ok"
+          : "live";
+  const voiceTone = voiceState === "off" ? "idle" : "live";
+  const micTone = micReady ? "ok" : micPermissionGranted ? "warn" : "error";
 
   return (
-    <div className="p-6 space-y-6">
-      <style>{`
-        @keyframes jarvis-voice-float {
-          0%, 100% { transform: translateY(0); }
-          50% { transform: translateY(-8px); }
-        }
-        @keyframes jarvis-bar-bounce {
-          0%, 100% { transform: scaleY(0.35); }
-          50% { transform: scaleY(1); }
-        }
-      `}</style>
-      <div>
-        <h1 className="text-2xl font-bold text-light">Home</h1>
-        <p className="text-surface-panel">
-          Assistant status and quick actions.
-        </p>
-      </div>
+    <div className="command-home space-y-4">
+      <section
+        className="hud-card command-hero"
+        aria-labelledby="home-voice-title"
+      >
+        <div className="hud-pane-header">
+          <div className="flex min-w-0 items-start gap-2.5">
+            <span className="deck-icon-frame" aria-hidden="true">
+              <Sparkles className="h-3.5 w-3.5" />
+            </span>
+            <div className="min-w-0">
+              <p className="hud-kicker">Command Uplink</p>
+              <h2 id="home-voice-title" className="hud-pane-title">
+                Voice Interface
+              </h2>
+            </div>
+          </div>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="hud-chip">
+              <span
+                className="hud-status-dot"
+                data-tone={stateTone}
+                aria-hidden="true"
+              />
+              {activeState}
+            </span>
+            <span className="hud-chip">
+              <span
+                className="hud-status-dot"
+                data-tone={voiceTone}
+                aria-hidden="true"
+              />
+              voice {voiceState}
+            </span>
+          </div>
+        </div>
 
-      <div className="hud-panel flex flex-col items-center justify-center py-6 gap-4">
+        <div className="command-hero-body">
+          <div className="flex min-w-0 flex-col items-center justify-center gap-4 py-2">
+            <div className={reducedMotion ? "" : "hud-orb-float"}>
+              <VoiceOrb />
+            </div>
+            <div className="flex w-full flex-col items-center justify-center gap-5 sm:flex-row">
+              <div className="flex flex-col items-center gap-1">
+                <span className="text-[10px] uppercase tracking-[0.18em] text-status-idle">
+                  You
+                </span>
+                <LiveVoiceWave
+                  audioLevel={audioLevelUser}
+                  reducedMotion={reducedMotion}
+                />
+              </div>
+              <div className="flex flex-col items-center gap-1">
+                <span className="text-[10px] uppercase tracking-[0.18em] text-status-idle">
+                  JARVIS
+                </span>
+                <LiveVoiceWave
+                  audioLevel={audioLevelAi}
+                  reducedMotion={reducedMotion}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="min-w-0 space-y-3">
+            <dl className="hud-data-grid">
+              <div className="hud-data-cell">
+                <dt className="hud-data-label">
+                  <span
+                    className="hud-status-dot"
+                    data-tone={stateTone}
+                    aria-hidden="true"
+                  />
+                  Assistant
+                </dt>
+                <dd className="hud-data-value truncate">{activeState}</dd>
+              </div>
+              <div className="hud-data-cell">
+                <dt className="hud-data-label">
+                  <span
+                    className="hud-status-dot"
+                    data-tone={ollamaHealthy ? "ok" : "error"}
+                    aria-hidden="true"
+                  />
+                  Ollama
+                </dt>
+                <dd className="hud-data-value truncate">
+                  {ollamaHealthy ? "Healthy" : "Unavailable"}
+                </dd>
+              </div>
+              <div className="hud-data-cell">
+                <dt className="hud-data-label">
+                  <span
+                    className="hud-status-dot"
+                    data-tone={micTone}
+                    aria-hidden="true"
+                  />
+                  Microphone
+                </dt>
+                <dd className="hud-data-value truncate">
+                  {micReady
+                    ? "Ready"
+                    : micPermissionGranted
+                      ? "Disabled"
+                      : "Denied"}
+                </dd>
+              </div>
+              <div className="hud-data-cell">
+                <dt className="hud-data-label">
+                  <span
+                    className="hud-status-dot"
+                    data-tone="live"
+                    aria-hidden="true"
+                  />
+                  Act mode
+                </dt>
+                <dd className="hud-data-value truncate">{modeMeta.label}</dd>
+              </div>
+            </dl>
+            <div className="command-model-strip">
+              <span className="text-[10px] uppercase tracking-[0.18em] text-status-idle">
+                Model
+              </span>
+              <span className="hud-readout min-w-0 truncate text-xs text-light">
+                {selectedModel ?? "none"}
+              </span>
+            </div>
+            <p className="text-xs leading-relaxed text-status-idle">
+              {modeMeta.description}
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section
+        className="hud-card command-stream-panel"
+        aria-labelledby="home-stream-title"
+      >
+        <div className="hud-pane-header">
+          <div className="flex min-w-0 items-start gap-2.5">
+            <span className="deck-icon-frame" aria-hidden="true">
+              <MessageSquare className="h-3.5 w-3.5" />
+            </span>
+            <div className="min-w-0">
+              <p className="hud-kicker">Live Feed</p>
+              <h2 id="home-stream-title" className="hud-pane-title">
+                Conversation Stream
+              </h2>
+            </div>
+          </div>
+          <span className="hud-chip hud-readout">
+            {messages.length} msg{messages.length === 1 ? "" : "s"}
+          </span>
+        </div>
         <div
-          style={{
-            animation: reducedMotion
-              ? "none"
-              : "jarvis-voice-float 2.4s ease-in-out infinite",
-          }}
+          className="command-stream-list scrollbar-hud"
+          role="log"
+          aria-live="polite"
+          aria-label="Recent conversation"
         >
-          <VoiceOrb />
+          {recentMessages.length === 0 && !visibleStreaming ? (
+            <div className="hud-empty">
+              <MessageSquare className="h-5 w-5" aria-hidden="true" />
+              <p className="text-sm font-medium text-slate-300">
+                No messages yet
+              </p>
+              <p className="mt-0.5 text-xs text-status-idle">
+                Type below or use push-to-talk to start a command.
+              </p>
+            </div>
+          ) : (
+            <ol className="space-y-2">
+              {recentMessages.map((message) => (
+                <li
+                  key={message.id}
+                  className={`command-stream-row command-stream-row-${message.role}`}
+                >
+                  <span className="command-stream-role">{message.role}</span>
+                  <p className="command-stream-text">{message.text}</p>
+                </li>
+              ))}
+              {visibleStreaming ? (
+                <li className="command-stream-row command-stream-row-assistant">
+                  <span className="command-stream-role">assistant</span>
+                  <p className="command-stream-text">
+                    {visibleStreaming}
+                    <span className="typing-cursor" aria-hidden="true" />
+                  </p>
+                </li>
+              ) : null}
+            </ol>
+          )}
         </div>
-        <div className="flex flex-col sm:flex-row items-center justify-center gap-6 w-full">
-          <div className="flex flex-col items-center gap-1">
-            <span className="text-xs text-surface-panel">You</span>
-            <LiveVoiceWave
-              audioLevel={audioLevelUser}
-              reducedMotion={reducedMotion}
-            />
-          </div>
-          <div className="flex flex-col items-center gap-1">
-            <span className="text-xs text-surface-panel">JARVIS</span>
-            <LiveVoiceWave
-              audioLevel={audioLevelAi}
-              reducedMotion={reducedMotion}
-            />
-          </div>
-        </div>
-      </div>
+      </section>
 
-      <Card padding="lg">
-        <CardHeader title="Assistant status" subtitle="Current system state" />
-        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          <StatusTile
-            label="State"
-            value={(state ?? "idle").replace(/_/g, " ")}
-            variant="info"
-          />
-          <StatusTile
-            label="Ollama"
-            value={ollamaHealthy ? "healthy" : "unavailable"}
-            variant={ollamaHealthy ? "ok" : "error"}
-          />
-          <StatusTile
-            label="Microphone"
-            value={
-              micPermissionGranted && micEnabled
-                ? "ready"
-                : micPermissionGranted
-                  ? "disabled"
-                  : "denied"
-            }
-            variant={
-              micPermissionGranted && micEnabled
-                ? "ok"
-                : micPermissionGranted
-                  ? "warn"
-                  : "error"
-            }
-          />
+      <section className="hud-card" aria-labelledby="home-actions-title">
+        <div className="hud-pane-header">
+          <div className="flex min-w-0 items-start gap-2.5">
+            <span className="deck-icon-frame" aria-hidden="true">
+              <Mic className="h-3.5 w-3.5" />
+            </span>
+            <div className="min-w-0">
+              <p className="hud-kicker">Command Input</p>
+              <h2 id="home-actions-title" className="hud-pane-title">
+                Quick Actions
+              </h2>
+            </div>
+          </div>
+          <span className="hud-chip">{modeMeta.label} mode</span>
         </div>
-      </Card>
-
-      <Card padding="lg">
-        <CardHeader title="Quick actions" subtitle="Start a conversation" />
-        <div className="flex flex-col sm:flex-row gap-3">
+        <div className="flex flex-col gap-2.5 sm:flex-row sm:flex-wrap">
           <Button
             variant="primary"
-            onClick={() =>
-              window.dispatchEvent(new Event("jarvis:focus-input"))
-            }
+            className="hud-button"
+            onClick={focusComposer}
           >
-            {" "}
-            <svg
-              className="w-4 h-4 mr-2"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth="2"
-                d="M11 5.882V19.24a1.76 1.76 0 01-3.417.592l-2.147-6.15M18 13a3 3 0 100-6M5.436 13.683A4.001 4.001 0 017 6h1.832c4.1 0 7.625-1.234 9.168-3v14c-1.543-1.766-5.067-3-9.168-3H7a3.988 3.988 0 01-1.564-.317z"
-              />
-            </svg>
+            <MessageSquare className="mr-2 h-4 w-4" aria-hidden="true" />
             Typed chat
           </Button>
           <Button
             variant="ghost"
-            onClick={() =>
-              window.dispatchEvent(new Event("jarvis:push-to-talk"))
-            }
+            className="hud-button"
+            onClick={triggerPushToTalk}
           >
-            <svg
-              className="w-4 h-4 mr-2"
-              fill="none"
-              stroke="currentColor"
-              viewBox="0 0 24 24"
-            >
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth="2"
-                d="M15.536 8.464a5 5 0 010 7.072l2.828 2.829a1 1 0 01-1.414 1.414l-2.829-2.829a1 1 0 010-1.414l0 0L1.415 9.171a1 1 0 010-1.414l14.121-14.121A1 1 0 0115.536 8.464z"
-              />
-            </svg>
+            <Mic className="mr-2 h-4 w-4" aria-hidden="true" />
             Push-to-talk
           </Button>
+          <Button
+            variant="ghost"
+            className="hud-button"
+            onClick={handleOpenGuide}
+            title="Open the quick guide"
+          >
+            <BookOpen className="mr-2 h-4 w-4" aria-hidden="true" />
+            Open guide
+          </Button>
         </div>
-      </Card>
+      </section>
 
-      <div className="bg-surface-graphite/50 rounded-xl p-4 border border-surface-panel">
-        <h3 className="text-sm font-semibold text-light mb-2">
-          Example commands
-        </h3>
-        <ul className="text-xs text-surface-panel space-y-1 list-disc pl-4">
-          <li>"What time is it?"</li>
-          <li>"Open my documents folder"</li>
-          <li>"Create a reminder to call mom at 6pm"</li>
-          <li>"Search my knowledge base for project notes"</li>
+      <section
+        className="hud-card command-examples"
+        aria-labelledby="home-examples-title"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 id="home-examples-title" className="hud-pane-title">
+            Example Commands
+          </h2>
+          <span className="hud-kicker">Hint</span>
+        </div>
+        <ul className="mt-3 grid gap-1.5 text-xs text-status-idle sm:grid-cols-2">
+          <li className="command-example-chip">"What time is it?"</li>
+          <li className="command-example-chip">"Open my documents folder"</li>
+          <li className="command-example-chip">
+            "Create a reminder to call mom at 6pm"
+          </li>
+          <li className="command-example-chip">
+            "Search my knowledge base for project notes"
+          </li>
         </ul>
-      </div>
+      </section>
     </div>
   );
 }
@@ -2486,30 +2863,6 @@ function LiveVoiceWave({
           />
         );
       })}
-    </div>
-  );
-}
-
-function StatusTile({
-  label,
-  value,
-  variant = "idle",
-}: {
-  label: string;
-  value: string;
-  variant?: "ok" | "warn" | "error" | "idle" | "info";
-}) {
-  const colorMap: Record<string, string> = {
-    ok: "text-status-ok",
-    warn: "text-status-warn",
-    error: "text-status-error",
-    idle: "text-status-idle",
-    info: "text-accent-cyan",
-  };
-  return (
-    <div className="bg-surface-deep rounded-lg p-3 border border-surface-panel/50">
-      <p className="text-xs text-surface-panel">{label}</p>
-      <p className={`text-sm font-medium ${colorMap[variant]}`}>{value}</p>
     </div>
   );
 }

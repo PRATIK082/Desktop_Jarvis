@@ -1,4 +1,6 @@
-import { describe, it, expect, beforeEach } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
+import { act, createElement, type ReactElement } from "react";
+import { createRoot } from "react-dom/client";
 import {
   useAssistantStore,
   isCaptureVoiceState,
@@ -11,6 +13,31 @@ import {
   type VoiceState,
 } from "@/stores/assistant";
 import { isEchoOfReply, selectCaptureTarget } from "@/components/layout/Layout";
+import { MicButton } from "@/components/voice/MicButton";
+import { VoiceOrb } from "@/components/voice/VoiceOrb";
+import { useAudioLevel } from "@/hooks/useAudioLevel";
+
+(
+  globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }
+).IS_REACT_ACT_ENVIRONMENT = true;
+
+function mount(element: ReactElement) {
+  const container = document.createElement("div");
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  act(() => {
+    root.render(element);
+  });
+  return {
+    container,
+    unmount: () => {
+      act(() => {
+        root.unmount();
+      });
+      container.remove();
+    },
+  };
+}
 
 describe("voice state transitions", () => {
   it("classifies capture and speech states", () => {
@@ -254,5 +281,304 @@ describe("echo similarity guard", () => {
   it("treats empty text as non-echo", () => {
     expect(isEchoOfReply("", reply)).toBe(false);
     expect(isEchoOfReply(reply, "")).toBe(false);
+  });
+});
+
+describe("push-to-talk release reliability", () => {
+  beforeEach(() => {
+    useAssistantStore.setState({
+      state: "idle",
+      voiceState: "off",
+      micEnabled: true,
+      micPermissionGranted: true,
+    });
+  });
+
+  afterEach(() => {
+    useAssistantStore.setState({ state: "idle", voiceState: "off" });
+  });
+
+  it("releases even after the button unmounts into recording", () => {
+    // Starting a press transitions the assistant to "recording", which hides
+    // the push-to-talk button. The release must still be delivered by the
+    // window listener instead of leaving the mic stuck recording.
+    const onPress = vi.fn(() => {
+      useAssistantStore.setState({ state: "recording" });
+    });
+    const onRelease = vi.fn();
+    const view = mount(
+      createElement(MicButton, {
+        onPress,
+        onRelease,
+        onClick: vi.fn(),
+      }),
+    );
+    const button = view.container.querySelector("button");
+    expect(button).not.toBeNull();
+    act(() => {
+      button!.dispatchEvent(
+        new MouseEvent("mousedown", { bubbles: true, button: 0 }),
+      );
+    });
+    expect(onPress).toHaveBeenCalledTimes(1);
+    expect(view.container.querySelector("button")).toBeNull();
+    act(() => {
+      window.dispatchEvent(
+        new MouseEvent("mouseup", { bubbles: true, button: 0 }),
+      );
+    });
+    expect(onRelease).toHaveBeenCalledTimes(1);
+    // A duplicate release (e.g. pointerup followed by mouseup) is ignored.
+    act(() => {
+      window.dispatchEvent(
+        new MouseEvent("mouseup", { bubbles: true, button: 0 }),
+      );
+    });
+    expect(onRelease).toHaveBeenCalledTimes(1);
+    view.unmount();
+  });
+
+  it("ignores secondary mouse buttons and key auto-repeat", () => {
+    const onPress = vi.fn();
+    const onRelease = vi.fn();
+    const view = mount(
+      createElement(MicButton, {
+        onPress,
+        onRelease,
+        onClick: vi.fn(),
+      }),
+    );
+    const button = view.container.querySelector("button")!;
+    act(() => {
+      button.dispatchEvent(
+        new MouseEvent("mousedown", { bubbles: true, button: 2 }),
+      );
+    });
+    expect(onPress).not.toHaveBeenCalled();
+
+    act(() => {
+      button.dispatchEvent(
+        new KeyboardEvent("keydown", {
+          key: " ",
+          bubbles: true,
+          repeat: true,
+        }),
+      );
+    });
+    expect(onPress).not.toHaveBeenCalled();
+    act(() => {
+      button.dispatchEvent(
+        new KeyboardEvent("keydown", { key: " ", bubbles: true }),
+      );
+    });
+    expect(onPress).toHaveBeenCalledTimes(1);
+    act(() => {
+      button.dispatchEvent(
+        new KeyboardEvent("keydown", { key: " ", bubbles: true }),
+      );
+    });
+    expect(onPress).toHaveBeenCalledTimes(1);
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent("keyup", { key: " ", bubbles: true }),
+      );
+    });
+    expect(onRelease).toHaveBeenCalledTimes(1);
+    view.unmount();
+  });
+});
+
+describe("voice orb error precedence", () => {
+  afterEach(() => {
+    useAssistantStore.setState({
+      state: "idle",
+      voiceState: "off",
+      voiceStatus: null,
+      audioLevel: 0,
+    });
+  });
+
+  it("shows the error indicator instead of a stale listening dot", () => {
+    useAssistantStore.setState({
+      state: "error",
+      voiceState: "listening",
+      voiceStatus: "Transcription failed — still listening.",
+      audioLevel: 0.5,
+    });
+    const view = mount(createElement(VoiceOrb));
+    const html = view.container.innerHTML;
+    expect(html).toContain("state: error");
+    expect(html).toContain("bg-status-error");
+    expect(html).not.toContain("bg-status-ok");
+    expect(html).toContain("Transcription failed — still listening.");
+    view.unmount();
+  });
+});
+
+class FakeAudioContext {
+  state = "suspended";
+  resume = vi.fn(() => Promise.resolve());
+  close = vi.fn(() => Promise.resolve());
+  createMediaStreamSource = vi.fn(() => ({ connect: vi.fn() }));
+  createAnalyser = vi.fn(() => ({
+    fftSize: 1024,
+    getByteTimeDomainData: (buf: Uint8Array) => buf.fill(128),
+  }));
+}
+
+function AudioLevelHost() {
+  useAudioLevel();
+  return null;
+}
+
+describe("useAudioLevel lifecycle", () => {
+  let mediaDevicesDescriptor: PropertyDescriptor | undefined;
+
+  beforeEach(() => {
+    mediaDevicesDescriptor = Object.getOwnPropertyDescriptor(
+      navigator,
+      "mediaDevices",
+    );
+    useAssistantStore.setState({
+      state: "idle",
+      voiceState: "off",
+      voiceStateEnteredAt: 0,
+      voiceStateSource: null,
+      micListening: false,
+      micPermissionGranted: false,
+      isSpeaking: false,
+      reducedMotion: false,
+      inputDeviceId: null,
+      audioLevel: 0,
+      audioLevelUser: 0,
+      audioLevelAi: 0,
+    });
+    vi.stubGlobal(
+      "requestAnimationFrame",
+      vi.fn(() => 1),
+    );
+    vi.stubGlobal("cancelAnimationFrame", vi.fn());
+  });
+
+  afterEach(() => {
+    if (mediaDevicesDescriptor) {
+      Object.defineProperty(navigator, "mediaDevices", mediaDevicesDescriptor);
+    } else {
+      Reflect.deleteProperty(navigator, "mediaDevices");
+    }
+    vi.unstubAllGlobals();
+  });
+
+  function stubMediaDevices(
+    getUserMedia: (
+      constraints?: MediaStreamConstraints,
+    ) => Promise<MediaStream>,
+  ) {
+    Object.defineProperty(navigator, "mediaDevices", {
+      value: { getUserMedia },
+      configurable: true,
+    });
+  }
+
+  it("resets audio levels when unmounted", () => {
+    useAssistantStore.setState({ voiceState: "speaking", reducedMotion: true });
+    const view = mount(createElement(AudioLevelHost));
+    expect(useAssistantStore.getState().audioLevelAi).toBe(0.4);
+    expect(useAssistantStore.getState().audioLevel).toBe(0.4);
+    view.unmount();
+    expect(useAssistantStore.getState().audioLevelAi).toBe(0);
+    expect(useAssistantStore.getState().audioLevel).toBe(0);
+  });
+
+  it("keeps the mic stream open across listening -> capturing", async () => {
+    const track = { stop: vi.fn() };
+    const stream = {
+      getTracks: () => [track],
+    } as unknown as MediaStream;
+    const getUserMedia = vi.fn(() => Promise.resolve(stream));
+    stubMediaDevices(getUserMedia);
+    vi.stubGlobal("AudioContext", FakeAudioContext);
+    useAssistantStore.setState({
+      voiceState: "listening",
+      micPermissionGranted: true,
+    });
+
+    const view = mount(createElement(AudioLevelHost));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      useAssistantStore.getState().setVoiceState("capturing", "capture");
+    });
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+    expect(track.stop).not.toHaveBeenCalled();
+
+    view.unmount();
+    expect(track.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops the mic stream if the analyser cannot start", async () => {
+    const track = { stop: vi.fn() };
+    const stream = {
+      getTracks: () => [track],
+    } as unknown as MediaStream;
+    stubMediaDevices(vi.fn(() => Promise.resolve(stream)));
+    vi.stubGlobal(
+      "AudioContext",
+      class {
+        constructor() {
+          throw new Error("no audio context");
+        }
+      },
+    );
+    useAssistantStore.setState({
+      voiceState: "listening",
+      micPermissionGranted: true,
+      audioLevel: 0.5,
+    });
+
+    const view = mount(createElement(AudioLevelHost));
+    await act(async () => {
+      await Promise.resolve();
+    });
+    expect(track.stop).toHaveBeenCalledTimes(1);
+    expect(useAssistantStore.getState().audioLevel).toBe(0);
+    view.unmount();
+  });
+
+  it("ignores a late media rejection from a cleaned-up capture", async () => {
+    let rejectFirst: (reason?: unknown) => void = () => undefined;
+    const pending = new Promise<MediaStream>((_, reject) => {
+      rejectFirst = reject;
+    });
+    const getUserMedia = vi.fn(() => pending);
+    stubMediaDevices(getUserMedia);
+    vi.stubGlobal("AudioContext", FakeAudioContext);
+    useAssistantStore.setState({
+      voiceState: "listening",
+      micPermissionGranted: true,
+    });
+
+    const view = mount(createElement(AudioLevelHost));
+    expect(getUserMedia).toHaveBeenCalledTimes(1);
+
+    act(() => {
+      useAssistantStore.getState().setVoiceState("speaking", "speech");
+    });
+    const aiLevel = useAssistantStore.getState().audioLevelAi;
+    expect(aiLevel).toBeGreaterThan(0);
+
+    await act(async () => {
+      rejectFirst(new Error("microphone denied"));
+      await Promise.resolve();
+    });
+    expect(useAssistantStore.getState().audioLevelAi).toBe(aiLevel);
+    expect(useAssistantStore.getState().audioLevel).toBe(aiLevel);
+    view.unmount();
   });
 });

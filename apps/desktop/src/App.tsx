@@ -1,7 +1,11 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { useAssistantStore, buildUserInputPayload } from "./stores/assistant";
+import {
+  useAssistantStore,
+  buildUserInputPayload,
+  stripAssistantToolBlocks,
+} from "./stores/assistant";
 import type { TurnMode } from "./stores/assistant";
 import {
   LeftNav,
@@ -10,6 +14,17 @@ import {
   HomeDashboard,
   TelemetryHeader,
 } from "./components/layout/Layout";
+import { useActStore } from "./stores/act";
+import { AnnotationCanvas } from "./components/enhance/AnnotationCanvas";
+import { ClocksPanel } from "./components/enhance/ClocksPanel";
+import { CommandRail } from "./components/enhance/CommandDeck";
+import { CompanionOverlay } from "./components/enhance/CompanionOverlay";
+import { ConfirmationPill } from "./components/enhance/ConfirmationPill";
+import { DoctorPanel } from "./components/enhance/DoctorPanel";
+import { ModeSwitcher } from "./components/enhance/ModeSwitcher";
+import { OnboardingModal } from "./components/enhance/OnboardingModal";
+import { TaskSteps } from "./components/enhance/TaskSteps";
+import { UserDataPanel } from "./components/enhance/UserDataPanel";
 import { ApprovalCardDisplay } from "./components/common/ApprovalCard";
 import { Card, CardHeader } from "./components/common/Card";
 import { Button } from "./components/common/Button";
@@ -18,7 +33,8 @@ import type { AssistantEvent } from "../../../packages/contracts/src/index.ts";
 import { useAudioLevel } from "./hooks/useAudioLevel";
 import { useLayoutPrefs } from "./hooks/useLayoutPrefs";
 import { isChatCapableModel } from "./models";
-import { splitForSpeech } from "./speech";
+import { sanitizeSpeechText, splitForSpeech } from "./speech";
+import { SpeechTurnController } from "./components/voice/speechTurn";
 import {
   ACCENT_PRESETS,
   applyAccent,
@@ -30,13 +46,26 @@ import {
 // How often the speech watchdog re-checks, and how long the synthesizer may
 // report itself busy without any utterance starting or finishing before the
 // queue is treated as hung. Long enough that a normal sentence never trips it.
-const SPEECH_WATCHDOG_MS = 3000;
-const SPEECH_STALL_CANCEL_MS = 20000;
+export const SPEECH_WATCHDOG_MS = 1000;
+export const SPEECH_STALL_CANCEL_MS = 20000;
+
+// Marks that the first-run guide has been seen so it only auto-opens once.
+const ONBOARDING_STORAGE_KEY = "jarvis.onboarding.done";
+
+function hasCompletedOnboarding(): boolean {
+  if (typeof window === "undefined") return true;
+  try {
+    return window.localStorage.getItem(ONBOARDING_STORAGE_KEY) !== null;
+  } catch {
+    return false;
+  }
+}
 
 export default function App() {
   const {
     sidecarUrl,
     authToken,
+    sidecarConnected,
     setSidecarConnected,
     setSidecarUrl,
     setAuthToken,
@@ -85,6 +114,49 @@ export default function App() {
     applyStoredAccent();
   }, []);
 
+  // First-run guide: opens automatically until dismissed once.
+  const [onboardingOpen, setOnboardingOpen] = useState(
+    () => !hasCompletedOnboarding(),
+  );
+  const closeOnboarding = useCallback(() => {
+    try {
+      window.localStorage.setItem(ONBOARDING_STORAGE_KEY, "1");
+    } catch {
+      // Storage may be unavailable; closing still works for this session.
+    }
+    setOnboardingOpen(false);
+  }, []);
+  const openOnboarding = useCallback(() => setOnboardingOpen(true), []);
+
+  // Keep the desktop-action store pointed at the same sidecar as the rest of
+  // the app. Config is synced when URL/token change, and state is refreshed
+  // once per connection so re-renders cannot loop or trigger duplicate fetches.
+  const actConnectionRef = useRef("");
+  useEffect(() => {
+    if (!sidecarUrl || !authToken) return;
+    const act = useActStore.getState();
+    const normalized = sidecarUrl.trim().replace(/\/+$/, "");
+    if (act.baseUrl !== normalized || act.token !== authToken) {
+      act.configure({ baseUrl: normalized, token: authToken });
+    }
+    if (!sidecarConnected) {
+      actConnectionRef.current = "";
+      return;
+    }
+    const key = `${normalized}|${authToken}`;
+    if (actConnectionRef.current === key) return;
+    actConnectionRef.current = key;
+    void act.refreshState();
+  }, [sidecarUrl, authToken, sidecarConnected]);
+
+  // Support the event-based fallback used by standalone nav/guide buttons.
+  useEffect(() => {
+    const onOpenGuide = () => setOnboardingOpen(true);
+    window.addEventListener("jarvis:open-onboarding", onOpenGuide);
+    return () =>
+      window.removeEventListener("jarvis:open-onboarding", onOpenGuide);
+  }, []);
+
   const [inputValue, setInputValue] = useState("");
   const inputValueRef = useRef(inputValue);
   inputValueRef.current = inputValue;
@@ -108,8 +180,14 @@ export default function App() {
   // Every transition is mirrored into store.speechSettledAt (epoch ms when
   // the synthesizer went fully quiet; 0 while speech is live) so the
   // hands-free echo gate in Layout never opens the mic over our own TTS.
-  const ttsBufferRef = useRef("");
-  const ttsStreamedRef = useRef(false);
+  // The per-turn controller owns the sanitized stream buffer (stableSpeechPrefix)
+  // and dedupes repeated final transcripts / late chunks so one reply is
+  // spoken exactly once.
+  const speechTurnRef = useRef(new SpeechTurnController());
+  // Local turn id the speech controller currently accepts events for. In
+  // queued mode an earlier turn keeps streaming after a new turn was sent;
+  // its chunks/final must not finalize or speak over the new turn.
+  const activeSpeechTurnIdRef = useRef<string | null>(null);
   const speechSafetyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
     null,
   );
@@ -136,8 +214,6 @@ export default function App() {
       ttsGenerationRef.current += 1;
       ttsPendingRef.current = 0;
       ttsLastActivityRef.current = 0;
-      ttsBufferRef.current = "";
-      ttsStreamedRef.current = false;
       setIsSpeaking(false);
       setSpeechSettledAt(Date.now());
       setSpeechCancelled(cancelled);
@@ -190,13 +266,12 @@ export default function App() {
   );
 
   const enqueueSpeech = useCallback(
-    (text: string) => {
-      const clean = text
-        .replace(/<think>[\s\S]*?<\/think>/gi, "")
-        .replace(/<\/?think>/gi, "")
-        .trim();
+    (text: string): boolean => {
+      const clean = sanitizeSpeechText(text);
       if (!clean || !speechEnabled || muted || !("speechSynthesis" in window))
-        return;
+        return false;
+      const sentences = splitForSpeech(clean);
+      if (sentences.length === 0) return false;
       setIsSpeaking(true);
       setSpeechSettledAt(0);
       setSpeechCancelled(false);
@@ -208,7 +283,8 @@ export default function App() {
       setLastSpokenReply(clean);
       // One sentence per utterance: a single long utterance never reports
       // progress, which is indistinguishable from a hung queue.
-      for (const sentence of splitForSpeech(clean)) speakUtterance(sentence);
+      for (const sentence of sentences) speakUtterance(sentence);
+      return true;
     },
     [
       speechEnabled,
@@ -258,58 +334,61 @@ export default function App() {
   // Feed streamed answer deltas: every completed sentence is spoken at once.
   const feedSpeechStream = useCallback(
     (delta: string) => {
-      const cleanDelta = delta
-        .replace(/<think>[\s\S]*?<\/think>/gi, "")
-        .replace(/<\/?think>/gi, "");
-      if (!cleanDelta) return;
-      ttsStreamedRef.current = true;
-      ttsBufferRef.current += cleanDelta;
-      const buf = ttsBufferRef.current;
-      const boundary = /[.!?](?=\s|$)|\n/g;
-      let lastEnd = -1;
-      let match: RegExpExecArray | null;
-      while ((match = boundary.exec(buf)) !== null) lastEnd = match.index + 1;
-      if (lastEnd > 0) {
-        ttsBufferRef.current = buf.slice(lastEnd);
-        enqueueSpeech(buf.slice(0, lastEnd));
-      }
+      if (!delta) return;
+      const step = speechTurnRef.current.feed(delta);
+      if (!step.fresh && !step.chunk) return;
+      if (step.chunk) enqueueSpeech(step.chunk);
       armSpeechSafety();
     },
     [enqueueSpeech, armSpeechSafety],
   );
 
   // Flush the last partial sentence; if nothing streamed (REST fallback),
-  // speak the final text as one utterance.
+  // speak the final text as one utterance. Repeated finals and late stream
+  // chunks for the same turn are ignored until handleSend resets the turn.
   const finishSpeechStream = useCallback(
     (fullText: string) => {
+      const step = speechTurnRef.current.finish(fullText);
+      if (step.duplicate) return;
       if (speechSafetyTimerRef.current) {
         clearTimeout(speechSafetyTimerRef.current);
         speechSafetyTimerRef.current = null;
       }
-      const streamed = ttsStreamedRef.current;
-      ttsStreamedRef.current = false;
-      const tail = ttsBufferRef.current;
-      ttsBufferRef.current = "";
-      const cleanFull = fullText
-        .replace(/<think>[\s\S]*?<\/think>/gi, "")
-        .replace(/<\/?think>/gi, "");
+      let queued = false;
+      if (step.tail.trim()) queued = enqueueSpeech(step.tail);
+      else if (step.fallbackFull !== null && step.fallbackFull.trim()) {
+        queued = enqueueSpeech(step.fallbackFull);
+      }
       // The whole reply is the reference text for the echo guard, not just
-      // the last streamed sentence.
-      if (cleanFull.trim()) setLastSpokenReply(cleanFull);
-      if (tail.trim()) enqueueSpeech(tail);
-      else if (!streamed) enqueueSpeech(cleanFull);
-      // The tail utterance still needs its own stall safety net.
-      armSpeechSafety();
+      // the last streamed sentence (enqueueSpeech records chunks as it goes).
+      if (step.cleanFull.trim()) setLastSpokenReply(step.cleanFull);
+      if (queued || ttsPendingRef.current > 0) {
+        // The tail utterance still needs its own stall safety net.
+        armSpeechSafety();
+      } else {
+        // Nothing was spoken (muted/disabled/silent reply): clear the interim
+        // thinking state right away instead of leaving a stale TTS/voice state.
+        settleSpeech(false);
+      }
     },
-    [enqueueSpeech, armSpeechSafety, setLastSpokenReply],
+    [enqueueSpeech, armSpeechSafety, setLastSpokenReply, settleSpeech],
   );
 
   const speakReply = useCallback(
     (text: string) => {
+      const clean = sanitizeSpeechText(text);
+      // A REST turn is complete in one shot; mark it finalized so no late
+      // stream/final events can queue the same reply a second time.
+      speechTurnRef.current.resetTurn();
+      speechTurnRef.current.suppressUntilNextTurn();
       stopSpeech();
-      enqueueSpeech(text);
+      if (clean.trim()) setLastSpokenReply(clean);
+      if (!enqueueSpeech(clean)) {
+        // speech disabled/muted: make sure "thinking" does not linger.
+        settleSpeech(false);
+      }
     },
-    [stopSpeech, enqueueSpeech],
+    [stopSpeech, enqueueSpeech, setLastSpokenReply, settleSpeech],
   );
 
   const speechRef = useRef({
@@ -329,6 +408,9 @@ export default function App() {
   // utterance queue is already cancelled, so just drop our pending buffer.
   useEffect(() => {
     const onStopped = () => {
+      // Stop/mute/barge-in owns the rest of this turn: ignore its final
+      // transcript so the cancelled reply cannot start speaking again.
+      speechTurnRef.current.suppressUntilNextTurn();
       settleSpeech(true);
     };
     window.addEventListener("jarvis:speech-stopped", onStopped);
@@ -443,18 +525,34 @@ export default function App() {
                 }`,
               );
             processEvent(ev);
+            const activeSpeechTurnId = activeSpeechTurnIdRef.current;
+            const eventTurnId =
+              ev.type === "stream_chunk" || ev.type === "transcript"
+                ? (ev.turn_id ?? "")
+                : "";
+            const supersededSpeechTurn =
+              activeSpeechTurnId !== null &&
+              eventTurnId !== "" &&
+              eventTurnId !== activeSpeechTurnId;
             // Speak as the answer streams: each completed sentence is queued
             // immediately, so voice starts within a second of the first one.
-            if (ev.type === "stream_chunk" && ev.delta) {
+            if (
+              ev.type === "stream_chunk" &&
+              ev.delta &&
+              !supersededSpeechTurn
+            ) {
               speechRef.current.feedSpeechStream(ev.delta);
             }
             if (
               ev.type === "transcript" &&
               ev.role === "assistant" &&
               ev.is_final &&
-              ev.text
+              ev.text &&
+              !supersededSpeechTurn
             ) {
               speechRef.current.finishSpeechStream(ev.text);
+              // Final transcript settles the interim thinking state even when
+              // speech is muted/disabled (finishSpeechStream handles that).
               // A turn just completed: refresh the saved-session list so the
               // Conversations screen reflects the new message count.
               void useAssistantStore.getState().loadConversationSessions();
@@ -610,12 +708,20 @@ export default function App() {
       }
       // Barge-in: stop any ongoing speech before sending.
       speechRef.current.stopSpeech();
+      // A new turn starts a fresh speech-stream/dedupe generation.
+      speechTurnRef.current.resetTurn();
       // A new turn invalidates the previous reply as echo reference.
       setLastSpokenReply("");
       const turnId = crypto.randomUUID();
+      activeSpeechTurnIdRef.current = turnId;
       setCurrentTurnId(turnId);
       setStreamingText("");
       setLiveTranscript(text);
+      // Immediate interim feedback: clear any stale listening/advisory status
+      // and show "thinking" on the same render as the send, before the
+      // backend's state_transition event can arrive.
+      useAssistantStore.getState().setVoiceStatus(null);
+      setVoiceState("thinking", "speech");
       // Echo the user's message locally right away. The sidecar processes
       // WS turns serially, so the backend confirmation (transcript event
       // with turn_id === turnId) can lag behind in-flight turns; the store
@@ -666,6 +772,7 @@ export default function App() {
       // through the same store reducer the WS path uses.
       try {
         if (!sidecarUrl || !authToken) {
+          setVoiceState("off", "speech");
           setLastError({
             code: "sidecar_disconnected",
             message:
@@ -724,8 +831,12 @@ export default function App() {
               e?.type === "transcript" && e?.role === "assistant" && e?.text,
           )?.text as string | undefined;
         if (reply) speakReply(reply);
-        else setIsSpeaking(false);
+        else {
+          setIsSpeaking(false);
+          setVoiceState("off", "speech");
+        }
       } catch (err) {
+        setVoiceState("off", "speech");
         setLastError({
           code: "chat_failed",
           message: `Typed chat failed: ${err}`,
@@ -743,6 +854,7 @@ export default function App() {
       setCurrentTurnId,
       setStreamingText,
       setLiveTranscript,
+      setVoiceState,
       addMessage,
       processEvent,
       setLastError,
@@ -773,18 +885,18 @@ export default function App() {
   }, [pendingApproval]);
 
   return (
-    <div className="min-h-screen bg-surface-deep text-light font-sans selection:bg-accent-cyan/30">
+    <div className="command-shell min-h-screen bg-surface-deep font-sans text-light selection:bg-accent-cyan/30">
       <a href="#main-content" id="skip-to-content">
         Skip to content
       </a>
 
       {/* Left navigation */}
-      <LeftNav />
+      <LeftNav onOpenGuide={openOnboarding} />
 
       {/* Main content area */}
       <main
         id="main-content"
-        className={`flex-1 p-6 relative min-h-[calc(100vh-80px)] pb-24 ${
+        className={`command-main relative min-h-[calc(100vh-80px)] flex-1 p-6 pb-28 ${
           layoutPrefs.navCollapsed ? "md:pl-16" : "md:pl-64"
         }`}
         role="main"
@@ -797,9 +909,19 @@ export default function App() {
         <TelemetryHeader
           title={screenTitle(activeScreen)}
           subtitle={screenSubtitle(activeScreen)}
+          onOpenGuide={openOnboarding}
         />
 
-        {renderScreen()}
+        <div className="command-workspace">
+          <div className="command-primary">{renderScreen()}</div>
+          <aside
+            className="command-rail scrollbar-hud"
+            aria-label="Command deck"
+            tabIndex={0}
+          >
+            <CommandRail />
+          </aside>
+        </div>
 
         {/* Approval card (floating, centered) */}
         {pendingApproval && (
@@ -837,14 +959,19 @@ export default function App() {
 
         {/* Error banner */}
         {lastError && (
-          <div className="fixed top-6 left-1/2 -translate-x-1/2 z-50 w-full max-w-lg p-4 rounded-lg border border-status-error/30 bg-status-error/10">
+          <div
+            className="hud-alert fixed left-1/2 top-6 z-50 w-full max-w-lg -translate-x-1/2 p-4"
+            role="alert"
+          >
             <div className="flex items-start gap-3">
-              <span className="text-status-error">⚠</span>
-              <div className="flex-1">
+              <span className="text-status-error" aria-hidden="true">
+                ⚠
+              </span>
+              <div className="min-w-0 flex-1">
                 <p className="text-sm font-medium text-light">
                   {lastError.code}
                 </p>
-                <p className="text-xs text-surface-panel">
+                <p className="break-words text-xs text-status-idle">
                   {lastError.message}
                 </p>
               </div>
@@ -865,6 +992,14 @@ export default function App() {
         inputValue={inputValue}
         onInputChange={onInputChange}
       />
+
+      {/* Global desktop-action overlays (fixed-position, pointer-events aware). */}
+      <AnnotationCanvas />
+      <CompanionOverlay />
+      <ConfirmationPill />
+
+      {/* First-run guide, reopenable from the nav/header/home card. */}
+      <OnboardingModal open={onboardingOpen} onClose={closeOnboarding} />
     </div>
   );
 
@@ -899,7 +1034,7 @@ export default function App() {
   function renderScreen() {
     switch (activeScreen) {
       case "home":
-        return <HomeDashboard />;
+        return <HomeDashboard onOpenGuide={openOnboarding} />;
       case "conversations":
         return <ConversationsScreen />;
       case "memory":
@@ -937,7 +1072,8 @@ function relativeTime(iso: string): string {
 
 function ConversationsScreen() {
   const messages = useAssistantStore((s) => s.messages);
-  const streamingText = useAssistantStore((s) => s.streamingText);
+  const rawStreamingText = useAssistantStore((s) => s.streamingText);
+  const streamingText = stripAssistantToolBlocks(rawStreamingText);
   const liveTranscript = useAssistantStore((s) => s.liveTranscript);
   const activeConversationId = useAssistantStore((s) => s.activeConversationId);
   const conversationSessions = useAssistantStore((s) => s.conversationSessions);
@@ -953,7 +1089,7 @@ function ConversationsScreen() {
   }, [loadConversationSessions]);
 
   return (
-    <Card>
+    <Card className="hud-screen-card">
       <CardHeader title="Conversations" subtitle="Your conversation history" />
       <div className="p-4 grid gap-4 md:grid-cols-[16rem_1fr]">
         {/* Saved sessions — persisted by the sidecar, reopenable after restart. */}
@@ -1055,7 +1191,7 @@ function ConversationsScreen() {
 }
 function MemoryScreen() {
   return (
-    <Card>
+    <Card className="hud-screen-card">
       <CardHeader title="Memory" subtitle="Explicit long-term memories" />
       <div className="p-4 text-surface-panel text-sm">
         Memory CRUD will render here. Memories are stored locally and can be
@@ -1066,7 +1202,7 @@ function MemoryScreen() {
 }
 function KnowledgeScreen() {
   return (
-    <Card>
+    <Card className="hud-screen-card">
       <CardHeader title="Knowledge" subtitle="Indexed documents and RAG" />
       <div className="p-4 text-surface-panel text-sm">
         Document indexing and retrieval will render here.
@@ -1076,7 +1212,7 @@ function KnowledgeScreen() {
 }
 function AutomationsScreen() {
   return (
-    <Card>
+    <Card className="hud-screen-card">
       <CardHeader title="Automations" subtitle="Reminders and timers" />
       <div className="p-4 text-surface-panel text-sm">
         Scheduler UI will render here (Phase 8 backend ready).
@@ -1086,12 +1222,24 @@ function AutomationsScreen() {
 }
 function ActivityScreen() {
   return (
-    <Card>
-      <CardHeader title="Activity" subtitle="Action history and audit log" />
-      <div className="p-4 text-surface-panel text-sm">
-        Activity log will render here with filters and clear history.
-      </div>
-    </Card>
+    <div className="space-y-4">
+      <Card className="hud-screen-card">
+        <CardHeader title="Activity" subtitle="Action history and audit log" />
+        <div className="p-4 text-surface-panel text-sm">
+          Activity log will render here with filters and clear history.
+        </div>
+      </Card>
+      <Card className="hud-screen-card">
+        <CardHeader
+          title="Action steps"
+          subtitle="Latest script outcomes, pending confirmations, and tasks"
+        />
+        <div className="p-4">
+          <TaskSteps />
+        </div>
+      </Card>
+      <ClocksPanel />
+    </div>
   );
 }
 function ModelsScreen() {
@@ -1189,7 +1337,7 @@ function ModelsScreen() {
 
   return (
     <div className="space-y-4">
-      <Card>
+      <Card className="hud-screen-card">
         <CardHeader
           title="Models"
           subtitle={
@@ -1260,7 +1408,7 @@ function ModelsScreen() {
           )}
         </div>
       </Card>
-      <Card>
+      <Card className="hud-screen-card">
         <CardHeader
           title="Audio providers"
           subtitle="Local speech pipeline status"
@@ -1436,7 +1584,7 @@ function CredentialSettings() {
   };
 
   return (
-    <Card>
+    <Card className="hud-screen-card">
       <CardHeader
         title="Cloud provider credentials"
         subtitle="Stored in your operating-system credential vault"
@@ -1610,7 +1758,7 @@ function SettingsScreen() {
   }, [inputDeviceId]);
   return (
     <div className="space-y-4">
-      <Card>
+      <Card className="hud-screen-card">
         <CardHeader title="Appearance" subtitle="HUD accent color" />
         <div className="p-4 space-y-3 text-sm">
           <div
@@ -1662,7 +1810,7 @@ function SettingsScreen() {
           </label>
         </div>
       </Card>
-      <Card>
+      <Card className="hud-screen-card">
         <CardHeader title="Settings" subtitle="Voice and interface" />
         <div className="p-4 space-y-3 text-sm">
           <label className="flex items-center justify-between gap-4">
@@ -1747,7 +1895,7 @@ function SettingsScreen() {
           </label>
         </div>
       </Card>
-      <Card>
+      <Card className="hud-screen-card">
         <CardHeader title="Layout" subtitle="Adaptive workspace" />
         <div className="p-4 space-y-3 text-sm">
           <label className="flex items-center justify-between gap-4">
@@ -1799,7 +1947,7 @@ function SettingsScreen() {
           </label>
         </div>
       </Card>
-      <Card>
+      <Card className="hud-screen-card">
         <CardHeader title="Microphone" subtitle="Input device selection" />
         <div className="p-4 space-y-3 text-sm">
           {!micPermissionGranted && (
@@ -1873,7 +2021,25 @@ function SettingsScreen() {
         </div>
       </Card>
       <CredentialSettings />
-      <Card>
+      <Card className="hud-screen-card">
+        <CardHeader
+          title="Desktop actions"
+          subtitle="Choose how JARVIS may act on this computer"
+        />
+        <div className="p-4 space-y-3 text-sm">
+          <ModeSwitcher />
+          <p className="text-xs text-surface-panel">
+            Dry run plans every step without touching the desktop. Background
+            allows non-pointer actions only. Guide annotates the screen and
+            never clicks or types. Drive executes scripts for real. Sensitive
+            actions always pause for confirmation and time out safely if not
+            approved.
+          </p>
+        </div>
+      </Card>
+      <UserDataPanel />
+      <DoctorPanel />
+      <Card className="hud-screen-card">
         <CardHeader
           title="Privacy"
           subtitle="Everything stays on this machine"
